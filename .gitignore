@@ -10,7 +10,7 @@ scripts/ardour_launcher_final.sh
 instant.xml
 
 # Ardour session template directory (exclude all files in this directory)
-engine/session-template/OLMS-POC/*.ardour
+!engine/session-template/OLMS-POC/OLMS-POC.ardour
 engine/session-template/OLMS-POC/*.ardour.bak
 engine/session-template/OLMS-POC/instant.xml
 
