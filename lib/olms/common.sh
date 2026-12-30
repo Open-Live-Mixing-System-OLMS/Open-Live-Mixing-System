@@ -1,0 +1,188 @@
+#!/bin/bash
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# Shared constants and helpers for OLMS Core v2.0 (sourced by lib/olms, bin/olms, tools).
+
+OLMS_VERSION="2.0.0"
+OLMS_RUN_DIR="${OLMS_RUN_DIR:-/run/olms}"
+OLMS_STATE_DIR="${OLMS_STATE_DIR:-/var/lib/olms}"
+OLMS_PROFILES_DIR="${OLMS_PROFILES_DIR:-/var/lib/olms/profiles}"
+OLMS_ACTIVE_PROFILE_DIR="${OLMS_ACTIVE_PROFILE_DIR:-/var/lib/olms/profiles/active}"
+OLMS_ETC_DIR="${OLMS_ETC_DIR:-/etc/olms}"
+OLMS_HW_PROFILE_FILE="${OLMS_HW_PROFILE_FILE:-/etc/olms/hardware-profile.json}"
+OLMS_STORAGE_CONF="${OLMS_STORAGE_CONF:-/etc/olms/storage.conf}"
+OLMS_STATUS_FILE="${OLMS_STATUS_FILE:-/run/olms/status.json}"
+OLMS_HEALTH_FILE="${OLMS_HEALTH_FILE:-/run/olms/health.json}"
+OLMS_LATENCY_FILE="${OLMS_LATENCY_FILE:-/run/olms/latency-test.json}"
+OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
+
+export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"
+export JACK_PROMISCUOUS_SERVER="${JACK_PROMISCUOUS_SERVER:-audio}"
+export JACK_NO_AUDIO_RESERVATION="${JACK_NO_AUDIO_RESERVATION:-1}"
+
+# Resolve installed paths or repo-relative paths seamlessly
+olms_resolve_dirs() {
+    local self_dir
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -d "${self_dir}/../../tools" ]]; then
+        OLMS_REPO_ROOT="$(cd "${self_dir}/../.." && pwd)"
+        OLMS_LIB_DIR="${OLMS_REPO_ROOT}/lib/olms"
+        OLMS_TOOLS_DIR="${OLMS_REPO_ROOT}/tools"
+        OLMS_SHIELD_BIN="${OLMS_REPO_ROOT}/config/systemd/olms-cpu-shield.sh"
+    else
+        OLMS_REPO_ROOT=""
+        OLMS_LIB_DIR="/usr/lib/olms"
+        OLMS_TOOLS_DIR="/usr/share/olms/tools"
+        OLMS_SHIELD_BIN="/usr/lib/olms/olms-cpu-shield.sh"
+    fi
+}
+olms_resolve_dirs
+
+log_info() { echo "[OLMS] $*"; }
+log_warn() { echo "[OLMS WARN] $*" >&2; }
+log_err()  { echo "[OLMS ERROR] $*" >&2; }
+
+# Dynamic Ardour 9 binary resolution (ADR-008: zero hardcoded patch numbers)
+resolve_hardour_bin() {
+    local bin
+    bin="$(compgen -G "/usr/lib/ardour9/hardour-*" 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -z "${bin}" || ! -x "${bin}" ]]; then
+        return 1
+    fi
+    echo "${bin}"
+}
+
+resolve_ardour_gui_bin() {
+    local bin
+    bin="$(command -v ardour9 || true)"
+    if [[ -z "${bin}" && -x /usr/bin/ardour9 ]]; then
+        bin="/usr/bin/ardour9"
+    fi
+    if [[ -z "${bin}" || ! -x "${bin}" ]]; then
+        return 1
+    fi
+    echo "${bin}"
+}
+
+resolve_ardour_lua_bin() {
+    local bin
+    bin="$(command -v ardour9-lua || true)"
+    if [[ -z "${bin}" && -x /usr/bin/ardour9-lua ]]; then
+        bin="/usr/bin/ardour9-lua"
+    fi
+    if [[ -z "${bin}" || ! -x "${bin}" ]]; then
+        return 1
+    fi
+    echo "${bin}"
+}
+
+# Dynamic CPU topology from nproc (never hardcode Core 2-3)
+get_cpu_topology() {
+    local total
+    total="$(nproc --all)"
+    if (( total >= 4 )); then
+        OLMS_SYSTEM_CPUS="0"
+        OLMS_IRQ_CPU="1"
+        OLMS_AUDIO_CPUS="2-$((total - 1))"
+        OLMS_AUDIO_CORE_COUNT="$((total - 2))"
+    elif (( total == 3 )); then
+        OLMS_SYSTEM_CPUS="0"
+        OLMS_IRQ_CPU="1"
+        OLMS_AUDIO_CPUS="2"
+        OLMS_AUDIO_CORE_COUNT="1"
+    elif (( total == 2 )); then
+        OLMS_SYSTEM_CPUS="0"
+        OLMS_IRQ_CPU="0"
+        OLMS_AUDIO_CPUS="1"
+        OLMS_AUDIO_CORE_COUNT="1"
+    else
+        OLMS_SYSTEM_CPUS="0"
+        OLMS_IRQ_CPU="0"
+        OLMS_AUDIO_CPUS="0"
+        OLMS_AUDIO_CORE_COUNT="1"
+    fi
+    export OLMS_TOTAL_CPUS="${total}" OLMS_SYSTEM_CPUS OLMS_IRQ_CPU OLMS_AUDIO_CPUS OLMS_AUDIO_CORE_COUNT
+}
+
+# Compute hex smp_affinity mask for a single CPU index
+cpu_to_hex_mask() {
+    local cpu="$1"
+    python3 -c "print(f'{1 << int(\"${cpu}\"):x}')"
+}
+
+# Atomic JSON write via python3 stdlib (zero jq dependency)
+olms_write_json_stdin() {
+    local target="$1"
+    python3 - "${target}" <<'EOF_PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+payload = json.load(sys.stdin)
+target.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp_name, 0o664)
+    os.replace(tmp_name, target)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+EOF_PY
+}
+
+# Dynamically detect invoking or active desktop user (never hardcode usernames)
+detect_desktop_user() {
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${SUDO_USER}" != "olms" ]]; then
+        echo "${SUDO_USER}"
+        return 0
+    fi
+    if [[ -n "${USER:-}" && "${USER}" != "root" && "${USER}" != "olms" ]]; then
+        echo "${USER}"
+        return 0
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        local u
+        u="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != "root" && $3 != "olms" && $3 != "" {print $3; exit}' || true)"
+        if [[ -n "${u}" ]]; then
+            echo "${u}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Find active Ardour session directory and snapshot name under /var/lib/olms/profiles/active/
+find_active_session() {
+    local base="${OLMS_ACTIVE_PROFILE_DIR}"
+    [[ -d "${base}" ]] || return 1
+    local ardour_file
+    ardour_file="$(find "${base}" -maxdepth 2 -type f -name '*.ardour' 2>/dev/null | head -n 1 || true)"
+    [[ -n "${ardour_file}" ]] || return 1
+    OLMS_SESSION_FILE="${ardour_file}"
+    OLMS_SESSION_DIR="$(dirname "${ardour_file}")"
+    OLMS_SESSION_NAME="$(basename "${ardour_file}" .ardour)"
+    export OLMS_SESSION_FILE OLMS_SESSION_DIR OLMS_SESSION_NAME
+}

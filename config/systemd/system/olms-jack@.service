@@ -1,0 +1,42 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+[Unit]
+Description=OLMS JACK2 Audio Server (%i backend)
+PartOf=olms-prod.target
+After=olms-audio-prep.service olms-dma-latency.service
+Wants=olms-audio-prep.service olms-dma-latency.service
+
+[Service]
+Type=simple
+User=olms
+Group=audio
+SupplementaryGroups=realtime
+Slice=olms-audio.slice
+LimitRTPRIO=99
+LimitMEMLOCK=infinity
+LimitNICE=-20
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=80
+Environment=JACK_DEFAULT_SERVER=olms
+Environment=JACK_PROMISCUOUS_SERVER=audio
+Environment=JACK_NO_AUDIO_RESERVATION=1
+ExecStart=/usr/lib/olms/jack-start.sh %i
+ExecStartPost=/usr/bin/jack_wait -s olms -w -t 15
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=2

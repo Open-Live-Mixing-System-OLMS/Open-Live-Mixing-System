@@ -1,188 +1,52 @@
-# OLMS Core - Manual Installation Guide (Arch Linux)
-
-This guide covers the installation of system dependencies, the graphical environment (XFCE4), and the deployment of the OLMS Core engine.
+# OLMS Core v2.0 — Installation & Usage Guide (Arch Linux DIY)
 
 ## 1. Prerequisites
-
-Before proceeding, ensure you are running a **Real-Time Kernel**.
-*Check your kernel version:*
-
+Install required packages:
 ```bash
-uname -r
-# Output should contain "rt" (e.g., 6.14.0-rt3-arch1-6-rt)
-
+sudo pacman -S alsa-utils ardour jack2 jack-example-tools lsp-plugins-lv2 dragonfly-reverb-lv2 systemd python usbutils pciutils
+```
+Optional for `olms local` / `olms test`:
+```bash
+sudo pacman -S xorg-server firefox
 ```
 
-*If not installed, install it via AUR or unofficial repositories (like `archlinux-proaudio`), or compile it.*
-
-## 2. System & Environment Installation
-
-We will install the packages in logical groups. This setup ensures you have the audio core, a lightweight graphical environment for manual maintenance, and the necessary headless tools for OLMS.
-
-### 2.1 Update System & Base Tools
-
-Basic utilities for hardware detection, version control, and system management.
-
+## 2. Bootstrap Environment (Idempotent)
 ```bash
-sudo pacman -Syu --needed --noconfirm \
-    git \
-    wget \
-    usbutils \
-    pciutils \
-    util-linux \
-    systemd
+sudo ./setup-env.sh
+```
+This script:
+- Removes legacy PoC OS leftovers (`audio.conf`, `jack.service`, `olms-runtime-permissions.service`, hardcoded user udev rules).
+- Installs symlinks into `/usr/bin/olms`, `/usr/lib/olms/`, `/usr/share/olms/tools/`, `/etc/systemd/system/`, `/etc/security/limits.d/`, `/etc/sysctl.d/`, `/etc/udev/rules.d/`.
+- Creates the dedicated `olms` system user (`sysusers.d`) and runtime directories (`tmpfiles.d`).
+- Adds your invoking desktop user to `audio` and `realtime` (log out and back in if newly added).
+- **Never** edits `/etc/default/grub` and **never** force-enables boot auto-start.
 
+## 3. Configure Profile & Verify Hardware
+```bash
+# Inspect attached USB audio interface and run a quick 3 s JACK sanity check
+olms probe-usb --test-jack
+
+# Generate and cache your mixer session (8, 16, 24, 32, 40, or 48 channels)
+olms set-profile --tier 16 --buffer 64:3
+
+# Run system verification
+./config/scripts/test_complete_system.sh
 ```
 
-### 2.2 Audio Core Stack (JACK & Ardour)
-
-The core audio engine, mixing console, and bridges.
-*Note: We prioritize PulseAudio-JACK bridging as per the specific setup requirements.*
-
+## 4. Run OLMS
 ```bash
-sudo pacman -S --needed --noconfirm \
-    alsa-utils \
-    alsa-plugins \
-    jack2 \
-    jack2-dbus \
-    jack-example-tools \
-    qjackctl \
-    ardour \
-    pulseaudio \
-    pulseaudio-alsa \
-    pulseaudio-jack \
-    libpipewire \
-    pipewire
-
+olms prod          # Headless production mode (zero X11)
+olms local         # Headless engine + local browser on Core 0
+olms test          # Ardour 9 GUI test mode (as desktop user)
+olms virtual       # Virtual snd-aloop mode
+olms status        # View status.json + systemd unit states
+olms health        # View thermal/disk health report
+olms latency-test  # Run jack_delay RTL measurement -> /run/olms/latency-test.json
+olms usb-topology  # Inspect PCI USB host controller collisions
+olms stop          # Stop engine cleanly (idle)
 ```
 
-### 2.3 Graphical Environment (XFCE4 & X11)
-
-This provides a lightweight desktop for manual interaction (`_olms-launcher-test.sh`) and the X11 server required for both GUI and Headless operations (`xvfb`).
-
+Optional boot auto-start for dedicated stage boxes:
 ```bash
-sudo pacman -S --needed --noconfirm \
-    xorg-server \
-    xorg-server-common \
-    xorg-server-xvfb \
-    xorg-xinit \
-    xorg-xauth \
-    xorg-xhost \
-    xorg-xset \
-    xfce4-session \
-    xfce4-panel \
-    xfce4-settings \
-    xfce4-terminal \
-    xfce4-appfinder \
-    xfce4-power-manager \
-    xfce4-notifyd \
-    libxfce4ui \
-    polkit-gnome \
-    gnome-themes-extra \
-    qt5-base \
-    qt5-svg
-
+sudo systemctl enable olms-prod.target
 ```
-
-## 3. OLMS Core Deployment
-
-Clone the repository into your preferred projects directory.
-
-```bash
-# Create directory (universal path)
-mkdir -p "$HOME/Projects"
-
-# Clone Repository
-cd "$HOME/Projects"
-git clone https://github.com/Open-Live-Mixing-System-OLMS/Open-Live-Mixing-System OLMS-Core
-
-# Enter the directory
-cd OLMS-Core
-
-```
-
-## 4. Environment Configuration (Bootstrap)
-
-Run the bootstrap script. This handles the complex configuration:
-
-* Real-time limits (`ulimit`, `rtprio`)
-* Group creation (`audio`, `realtime`)
-* Udev rules (USB permissions, CPU governor tuning)
-* Shared memory permissions for JACK
-
-```bash
-# Make scripts executable
-chmod +x Startup/*.sh
-
-# Run the bootstrap (requires sudo)
-sudo ./Startup/setup-env.sh
-
-```
-
-## 5. Final Verification
-
-**Important:** You must **Reboot** or **Log out/Log in** for group permissions and limits to take effect.
-
-After rebooting, run these commands to verify the system is ready:
-
-```bash
-# 1. Check Groups (Must include 'audio' and 'realtime')
-groups
-
-# 2. Check Real-Time Priority (Should be 95 or 99)
-ulimit -r
-
-# 3. Check Memory Lock (Should be unlimited)
-ulimit -l
-
-```
-
----
-
-## 6. Launching OLMS
-
-There are two distinct launch modes depending on your needs.
-
-### Mode A: Testing & GUI (Use First)
-
-Use this launcher to verify that Ardour starts correctly, plugins load, and audio routing works visually. This requires the graphical environment (XFCE/X11) to be running.
-
-**Option A1: Command Line**
-```bash
-# If you are in a TTY, start the GUI first:
-# startxfce4
-
-# Then run:
-"$HOME/Projects/OLMS-Core/Startup/_olms-launcher-test.sh"
-
-```
-
-**Option A2: Desktop File (Double-Click)**
-- Double-click `_olms-launcher-test.desktop` for GUI monitoring
-- This opens a terminal window and runs the test launcher automatically
-
-### Mode B: Production & Headless
-
-Use this launcher for the actual live mixing system. It uses `Xvfb` (Virtual Framebuffer) to run Ardour without a physical monitor, optimized for performance.
-
-**Option B1: Command Line**
-```bash
-"$HOME/Projects/OLMS-Core/Startup/_olms-launcher.sh"
-
-```
-
-**Option B2: Desktop File (Double-Click)**
-- Double-click `_olms-launcher.desktop` for headless operation
-- This opens a terminal window and runs the production launcher automatically
-
-### Mode C: Latency Testing
-
-**Option C1: Command Line**
-```bash
-"$HOME/Projects/OLMS-Core/test/olms-latency-test.sh"
-
-```
-
-**Option C2: Desktop File (Double-Click)**
-- Double-click `_olms-latency-test.desktop` to measure system performance
-- This opens a terminal window and runs the latency test automatically

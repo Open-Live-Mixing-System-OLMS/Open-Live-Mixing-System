@@ -1,468 +1,129 @@
-# Copyright (C) 2024 Francesco Nano and AI
-# 
-# This file is part of the Open Live Mixing System (OLMS) project.
-# Created by Francesco Nano with AI assistance at https://openlivemixingsystem.org/
-#
-# Connect, collaborate, and stay updated with announcements at:
-# https://openlivemixingsystem.org/
-#
-# Licensed under the GNU General Public License v3.0 (GPL-3.0)
-# See LICENSE file for full license terms and conditions.
-#
-# This software is provided 'as-is', without any express or implied warranty.
-# In no event will the authors be held liable for any damages arising from
-# the use of this software.
-
 #!/bin/bash
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
-# OLMS Complete System Test Script
-# 
-# This script performs comprehensive testing of the OLMS system
-# including realtime privileges, CPU shielding, and audio process management.
+# Comprehensive OLMS Core v2.0 system & RT readiness verification.
 
-set -e
+set -euo pipefail
 
-# Importa le funzioni di gestione dei percorsi
-source "$(dirname "${BASH_SOURCE[0]}")/../Startup2/olms-path-utils.sh"
+PASS=0
+FAIL=0
+WARN=0
 
-# Inizializza i percorsi OLMS
-init_olms_paths
+check_pass() { echo "[PASS] $*"; PASS=$((PASS + 1)); }
+check_fail() { echo "[FAIL] $*"; FAIL=$((FAIL + 1)); }
+check_warn() { echo "[WARN] $*"; WARN=$((WARN + 1)); }
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+echo "=== OLMS Core v2.0 System Verification ==="
 
-# Function to print colored status messages
-print_status() {
-    echo -e "${BLUE}[$(date '+%H:%M:%S')] $1${NC}"
-}
+# 1. System user & groups
+if id olms >/dev/null 2>&1; then
+    check_pass "System user 'olms' exists ($(id olms))."
+else
+    check_fail "System user 'olms' missing (run sudo ./setup-env.sh)."
+fi
 
-print_success() {
-    echo -e "${GREEN}[$(date '+%H:%M:%S')] $1${NC}"
-}
-
-print_warning() {
-    echo -e "${YELLOW}[$(date '+%H:%M:%S')] $1${NC}"
-}
-
-print_error() {
-    echo -e "${RED}[$(date '+%H:%M:%S')] $1${NC}"
-}
-
-# Function to check if command exists
-command_exists() {
-    command -v "$1" >/dev/null 2>&1
-}
-
-# Function to check realtime privileges
-check_realtime_privileges() {
-    print_status "=== Testing Realtime Privileges ==="
-    
-    local username="$USER"
-    local test_passed=true
-    
-    # Check if user is in audio group
-    if groups "$username" | grep -q "audio"; then
-        print_success "✓ User $username is in audio group"
+for g in audio realtime; do
+    if id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx "${g}"; then
+        check_pass "Current user '$(id -un)' is in group '${g}'."
     else
-        print_error "✗ User $username is NOT in audio group"
-        test_passed=false
+        check_warn "Current user '$(id -un)' is not in group '${g}' (re-login after setup)."
     fi
-    
-    # Check limits file exists and is symlinked
-    local limits_file="/etc/security/limits.d/99-realtime.conf"
-    if [ -L "$limits_file" ]; then
-        print_success "✓ Realtime limits file is properly symlinked"
-        local source_file=$(readlink "$limits_file")
-        print_status "  Source: $source_file"
-        
-        # Check if source file exists
-        if [ -f "$source_file" ]; then
-            print_success "✓ Realtime limits source file exists"
+done
+
+# 2. PAM RT limits
+RT_PRIO="$(ulimit -r 2>/dev/null || echo 0)"
+MEM_LOCK="$(ulimit -l 2>/dev/null || echo 0)"
+[[ "${RT_PRIO}" == "99" ]] && check_pass "ulimit -r = 99" || check_fail "ulimit -r = ${RT_PRIO} (expected 99)"
+[[ "${MEM_LOCK}" == "unlimited" ]] && check_pass "ulimit -l = unlimited" || check_fail "ulimit -l = ${MEM_LOCK} (expected unlimited)"
+
+# 3. Dynamic Ardour 9 headless binary
+HARDOUR="$(compgen -G "/usr/lib/ardour9/hardour-*" 2>/dev/null | sort -V | tail -n 1 || true)"
+[[ -n "${HARDOUR}" && -x "${HARDOUR}" ]] && check_pass "Dynamic Ardour 9 headless engine: ${HARDOUR}" || check_fail "No executable /usr/lib/ardour9/hardour-* found."
+
+# 4. CPU governor & Turbo Boost
+if [[ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+    GOV="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+    [[ "${GOV}" == "performance" ]] && check_pass "CPU governor = performance" || check_warn "CPU governor = ${GOV} (set to performance when olms-rt-tuning runs)"
+fi
+
+if [[ -f /sys/devices/system/cpu/intel_pstate/no_turbo ]]; then
+    NT="$(cat /sys/devices/system/cpu/intel_pstate/no_turbo)"
+    [[ "${NT}" == "1" ]] && check_pass "intel_pstate/no_turbo = 1 (Turbo disabled)" || check_warn "intel_pstate/no_turbo = ${NT} (expected 1 when olms-rt-tuning is active)"
+fi
+
+# 5. Active systemd services (warn if idle)
+for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service; do
+    if systemctl is-active --quiet "${u}" 2>/dev/null; then
+        check_pass "Unit active: ${u}"
+    else
+        check_warn "Unit not active: ${u} (start with 'olms prod')"
+    fi
+done
+
+# 6. Dynamic cgroup v2 CPU shielding drop-ins
+for s in system.slice user.slice olms-audio.slice; do
+    dropin="/run/systemd/system/${s}.d/10-olms-cpus.conf"
+    if [[ -f "${dropin}" ]]; then
+        check_pass "CPU shield drop-in present: ${dropin} ($(grep AllowedCPUs "${dropin}"))"
+    else
+        check_warn "CPU shield drop-in not active: ${dropin}"
+    fi
+done
+
+# 7. USB IRQ pinning check
+TOTAL_CPUS="$(nproc --all)"
+if (( TOTAL_CPUS >= 3 )); then
+    EXPECTED_IRQ_CPU=1
+else
+    EXPECTED_IRQ_CPU=0
+fi
+EXPECTED_MASK="$(python3 -c "print(f'{1 << ${EXPECTED_IRQ_CPU}:x}')")"
+USB_IRQS="$(grep -iE 'xhci_hcd|ehci_hcd|snd_usb' /proc/interrupts 2>/dev/null | awk -F: '{gsub(/ /,"",$1); print $1}' || true)"
+for irq in ${USB_IRQS}; do
+    if [[ -r "/proc/irq/${irq}/smp_affinity" ]]; then
+        cur="$(tr -d ' \n' < "/proc/irq/${irq}/smp_affinity")"
+        if [[ "${cur,,}" =~ (^|0+)${EXPECTED_MASK,,}$ ]]; then
+            check_pass "USB IRQ ${irq} pinned to Core ${EXPECTED_IRQ_CPU} (mask ${cur})."
         else
-            print_error "✗ Realtime limits source file not found"
-            test_passed=false
+            check_warn "USB IRQ ${irq} affinity is ${cur} (expected Core ${EXPECTED_IRQ_CPU} mask ${EXPECTED_MASK})."
         fi
-    else
-        print_error "✗ Realtime limits file not found or not symlinked"
-        test_passed=false
     fi
-    
-    # Check current limits (requires relogin to be effective)
-    local current_rtprio=$(ulimit -r 2>/dev/null || echo "0")
-    local current_memlock=$(ulimit -l 2>/dev/null || echo "0")
-    
-    print_status "Current limits for user $username:"
-    echo "  - Realtime priority (ulimit -r): $current_rtprio"
-    echo "  - Memory lock (ulimit -l): $current_memlock"
-    
-    if [ "$current_rtprio" = "99" ]; then
-        print_success "✓ Realtime priority is set correctly (99)"
-    elif [ "$current_rtprio" = "0" ]; then
-        print_warning "⚠ Realtime priority not active (may need relogin)"
-        print_status "  After relogin, ulimit -r should show 99"
-    else
-        print_warning "⚠ Realtime priority is $current_rtprio (expected 99)"
-    fi
-    
-    if [ "$current_memlock" = "unlimited" ] || [ "$current_memlock" -gt 1000000 ]; then
-        print_success "✓ Memory lock is set correctly (unlimited)"
-    else
-        print_warning "⚠ Memory lock is $current_memlock (should be unlimited)"
-    fi
-    
-    if [ "$test_passed" = true ]; then
-        print_success "✓ Realtime privileges test PASSED"
-    else
-        print_error "✗ Realtime privileges test FAILED"
-    fi
-    
-    return $([ "$test_passed" = true ] && echo 0 || echo 1)
-}
+done
 
-# Function to check CPU shielding
-check_cpu_shielding() {
-    print_status "=== Testing CPU Shielding ==="
-    
-    local test_passed=true
-    
-    # Check if cgroups exist
-    if [ -d "/sys/fs/cgroup/system.slice" ] && [ -d "/sys/fs/cgroup/audio.slice" ]; then
-        print_success "✓ CPU shielding cgroups exist"
+# 8. Cross-user JACK connectivity (non-root audio group)
+if JACK_DEFAULT_SERVER=olms JACK_PROMISCUOUS_SERVER=audio JACK_NO_START_SERVER=1 jack_wait -s olms -c -t 1 2>/dev/null | grep -qx "running"; then
+    if JACK_DEFAULT_SERVER=olms JACK_PROMISCUOUS_SERVER=audio JACK_NO_START_SERVER=1 jack_lsp >/dev/null 2>&1; then
+        check_pass "Cross-user JACK_PROMISCUOUS_SERVER=audio connectivity verified."
     else
-        print_error "✗ CPU shielding cgroups not found"
-        test_passed=false
+        check_fail "JACK server running but jack_lsp failed for $(id -un)."
     fi
-    
-    # Check CPU allocation
-    local system_cpus=$(cat /sys/fs/cgroup/system.slice/cpuset.cpus 2>/dev/null || echo "")
-    local audio_cpus=$(cat /sys/fs/cgroup/audio.slice/cpuset.cpus 2>/dev/null || echo "")
-    
-    print_status "CPU allocation:"
-    echo "  - System cgroup: $system_cpus"
-    echo "  - Audio cgroup: $audio_cpus"
-    
-    if [ "$system_cpus" = "0" ]; then
-        print_success "✓ System cgroup correctly assigned to core 0"
-    else
-        print_error "✗ System cgroup not assigned to core 0"
-        test_passed=false
-    fi
-    
-    if [ "$audio_cpus" = "2,3" ] || [ "$audio_cpus" = "2-3" ]; then
-        print_success "✓ Audio cgroup correctly assigned to cores 2,3"
-    else
-        print_error "✗ Audio cgroup not assigned to cores 2,3"
-        test_passed=false
-    fi
-    
-    # Check process distribution
-    local system_tasks=$(cat /sys/fs/cgroup/system.slice/cgroup.procs 2>/dev/null | wc -l || echo "0")
-    local audio_tasks=$(cat /sys/fs/cgroup/audio.slice/cgroup.procs 2>/dev/null | wc -l || echo "0")
-    
-    print_status "Process distribution:"
-    echo "  - System cgroup tasks: $system_tasks"
-    echo "  - Audio cgroup tasks: $audio_tasks"
-    
-    if [ "$system_tasks" -gt 0 ]; then
-        print_success "✓ System cgroup has processes assigned"
-    else
-        print_warning "⚠ System cgroup has no processes (may be expected)"
-    fi
-    
-    # Show some system processes
-    if [ "$system_tasks" -gt 0 ]; then
-        print_status "Sample system processes:"
-        cat /sys/fs/cgroup/system.slice/cgroup.procs 2>/dev/null | head -3 | while read pid; do
-            if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
-                local process_name=$(ps -p "$pid" -o comm= 2>/dev/null | head -1)
-                echo "    PID $pid: $process_name"
-            fi
-        done
-    fi
-    
-    # Check audio processes
-    if [ "$audio_tasks" -gt 0 ]; then
-        print_success "✓ Audio cgroup has processes assigned"
-        print_status "Audio processes:"
-        cat /sys/fs/cgroup/audio.slice/cgroup.procs 2>/dev/null | while read pid; do
-            if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
-                local process_name=$(ps -p "$pid" -o comm= 2>/dev/null | head -1)
-                local process_cmd=$(ps -p "$pid" -o cmd= 2>/dev/null | head -1)
-                echo "    PID $pid: $process_name"
-                echo "      Command: $process_cmd"
-            fi
-        done
-    else
-        print_status "No audio processes found (expected if JACK/Ardour not running)"
-    fi
-    
-    if [ "$test_passed" = true ]; then
-        print_success "✓ CPU shielding test PASSED"
-    else
-        print_error "✗ CPU shielding test FAILED"
-    fi
-    
-    return $([ "$test_passed" = true ] && echo 0 || echo 1)
-}
+else
+    check_warn "JACK server 'olms' not currently running."
+fi
 
-# Function to check audio processes
-check_audio_processes() {
-    print_status "=== Testing Audio Processes ==="
-    
-    local test_passed=true
-    
-    # Check for JACK processes
-    local jack_pids=$(pgrep -f "jackd" 2>/dev/null || true)
-    if [ -n "$jack_pids" ]; then
-        print_success "✓ JACK processes found:"
-        for pid in $jack_pids; do
-            if [ -d "/proc/$pid" ]; then
-                local process_cmd=$(ps -p "$pid" -o cmd= 2>/dev/null | head -1)
-                echo "    PID $pid: $process_cmd"
-                
-                # Check if in audio cgroup
-                if grep -q "^$pid$" /sys/fs/cgroup/audio.slice/cgroup.procs 2>/dev/null; then
-                    print_success "  ✓ JACK PID $pid is in audio cgroup"
-                else
-                    print_error "  ✗ JACK PID $pid is NOT in audio cgroup"
-                    test_passed=false
-                fi
-                
-                # Check realtime priority
-                if command_exists chrt; then
-                    local rt_info=$(chrt -p "$pid" 2>/dev/null)
-                    if echo "$rt_info" | grep -q "SCHED_FIFO\|SCHED_RR"; then
-                        local rt_policy=$(echo "$rt_info" | grep "policy" | awk '{print $3}')
-                        local rt_priority=$(echo "$rt_info" | grep "priority" | awk '{print $3}')
-                        print_success "  ✓ JACK PID $pid has RT priority ($rt_policy $rt_priority)"
-                    else
-                        print_warning "  ⚠ JACK PID $pid does not have RT priority"
-                    fi
-                fi
-                
-                # Check CPU affinity
-                if command_exists taskset; then
-                    local affinity=$(taskset -p "$pid" 2>/dev/null | awk -F': ' '{print $2}')
-                    if echo "$affinity" | grep -qE "c|2|3"; then
-                        print_success "  ✓ JACK PID $pid has correct CPU affinity ($affinity)"
-                    else
-                        print_warning "  ⚠ JACK PID $pid has incorrect CPU affinity ($affinity)"
-                    fi
-                fi
-            fi
-        done
+# 9. Legacy leftovers removed
+for leftover in /etc/security/limits.d/audio.conf /etc/systemd/system/jack.service /etc/systemd/system/olms-runtime-permissions.service /etc/profile.d/olms-x11.sh; do
+    if [[ -e "${leftover}" || -L "${leftover}" ]]; then
+        check_fail "Legacy leftover still present: ${leftover}"
     else
-        print_status "No JACK processes found (expected if JACK not running)"
+        check_pass "Legacy leftover absent: ${leftover}"
     fi
-    
-    # Check for Ardour processes
-    local ardour_pids=$(pgrep -f "ardour" 2>/dev/null || true)
-    if [ -n "$ardour_pids" ]; then
-        print_success "✓ Ardour processes found:"
-        for pid in $ardour_pids; do
-            if [ -d "/proc/$pid" ]; then
-                local process_cmd=$(ps -p "$pid" -o cmd= 2>/dev/null | head -1)
-                echo "    PID $pid: $process_cmd"
-                
-                # Check if in audio cgroup
-                if grep -q "^$pid$" /sys/fs/cgroup/audio.slice/cgroup.procs 2>/dev/null; then
-                    print_success "  ✓ Ardour PID $pid is in audio cgroup"
-                else
-                    print_error "  ✗ Ardour PID $pid is NOT in audio cgroup"
-                    test_passed=false
-                fi
-                
-                # Check realtime priority
-                if command_exists chrt; then
-                    local rt_info=$(chrt -p "$pid" 2>/dev/null)
-                    if echo "$rt_info" | grep -q "SCHED_FIFO\|SCHED_RR"; then
-                        local rt_policy=$(echo "$rt_info" | grep "policy" | awk '{print $3}')
-                        local rt_priority=$(echo "$rt_info" | grep "priority" | awk '{print $3}')
-                        print_success "  ✓ Ardour PID $pid has RT priority ($rt_policy $rt_priority)"
-                    else
-                        print_warning "  ⚠ Ardour PID $pid does not have RT priority"
-                    fi
-                fi
-                
-                # Check CPU affinity
-                if command_exists taskset; then
-                    local affinity=$(taskset -p "$pid" 2>/dev/null | awk -F': ' '{print $2}')
-                    if echo "$affinity" | grep -qE "c|2|3"; then
-                        print_success "  ✓ Ardour PID $pid has correct CPU affinity ($affinity)"
-                    else
-                        print_warning "  ⚠ Ardour PID $pid has incorrect CPU affinity ($affinity)"
-                    fi
-                fi
-            fi
-        done
-    else
-        print_status "No Ardour processes found (expected if Ardour not running)"
-    fi
-    
-    if [ "$test_passed" = true ]; then
-        print_success "✓ Audio processes test PASSED"
-    else
-        print_error "✗ Audio processes test FAILED"
-    fi
-    
-    return $([ "$test_passed" = true ] && echo 0 || echo 1)
-}
+done
 
-# Function to check IRQ pinning
-check_irq_pinning() {
-    print_status "=== Testing IRQ Pinning ==="
-    
-    # Check if IRQ pinning script exists and is executable
-    if [ -f "scripts/irq_pinning.sh" ] && [ -x "scripts/irq_pinning.sh" ]; then
-        print_success "✓ IRQ pinning script exists and is executable"
-    else
-        print_warning "⚠ IRQ pinning script not found or not executable"
-    fi
-    
-    # Check current IRQ affinity
-    if [ -f "/proc/interrupts" ]; then
-        print_status "Current IRQ distribution:"
-        # Show interrupts on core 1 (IRQ controller core)
-        local core1_irqs=$(grep -E "^[0-9]+:" /proc/interrupts | awk '{print $2}' | grep -c "1" || echo "0")
-        echo "  - IRQs on core 1: $core1_irqs"
-        
-        # Look for audio-related IRQs
-        if grep -q "audio\|snd\|usb" /proc/interrupts 2>/dev/null; then
-            print_status "Audio-related IRQs found:"
-            grep -i "audio\|snd\|usb" /proc/interrupts | head -5
-        else
-            print_status "No audio-related IRQs found in /proc/interrupts"
-        fi
-    else
-        print_warning "⚠ /proc/interrupts not accessible"
-    fi
-    
-    print_success "✓ IRQ pinning test completed"
-}
-
-# Function to run comprehensive test
-run_comprehensive_test() {
-    print_status "=== OLMS Complete System Test ==="
-    echo ""
-    
-    local overall_test_passed=true
-    
-    # Test 1: Realtime Privileges
-    if check_realtime_privileges; then
-        print_success "Realtime privileges: PASSED"
-    else
-        print_error "Realtime privileges: FAILED"
-        overall_test_passed=false
-    fi
-    echo ""
-    
-    # Test 2: CPU Shielding
-    if check_cpu_shielding; then
-        print_success "CPU shielding: PASSED"
-    else
-        print_error "CPU shielding: FAILED"
-        overall_test_passed=false
-    fi
-    echo ""
-    
-    # Test 3: Audio Processes
-    if check_audio_processes; then
-        print_success "Audio processes: PASSED"
-    else
-        print_error "Audio processes: FAILED"
-        overall_test_passed=false
-    fi
-    echo ""
-    
-    # Test 4: IRQ Pinning
-    check_irq_pinning
-    echo ""
-    
-    # Final report
-    print_status "=== Test Summary ==="
-    if [ "$overall_test_passed" = true ]; then
-        print_success "✓ ALL TESTS PASSED - OLMS system is properly configured"
-        print_status ""
-        print_status "Your OLMS system is ready for professional audio production!"
-        print_status "Key benefits:"
-        echo "  - Realtime privileges configured for audio processes"
-        echo "  - CPU shielding isolates audio processing"
-        echo "  - Audio processes properly isolated and prioritized"
-        echo "  - System optimized for low-latency audio performance"
-    else
-        print_error "✗ SOME TESTS FAILED - Please review the issues above"
-        print_status ""
-        print_status "Common issues and solutions:"
-        echo "  1. Realtime privileges not active: Log out and log back in"
-        echo "  2. Audio processes not in audio cgroup: Run CPU shielding script"
-        echo "  3. Missing realtime priority: Check audio group membership"
-        echo "  4. Incorrect CPU affinity: Verify CPU shielding configuration"
-        echo ""
-        print_status "For assistance, check the OLMS documentation or run:"
-        echo "  ./config/scripts/install-symlinks.sh --verify"
-    fi
-    
-    return $([ "$overall_test_passed" = true ] && echo 0 || echo 1)
-}
-
-# Function to show help
-show_help() {
-    echo "OLMS Complete System Test Script"
-    echo ""
-    echo "Usage: $0 [OPTIONS]"
-    echo ""
-    echo "OPTIONS:"
-    echo "  --help, -h         Show this help message"
-    echo "  --quick            Run quick test (skip some checks)"
-    echo ""
-    echo "This script performs comprehensive testing of the OLMS system:"
-    echo "  - Realtime privileges configuration"
-    echo "  - CPU shielding setup"
-    echo "  - Audio process management"
-    echo "  - IRQ pinning verification"
-    echo ""
-    echo "Examples:"
-    echo "  $0                 # Run full comprehensive test"
-    echo "  $0 --quick         # Run quick test"
-}
-
-# Main execution
-main() {
-    local quick_test=false
-    
-    # Parse command line arguments
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --quick)
-                quick_test=true
-                shift
-                ;;
-            -h|--help)
-                show_help
-                exit 0
-                ;;
-            *)
-                echo "Unknown option: $1"
-                echo "Use --help for usage information"
-                exit 1
-                ;;
-        esac
-    done
-    
-    # Check if running from correct directory
-    if [ ! -f "config/realtime/99-realtime.conf" ]; then
-        print_error "Error: This script must be run from the OLMS-Core directory"
-        print_status "Please run: cd /path/to/OLMS-Core && $0"
-        exit 1
-    fi
-    
-    # Run the comprehensive test
-    run_comprehensive_test
-}
-
-# Run main function
-main "$@"
+echo ""
+echo "=== Summary: PASS=${PASS} WARN=${WARN} FAIL=${FAIL} ==="
+(( FAIL == 0 ))

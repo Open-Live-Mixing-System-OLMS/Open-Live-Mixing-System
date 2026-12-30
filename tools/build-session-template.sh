@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
-# Copyright (C) 2026 Francesco Nano and OLMS Contributors
+# Copyright (C) 2026 Francesco Nano
 #
-# This file is part of the Open Live Mixing System (OLMS) project.
-# Licensed under the GNU General Public License v3.0 (GPL-3.0).
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 #
 # Reproducibly generates and strictly audits OLMS hardware-adaptive Ardour 9.x
 # session templates (8, 16, 24, 32, 40, or 48 mono inputs with proportional buses)

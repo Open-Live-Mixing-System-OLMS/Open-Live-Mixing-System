@@ -1,0 +1,232 @@
+#!/bin/bash
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# Unified OLMS Core v2.0 CLI.
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -f "${SELF_DIR}/../lib/olms/common.sh" ]]; then
+    # shellcheck source=../lib/olms/common.sh
+    source "${SELF_DIR}/../lib/olms/common.sh"
+    # shellcheck source=../lib/olms/mode-state.sh
+    source "${SELF_DIR}/../lib/olms/mode-state.sh"
+else
+    # shellcheck source=/usr/lib/olms/common.sh
+    source /usr/lib/olms/common.sh
+    # shellcheck source=/usr/lib/olms/mode-state.sh
+    source /usr/lib/olms/mode-state.sh
+fi
+
+run_ctl() {
+    if [[ "${EUID}" -eq 0 ]]; then
+        systemctl "$@"
+    else
+        sudo systemctl "$@"
+    fi
+}
+
+usage() {
+    cat <<USAGE
+OLMS Core v${OLMS_VERSION} — Open Live Mixing System CLI
+
+Usage: olms <command> [options]
+
+Modes:
+  prod                    Start headless production mixer (zero X11, Core 2..N-1)
+  local [URL]             Start headless mixer + local browser pinned to Core 0
+  test                    Start JACK via systemd + Ardour 9 GUI as desktop user
+  virtual [--gui]         Start virtual loopback (snd-aloop) engine (+ optional GUI)
+  stop | idle             Stop all OLMS audio services cleanly
+
+Operation & Profiles:
+  show-mode               Lock live edits (SHOW MODE) and unmute if ready
+  config-mode             Mute physical I/O for safe configuration edits (CONFIG MODE)
+  set-profile [args]      Generate & cache active tier session (8..48ch)
+  probe-usb [args]        Inspect USB audio interface(s) (+ optional --test-jack)
+
+Diagnostics:
+  latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
+  usb-topology [--json]   Map PCI USB controllers, audio & storage collisions
+  status [--json]         Show engine status and systemd unit states
+  health [--json]         Show thermal, disk & power health report
+  --version | -v          Print version
+USAGE
+}
+
+cmd_prod() {
+    olms_update_status mode=prod ready=false phase=00 message="Starting OLMS headless production mode..."
+    run_ctl start olms-prod.target
+    log_info "OLMS prod target started. Check status with: olms status"
+}
+
+cmd_local() {
+    local url="${1:-http://127.0.0.1:8080}"
+    olms_update_status mode=local ready=false phase=00 message="Starting OLMS local console mode..."
+    run_ctl start olms-prod.target
+    local browser=""
+    for b in firefox chromium google-chrome xdg-open; do
+        if command -v "${b}" >/dev/null 2>&1; then
+            browser="${b}"
+            break
+        fi
+    done
+    if [[ -z "${browser}" ]]; then
+        log_warn "No local browser found (install firefox or chromium). Engine is running headless."
+        return 0
+    fi
+    get_cpu_topology
+    log_info "Launching ${browser} pinned to Core ${OLMS_SYSTEM_CPUS} -> ${url}"
+    taskset -c "${OLMS_SYSTEM_CPUS}" "${browser}" "${url}" >/dev/null 2>&1 &
+}
+
+cmd_test() {
+    if [[ "${EUID}" -eq 0 ]]; then
+        log_err "Run 'olms test' as your normal desktop user (never as root)."
+        exit 1
+    fi
+    local ardour_gui
+    ardour_gui="$(resolve_ardour_gui_bin)" || {
+        log_err "ardour9 GUI binary not found."
+        exit 1
+    }
+
+    olms_update_status mode=test ready=false phase=00 message="Preparing GUI test mode..."
+    run_ctl stop olms-ardour.service || true
+    run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-audio-prep.service
+    # Release user.slice Core 0 shield so desktop Ardour 9 RT threads never starve sshd/desktop
+    sudo "${OLMS_SHIELD_BIN}" --release-user || true
+
+    local backend="alsa"
+    if [[ -z "$(olms_alsa_find_usb_card || true)" ]]; then
+        backend="aloop"
+        log_warn "No USB audio interface found; falling back to 'aloop' backend."
+    fi
+    run_ctl start "olms-jack@${backend}.service"
+    jack_wait -s olms -w -t 15
+
+    local session_arg=()
+    if find_active_session; then
+        session_arg=("${OLMS_SESSION_FILE}")
+    fi
+
+    get_cpu_topology
+    olms_update_status mode=test phase=06 ready=true message="Ardour 9 GUI test mode active (${backend})."
+    export JACK_DEFAULT_SERVER="olms"
+    export JACK_PROMISCUOUS_SERVER="audio"
+    export JACK_NO_AUDIO_RESERVATION="1"
+    exec taskset -c "${OLMS_AUDIO_CPUS}" "${ardour_gui}" --no-splash "${session_arg[@]}"
+}
+
+cmd_virtual() {
+    local with_gui=0
+    [[ "${1:-}" == "--gui" ]] && with_gui=1
+    olms_update_status mode=virtual ready=false phase=00 message="Starting virtual (snd-aloop) mode..."
+    run_ctl stop olms-ardour.service olms-jack@alsa.service || true
+    run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-health-guard.service
+    run_ctl start olms-jack@aloop.service
+    if (( with_gui )); then
+        if [[ "${EUID}" -eq 0 ]]; then
+            log_err "Run 'olms virtual --gui' as your normal desktop user."
+            exit 1
+        fi
+        local ardour_gui
+        ardour_gui="$(resolve_ardour_gui_bin)"
+        local session_arg=()
+        find_active_session && session_arg=("${OLMS_SESSION_FILE}")
+        # Release user.slice Core 0 shield so desktop Ardour 9 RT threads never starve sshd/desktop
+        sudo "${OLMS_SHIELD_BIN}" --release-user || true
+        get_cpu_topology
+        export JACK_DEFAULT_SERVER="olms"
+        export JACK_PROMISCUOUS_SERVER="audio"
+        exec taskset -c "${OLMS_AUDIO_CPUS}" "${ardour_gui}" --no-splash "${session_arg[@]}"
+    else
+        run_ctl start olms-ardour.service
+    fi
+}
+
+cmd_stop() {
+    run_ctl stop olms-prod.target olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    olms_update_status mode=idle phase=idle ready=false missing_usb="" message="OLMS engine stopped (idle)."
+    log_info "OLMS stopped cleanly (idle)."
+}
+
+cmd_status() {
+    if [[ "${1:-}" == "--json" ]]; then
+        if [[ -f "${OLMS_STATUS_FILE}" ]]; then
+            cat "${OLMS_STATUS_FILE}"
+        else
+            echo '{"mode":"idle","phase":"idle","ready":false}'
+        fi
+        return 0
+    fi
+    echo "=== OLMS Core v${OLMS_VERSION} Status ==="
+    if [[ -f "${OLMS_STATUS_FILE}" ]]; then
+        python3 - "${OLMS_STATUS_FILE}" <<'EOF_PY'
+import json, sys
+from pathlib import Path
+d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for k in ("mode", "op_state", "phase", "ready", "osc_port", "missing_usb", "message", "updated_at"):
+    if k in d:
+        print(f"  {k:12s}: {d[k]}")
+EOF_PY
+    else
+        echo "  status.json not present (engine idle)."
+    fi
+    echo "--- systemd units ---"
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-ardour.service; do
+        printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
+    done
+}
+
+cmd_health() {
+    if [[ ! -f "${OLMS_HEALTH_FILE}" ]]; then
+        echo '{"status":"unknown","message":"health-guard not running"}'
+        return 0
+    fi
+    if [[ "${1:-}" == "--json" ]]; then
+        cat "${OLMS_HEALTH_FILE}"
+    else
+        echo "=== OLMS Health Report ==="
+        cat "${OLMS_HEALTH_FILE}"
+    fi
+}
+
+case "${1:-}" in
+    prod)         shift; cmd_prod "$@" ;;
+    local)        shift; cmd_local "$@" ;;
+    test)         shift; cmd_test "$@" ;;
+    virtual)      shift; cmd_virtual "$@" ;;
+    stop|idle)    shift; cmd_stop "$@" ;;
+    show-mode)    olms_set_op_state show ;;
+    config-mode)  olms_set_op_state config ;;
+    set-profile)
+        shift
+        if [[ "${EUID}" -ne 0 && ! -w "${OLMS_ETC_DIR}" ]]; then
+            exec sudo "${OLMS_TOOLS_DIR}/olms-profile.sh" set-profile "$@"
+        fi
+        exec "${OLMS_TOOLS_DIR}/olms-profile.sh" set-profile "$@"
+        ;;
+    probe-usb)    shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-usb "$@" ;;
+    latency-test) shift; exec "${OLMS_TOOLS_DIR}/olms-latency-test.sh" "$@" ;;
+    usb-topology) shift; exec "${OLMS_TOOLS_DIR}/olms-usb-topology.sh" "$@" ;;
+    status)       shift; cmd_status "$@" ;;
+    health)       shift; cmd_health "$@" ;;
+    --version|-v) echo "OLMS Core v${OLMS_VERSION}" ;;
+    -h|--help|"") usage ;;
+    *)            log_err "Unknown command: $1"; usage; exit 1 ;;
+esac

@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# Group-based audio and low-latency timer permissions (zero hardcoded users).
+SUBSYSTEM=="sound", GROUP="audio", MODE="0660"
+KERNEL=="controlC[0-9]*", GROUP="audio", MODE="0660"
+KERNEL=="pcmC[0-9]*D[0-9]*[cp]", GROUP="audio", MODE="0660"
+KERNEL=="midiC[0-9]*D[0-9]*", GROUP="audio", MODE="0660"
+KERNEL=="seq", GROUP="audio", MODE="0660"
+KERNEL=="timer", GROUP="audio", MODE="0660"
+KERNEL=="cpu_dma_latency", GROUP="realtime", MODE="0660"
+KERNEL=="rtc0", GROUP="realtime", MODE="0660"
+KERNEL=="hpet", GROUP="realtime", MODE="0660"

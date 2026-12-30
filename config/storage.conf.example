@@ -1,0 +1,23 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# OLMS Recording Storage & Health Guard Thresholds
+# Copy to /etc/olms/storage.conf and customize as needed.
+OLMS_RECORDING_DIR="/mnt/olms-rec"
+OLMS_DISK_WARN_PCT=20
+OLMS_DISK_CRIT_PCT=10
+OLMS_TEMP_WARN_C=75
+OLMS_TEMP_CRIT_C=85
