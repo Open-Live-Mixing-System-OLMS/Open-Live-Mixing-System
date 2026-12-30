@@ -17,7 +17,7 @@
 # Maintainer: Francesco Nano <francesco.nano@openlivemixingsystem.org>
 pkgname=olms-core
 pkgver=2.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Open Live Mixing System (OLMS) Core v2.0 — deterministic headless systemd mixer engine"
 arch=('any')
 url="https://github.com/Open-Live-Mixing-System-OLMS/Open-Live-Mixing-System"
@@ -33,13 +33,15 @@ depends=(
     'python'
     'usbutils'
     'pciutils'
+    'nodejs'
+    'open-stage-control'
 )
 optdepends=(
     'xorg-server: Ardour 9 GUI developer test mode (olms test)'
     'firefox: Local all-in-one browser console (olms local)'
     'chromium: Alternative local all-in-one browser console'
 )
-backup=('etc/olms/storage.conf')
+backup=('etc/olms/storage.conf' 'etc/olms/webui.conf')
 install=olms.install
 source=()
 sha256sums=()

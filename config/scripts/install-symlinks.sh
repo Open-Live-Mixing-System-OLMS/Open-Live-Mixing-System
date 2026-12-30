@@ -85,6 +85,9 @@ mkdir -p "${DESTDIR}/etc/olms"
 if [[ ! -e "${DESTDIR}/etc/olms/storage.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/storage.conf.example" "${DESTDIR}/etc/olms/storage.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/webui.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/webui.conf.example" "${DESTDIR}/etc/olms/webui.conf"
+fi
 
 # systemd system units
 SYSTEMD_UNITS=(
@@ -97,6 +100,7 @@ SYSTEMD_UNITS=(
     "olms-audio-prep.service"
     "olms-jack@.service"
     "olms-ardour.service"
+    "olms-webui.service"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -114,6 +118,7 @@ LIB_EXEC_FILES=(
     "jack-start.sh"
     "ardour-start.sh"
     "health-guard.sh"
+    "webui-start.sh"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -121,6 +126,7 @@ done
 LIB_DATA_FILES=(
     "common.sh"
     "mode-state.sh"
+    "webui-bind-guard.cjs"
 )
 for f in "${LIB_DATA_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0644
@@ -146,6 +152,14 @@ DIAG_FILES=(
 )
 for f in "${DIAG_FILES[@]}"; do
     install_item "${REPO_ROOT}/tools/diag/${f}" "/usr/share/olms/tools/diag/${f}" 0755
+done
+
+WEBUI_FILES=(
+    "olms-diag.json"
+    "custom-module.js"
+)
+for f in "${WEBUI_FILES[@]}"; do
+    install_item "${REPO_ROOT}/webui/${f}" "/usr/share/olms/webui/${f}" 0644
 done
 
 MODE_LABEL="symlink"

@@ -102,7 +102,7 @@ if [[ "${OLMS_CUR_HOME}" != "/var/lib/olms" || "${OLMS_CUR_SHELL}" != "/usr/bin/
 fi
 usermod -aG audio,realtime olms
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/olms.conf
-mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache
+mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control
 chown -R olms:audio /var/lib/olms
 udevadm control --reload-rules
 udevadm trigger --subsystem-match=sound || true

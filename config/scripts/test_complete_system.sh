@@ -115,6 +115,35 @@ else
     check_warn "JACK server 'olms' not currently running."
 fi
 
+# 8b. Headless Web UI (Open Stage Control) runtime & assets
+if command -v node >/dev/null 2>&1; then
+    check_pass "Node.js runtime present: $(node --version)"
+else
+    check_fail "Node.js runtime missing."
+fi
+
+if command -v open-stage-control >/dev/null 2>&1; then
+    check_pass "Open Stage Control binary present: $(command -v open-stage-control)"
+else
+    check_fail "open-stage-control binary missing (install open-stage-control-node)."
+fi
+
+for wf in /usr/share/olms/webui/olms-diag.json /usr/share/olms/webui/custom-module.js /usr/lib/olms/webui-start.sh /usr/lib/olms/webui-bind-guard.cjs /etc/systemd/system/olms-webui.service; do
+    if [[ -r "${wf}" ]]; then
+        check_pass "Web UI file installed: ${wf}"
+    else
+        check_fail "Web UI file missing: ${wf}"
+    fi
+done
+
+if systemctl is-active --quiet olms-webui.service 2>/dev/null; then
+    w_slice="$(systemctl show -p Slice --value olms-webui.service 2>/dev/null || true)"
+    w_cpus="$(systemctl show -p AllowedCPUs --value olms-webui.service 2>/dev/null || true)"
+    check_pass "olms-webui.service active (Slice=${w_slice}, AllowedCPUs=${w_cpus})"
+else
+    check_warn "olms-webui.service not active (starts with olms prod/local/test/virtual/idle)."
+fi
+
 # 9. Legacy leftovers removed
 for leftover in /etc/security/limits.d/audio.conf /etc/systemd/system/jack.service /etc/systemd/system/olms-runtime-permissions.service /etc/profile.d/olms-x11.sh; do
     if [[ -e "${leftover}" || -L "${leftover}" ]]; then

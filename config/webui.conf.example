@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# OLMS headless Open Stage Control Web UI configuration (/etc/olms/webui.conf)
+OLMS_WEBUI_PORT=8080
+OLMS_WEBUI_OSC_PORT=8000
+OLMS_WEBUI_BIND_LOCAL=127.0.0.1
+OLMS_WEBUI_BIND_PROD=0.0.0.0
+OLMS_WEBUI_LOCAL_ALLOW_LAN=0
+OLMS_OSC_PORT=3819
+OLMS_WEBUI_SESSION=/usr/share/olms/webui/olms-diag.json
+OLMS_WEBUI_CUSTOM_MODULE=/usr/share/olms/webui/custom-module.js
+OLMS_MIDI_DEVICE=""

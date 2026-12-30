@@ -40,6 +40,23 @@ run_ctl() {
     fi
 }
 
+wait_webui_ready() {
+    local port="$1"
+    local timeout="${2:-10}"
+    python3 - "${port}" "${timeout}" <<EOF_PY
+import socket, sys, time
+port = int(sys.argv[1])
+deadline = time.monotonic() + float(sys.argv[2])
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.25)
+sys.exit(1)
+EOF_PY
+}
+
 usage() {
     cat <<USAGE
 OLMS Core v${OLMS_VERSION} — Open Live Mixing System CLI
@@ -47,11 +64,12 @@ OLMS Core v${OLMS_VERSION} — Open Live Mixing System CLI
 Usage: olms <command> [options]
 
 Modes:
-  prod                    Start headless production mixer (zero X11, Core 2..N-1)
-  local [URL]             Start headless mixer + local browser pinned to Core 0
-  test                    Start JACK via systemd + Ardour 9 GUI as desktop user
-  virtual [--gui]         Start virtual loopback (snd-aloop) engine (+ optional GUI)
-  stop | idle             Stop all OLMS audio services cleanly
+  prod                    Start headless production mixer + LAN Web UI (zero X11)
+  local [URL]             Start headless mixer + local Web UI/browser on Core 0
+  test                    Start JACK + Ardour 9 GUI + local Web UI
+  virtual [--gui]         Start virtual loopback (snd-aloop) engine + local Web UI
+  idle                    Stop audio engine, keep Web UI up with clean idle banner
+  stop                    Stop all OLMS services including Web UI
 
 Operation & Profiles:
   show-mode               Lock live edits (SHOW MODE) and unmute if ready
@@ -62,22 +80,51 @@ Operation & Profiles:
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
   usb-topology [--json]   Map PCI USB controllers, audio & storage collisions
-  status [--json]         Show engine status and systemd unit states
+  status [--json]         Show engine status, Web UI URL & systemd unit states
   health [--json]         Show thermal, disk & power health report
   --version | -v          Print version
 USAGE
 }
 
-cmd_prod() {
-    olms_update_status mode=prod ready=false phase=00 message="Starting OLMS headless production mode..."
+ensure_prod_target_mode() {
+    local mode="$1"
+    local port="$2"
+    # Restore user.slice Core 0 shield if previously released by olms test/virtual --gui
+    if [[ ! -f /run/systemd/system/user.slice.d/10-olms-cpus.conf ]] && systemctl is-active --quiet olms-rt-tuning.service 2>/dev/null; then
+        run_ctl restart olms-rt-tuning.service
+    fi
+    if systemctl is-active --quiet olms-ardour.service 2>/dev/null && olms_osc_cmd probe "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1; then
+        olms_update_status mode="${mode}" phase=06 ready=true osc_port="${OLMS_OSC_PORT}" webui_port="${port}" message="READY — OLMS headless engine active (${mode})."
+    else
+        olms_update_status mode="${mode}" ready=false phase=00 webui_port="${port}" message="Starting OLMS ${mode} mode..."
+    fi
     run_ctl start olms-prod.target
-    log_info "OLMS prod target started. Check status with: olms status"
+    run_ctl restart olms-webui.service
+}
+
+cmd_prod() {
+    local port
+    port="$(olms_get_webui_port)"
+    ensure_prod_target_mode prod "${port}"
+    log_info "OLMS prod target started (Web UI: $(olms_get_webui_url prod)). Check status with: olms status"
 }
 
 cmd_local() {
-    local url="${1:-http://127.0.0.1:8080}"
-    olms_update_status mode=local ready=false phase=00 message="Starting OLMS local console mode..."
-    run_ctl start olms-prod.target
+    local port
+    port="$(olms_get_webui_port)"
+    local url="${1:-http://127.0.0.1:${port}}"
+    ensure_prod_target_mode local "${port}"
+    if wait_webui_ready "${port}" 10; then
+        log_info "Web UI ready at ${url}"
+    else
+        log_warn "Web UI did not open 127.0.0.1:${port} within 10 s; check: journalctl -u olms-webui.service"
+    fi
+
+    if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+        log_info "No graphical display detected in this shell; open ${url} locally or on a display session."
+        return 0
+    fi
+
     local browser=""
     for b in firefox chromium google-chrome xdg-open; do
         if command -v "${b}" >/dev/null 2>&1; then
@@ -86,7 +133,7 @@ cmd_local() {
         fi
     done
     if [[ -z "${browser}" ]]; then
-        log_warn "No local browser found (install firefox or chromium). Engine is running headless."
+        log_warn "No local browser found (install firefox or chromium). Engine & Web UI running headless at ${url}."
         return 0
     fi
     get_cpu_topology
@@ -96,7 +143,7 @@ cmd_local() {
 
 cmd_test() {
     if [[ "${EUID}" -eq 0 ]]; then
-        log_err "Run 'olms test' as your normal desktop user (never as root)."
+        log_err "Run olms test as your normal desktop user (never as root)."
         exit 1
     fi
     local ardour_gui
@@ -105,7 +152,9 @@ cmd_test() {
         exit 1
     }
 
-    olms_update_status mode=test ready=false phase=00 message="Preparing GUI test mode..."
+    local port
+    port="$(olms_get_webui_port)"
+    olms_update_status mode=test ready=false phase=00 webui_port="${port}" message="Preparing GUI test mode..."
     run_ctl stop olms-ardour.service || true
     run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-audio-prep.service
     # Release user.slice Core 0 shield so desktop Ardour 9 RT threads never starve sshd/desktop
@@ -114,7 +163,7 @@ cmd_test() {
     local backend="alsa"
     if [[ -z "$(olms_alsa_find_usb_card || true)" ]]; then
         backend="aloop"
-        log_warn "No USB audio interface found; falling back to 'aloop' backend."
+        log_warn "No USB audio interface found; falling back to aloop backend."
     fi
     run_ctl start "olms-jack@${backend}.service"
     jack_wait -s olms -w -t 15
@@ -125,7 +174,8 @@ cmd_test() {
     fi
 
     get_cpu_topology
-    olms_update_status mode=test phase=06 ready=true message="Ardour 9 GUI test mode active (${backend})."
+    olms_update_status mode=test phase=06 ready=true webui_port="${port}" message="Ardour 9 GUI test mode active (${backend})."
+    run_ctl restart olms-webui.service || true
     export JACK_DEFAULT_SERVER="olms"
     export JACK_PROMISCUOUS_SERVER="audio"
     export JACK_NO_AUDIO_RESERVATION="1"
@@ -135,13 +185,15 @@ cmd_test() {
 cmd_virtual() {
     local with_gui=0
     [[ "${1:-}" == "--gui" ]] && with_gui=1
-    olms_update_status mode=virtual ready=false phase=00 message="Starting virtual (snd-aloop) mode..."
+    local port
+    port="$(olms_get_webui_port)"
+    olms_update_status mode=virtual ready=false phase=00 webui_port="${port}" message="Starting virtual (snd-aloop) mode..."
     run_ctl stop olms-ardour.service olms-jack@alsa.service || true
     run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-health-guard.service
     run_ctl start olms-jack@aloop.service
     if (( with_gui )); then
         if [[ "${EUID}" -eq 0 ]]; then
-            log_err "Run 'olms virtual --gui' as your normal desktop user."
+            log_err "Run olms virtual --gui as your normal desktop user."
             exit 1
         fi
         local ardour_gui
@@ -151,51 +203,80 @@ cmd_virtual() {
         # Release user.slice Core 0 shield so desktop Ardour 9 RT threads never starve sshd/desktop
         sudo "${OLMS_SHIELD_BIN}" --release-user || true
         get_cpu_topology
+        olms_update_status mode=virtual phase=06 ready=true webui_port="${port}" message="Virtual GUI mode active (snd-aloop)."
+        run_ctl restart olms-webui.service || true
         export JACK_DEFAULT_SERVER="olms"
         export JACK_PROMISCUOUS_SERVER="audio"
         exec taskset -c "${OLMS_AUDIO_CPUS}" "${ardour_gui}" --no-splash "${session_arg[@]}"
     else
         run_ctl start olms-ardour.service
+        run_ctl restart olms-webui.service
+        log_info "OLMS virtual mode started (Web UI: $(olms_get_webui_url virtual))."
     fi
 }
 
+cmd_idle() {
+    local port
+    port="$(olms_get_webui_port)"
+    run_ctl stop olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
+    run_ctl restart olms-webui.service
+    log_info "OLMS audio engine stopped (idle). Web UI active at $(olms_get_webui_url idle)."
+}
+
 cmd_stop() {
-    run_ctl stop olms-prod.target olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
-    olms_update_status mode=idle phase=idle ready=false missing_usb="" message="OLMS engine stopped (idle)."
-    log_info "OLMS stopped cleanly (idle)."
+    local port
+    port="$(olms_get_webui_port)"
+    run_ctl stop olms-prod.target olms-webui.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
+    log_info "OLMS stopped cleanly (all services including Web UI)."
 }
 
 cmd_status() {
+    local cur_mode webui_state webui_url
+    cur_mode="$(olms_get_status_field mode idle)"
+    webui_state="$(systemctl is-active olms-webui.service 2>/dev/null || true)"
+    webui_url="$(olms_get_webui_url "${cur_mode}")"
+
     if [[ "${1:-}" == "--json" ]]; then
-        if [[ -f "${OLMS_STATUS_FILE}" ]]; then
-            cat "${OLMS_STATUS_FILE}"
-        else
-            echo '{"mode":"idle","phase":"idle","ready":false}'
-        fi
+        python3 - "${OLMS_STATUS_FILE}" "${webui_state:-inactive}" "${webui_url}" <<EOF_PY
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_file():
+    d = json.loads(p.read_text(encoding="utf-8"))
+else:
+    d = {"mode": "idle", "phase": "idle", "ready": False}
+d["webui_active"] = (sys.argv[2] == "active")
+d["webui_state"] = sys.argv[2]
+d["webui_url"] = sys.argv[3]
+print(json.dumps(d, indent=2))
+EOF_PY
         return 0
     fi
     echo "=== OLMS Core v${OLMS_VERSION} Status ==="
     if [[ -f "${OLMS_STATUS_FILE}" ]]; then
-        python3 - "${OLMS_STATUS_FILE}" <<'EOF_PY'
+        python3 - "${OLMS_STATUS_FILE}" <<EOF_PY
 import json, sys
 from pathlib import Path
 d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-for k in ("mode", "op_state", "phase", "ready", "osc_port", "missing_usb", "message", "updated_at"):
+for k in ("mode", "op_state", "phase", "ready", "osc_port", "webui_port", "missing_usb", "message", "updated_at"):
     if k in d:
         print(f"  {k:12s}: {d[k]}")
 EOF_PY
     else
         echo "  status.json not present (engine idle)."
     fi
+    echo "  webui_url   : ${webui_url} (${webui_state:-inactive})"
     echo "--- systemd units ---"
-    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-ardour.service; do
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-ardour.service olms-webui.service; do
         printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
     done
 }
 
 cmd_health() {
     if [[ ! -f "${OLMS_HEALTH_FILE}" ]]; then
-        echo '{"status":"unknown","message":"health-guard not running"}'
+        echo status:unknown
         return 0
     fi
     if [[ "${1:-}" == "--json" ]]; then
@@ -211,7 +292,8 @@ case "${1:-}" in
     local)        shift; cmd_local "$@" ;;
     test)         shift; cmd_test "$@" ;;
     virtual)      shift; cmd_virtual "$@" ;;
-    stop|idle)    shift; cmd_stop "$@" ;;
+    idle)         shift; cmd_idle "$@" ;;
+    stop)         shift; cmd_stop "$@" ;;
     show-mode)    olms_set_op_state show ;;
     config-mode)  olms_set_op_state config ;;
     set-profile)

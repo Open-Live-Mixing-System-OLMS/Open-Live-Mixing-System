@@ -25,6 +25,7 @@ OLMS_ACTIVE_PROFILE_DIR="${OLMS_ACTIVE_PROFILE_DIR:-/var/lib/olms/profiles/activ
 OLMS_ETC_DIR="${OLMS_ETC_DIR:-/etc/olms}"
 OLMS_HW_PROFILE_FILE="${OLMS_HW_PROFILE_FILE:-/etc/olms/hardware-profile.json}"
 OLMS_STORAGE_CONF="${OLMS_STORAGE_CONF:-/etc/olms/storage.conf}"
+OLMS_WEBUI_CONF="${OLMS_WEBUI_CONF:-/etc/olms/webui.conf}"
 OLMS_STATUS_FILE="${OLMS_STATUS_FILE:-/run/olms/status.json}"
 OLMS_HEALTH_FILE="${OLMS_HEALTH_FILE:-/run/olms/health.json}"
 OLMS_LATENCY_FILE="${OLMS_LATENCY_FILE:-/run/olms/latency-test.json}"
@@ -185,4 +186,48 @@ find_active_session() {
     OLMS_SESSION_DIR="$(dirname "${ardour_file}")"
     OLMS_SESSION_NAME="$(basename "${ardour_file}" .ardour)"
     export OLMS_SESSION_FILE OLMS_SESSION_DIR OLMS_SESSION_NAME
+}
+
+# Read Web UI port/bind host from /etc/olms/webui.conf (defaults if absent)
+olms_get_webui_bind_host() {
+    local mode="${1:-$(olms_get_status_field mode idle)}"
+    local bind_local="127.0.0.1"
+    local bind_prod="0.0.0.0"
+    local allow_lan="0"
+    if [[ -f "${OLMS_WEBUI_CONF}" ]]; then
+        read -r bind_local bind_prod allow_lan < <(
+            # shellcheck disable=SC1090
+            source "${OLMS_WEBUI_CONF}"
+            printf "%s %s %s\n"                 "${OLMS_WEBUI_BIND_LOCAL:-127.0.0.1}"                 "${OLMS_WEBUI_BIND_PROD:-0.0.0.0}"                 "${OLMS_WEBUI_LOCAL_ALLOW_LAN:-0}"
+        )
+    fi
+    if [[ "${mode}" == "prod" || "${allow_lan}" == "1" ]]; then
+        echo "${bind_prod}"
+    else
+        echo "${bind_local}"
+    fi
+}
+
+olms_get_webui_port() {
+    local port="8080"
+    if [[ -f "${OLMS_WEBUI_CONF}" ]]; then
+        port="$(
+            # shellcheck disable=SC1090
+            source "${OLMS_WEBUI_CONF}"
+            echo "${OLMS_WEBUI_PORT:-8080}"
+        )"
+    fi
+    echo "${port}"
+}
+
+olms_get_webui_url() {
+    local mode="${1:-$(olms_get_status_field mode idle)}"
+    local host port
+    host="$(olms_get_webui_bind_host "${mode}")"
+    port="$(olms_get_webui_port)"
+    if [[ "${host}" == "0.0.0.0" || "${host}" == "::" ]]; then
+        echo "http://0.0.0.0:${port}"
+    else
+        echo "http://${host}:${port}"
+    fi
 }
