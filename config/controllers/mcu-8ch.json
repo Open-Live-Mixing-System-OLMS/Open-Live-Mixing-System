@@ -1,0 +1,16 @@
+{
+  "id": "mcu-8ch",
+  "name": "Mackie Control (MCU) 8-Fader Wing",
+  "protocol": "mcu",
+  "enabled": true,
+  "role": "master",
+  "match_name": "X-Touch|Mackie|MCU|Platform|FaderPort|OLMS-MCU|VirMIDI",
+  "fader_count": 8,
+  "master_channel": 8,
+  "mute_note_base": 16,
+  "solo_note_base": 8,
+  "bank_prev_note": 46,
+  "bank_next_note": 47,
+  "feedback": true,
+  "notes": "14-bit Pitch Bend faders ch 0..7 (bank slots 1..8) + ch 8 (Master); Note On 16..23 Mute, 8..15 Solo, 46/47 Bank prev/next."
+}

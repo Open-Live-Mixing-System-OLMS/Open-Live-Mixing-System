@@ -1,0 +1,19 @@
+{
+  "id": "generic-midi-8ch",
+  "name": "Generic USB-MIDI / DIY 8-Fader Surface",
+  "protocol": "generic_midi",
+  "enabled": true,
+  "role": "master",
+  "match_name": "OLMS-MIDI|Arduino|Teensy|ESP32|Launch|nanoKONTROL|MIDI Mix|Generic",
+  "midi_channel": 0,
+  "fader_cc_base": 1,
+  "fader_count": 8,
+  "master_cc": 9,
+  "mute_cc_base": 16,
+  "mute_note_base": 0,
+  "solo_cc_base": 24,
+  "bank_prev_cc": 32,
+  "bank_next_cc": 33,
+  "feedback": true,
+  "notes": "Standard CC/Note mapping for commercial USB-MIDI and DIY Arduino/Teensy/ESP32 controllers."
+}

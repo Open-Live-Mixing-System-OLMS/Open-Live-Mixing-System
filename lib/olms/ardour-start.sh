@@ -58,13 +58,18 @@ cmd_start() {
     mkdir -p "${XDG_CONFIG_HOME}/ardour9" "${XDG_CACHE_HOME}"
     # Match Ardour DSP worker thread count 1:1 to shielded audio RT cores
     # (prevents default all-but-1 oversubscription inside olms-audio.slice).
-    python3 - "${XDG_CONFIG_HOME}/ardour9/config" "${OLMS_AUDIO_CORE_COUNT}" <<'EOF_PY'
+    local ardour_protos="osc"
+    if [[ -f "${OLMS_WEBUI_CONF}" ]]; then
+        ardour_protos="$(source "${OLMS_WEBUI_CONF}" && echo "${OLMS_ARDOUR_CONTROL_PROTOCOLS:-osc}")"
+    fi
+    python3 - "${XDG_CONFIG_HOME}/ardour9/config" "${OLMS_AUDIO_CORE_COUNT}" "${ardour_protos}" <<'EOF_PY'
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
 dsp_cores = str(sys.argv[2])
+ardour_protos = [x.strip().lower() for x in sys.argv[3].split(",") if x.strip()]
 desired = {
     "denormal-protection": "1",
     "capture-buffer-seconds": "3",
@@ -93,6 +98,26 @@ for name, val in desired.items():
         existing[name].attrib["value"] = val
     else:
         ET.SubElement(cfg, "Option", {"name": name, "value": val})
+
+PROTO_MAP = {
+    "osc": "Open Sound Control (OSC)",
+    "generic_midi": "Generic MIDI",
+    "generic-midi": "Generic MIDI",
+    "midi": "Generic MIDI",
+    "mackie": "Mackie",
+    "mcu": "Mackie",
+}
+want_names = {PROTO_MAP[p] for p in ardour_protos if p in PROTO_MAP}
+if want_names and want_names != {"Open Sound Control (OSC)"}:
+    cps = root.find("ControlProtocols")
+    if cps is None:
+        cps = ET.SubElement(root, "ControlProtocols")
+    existing_cp = {el.attrib.get("name"): el for el in cps.findall("Protocol")}
+    for pname in sorted(want_names):
+        if pname in existing_cp:
+            existing_cp[pname].attrib["active"] = "1"
+        else:
+            ET.SubElement(cps, "Protocol", {"name": pname, "active": "1"})
 
 ET.indent(tree, space="  ")
 tree.write(cfg_path, encoding="UTF-8", xml_declaration=True)

@@ -35,6 +35,9 @@ OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
 OLMS_WEBUI_SESSION="/usr/share/olms/webui/olms-diag.json"
 OLMS_WEBUI_CUSTOM_MODULE="/usr/share/olms/webui/custom-module.js"
 OLMS_MIDI_DEVICE=""
+OLMS_AUTH_FILE="${OLMS_AUTH_FILE:-/etc/olms/auth.json}"
+OLMS_CONTROLLERS_DIR="${OLMS_CONTROLLERS_DIR:-/etc/olms/controllers}"
+OLMS_CTRL_OSC_PORT="${OLMS_CTRL_OSC_PORT:-8001}"
 
 if [[ -f "${OLMS_WEBUI_CONF}" ]]; then
     # shellcheck disable=SC1090
@@ -69,6 +72,9 @@ export OLMS_WEBUI_OSC_PORT
 export OLMS_OSC_PORT
 export OLMS_STATUS_FILE
 export OLMS_HW_PROFILE_FILE
+export OLMS_AUTH_FILE
+export OLMS_CONTROLLERS_DIR
+export OLMS_CTRL_OSC_PORT
 
 OSC_CACHE_DIR="${XDG_CACHE_HOME}/open-stage-control"
 mkdir -p "${OSC_CACHE_DIR}"

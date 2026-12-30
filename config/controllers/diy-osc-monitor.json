@@ -1,0 +1,13 @@
+{
+  "id": "diy-osc-monitor",
+  "name": "DIY / Third-Party Scoped OSC Monitor Surface",
+  "protocol": "osc",
+  "enabled": true,
+  "role": "musician",
+  "aux_sends": [1],
+  "visible_channels": [1, 2, 5, 6],
+  "peer_match": "",
+  "osc_base": "/olms/ext/mon",
+  "feedback": true,
+  "notes": "Example open OSC surface restricted via auth.json rules to Aux 1 and visible_channels [1,2,5,6]. Send to UDP 8001."
+}

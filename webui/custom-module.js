@@ -25,12 +25,20 @@
 "use strict";
 
 const fs = nativeRequire("fs");
+const path = nativeRequire("path");
+const dgram = nativeRequire("dgram");
+const { createAuthManager } = require("./olms-auth.js");
+const { createControllerHub } = require("./olms-controllers.js");
 
 const STATUS_FILE = process.env.OLMS_STATUS_FILE || "/run/olms/status.json";
 const HW_PROFILE_FILE = process.env.OLMS_HW_PROFILE_FILE || "/etc/olms/hardware-profile.json";
 const ARDOUR_HOST = "127.0.0.1";
 const ARDOUR_PORT = Number(process.env.OLMS_OSC_PORT || "3819");
 const REPLY_PORT = Number(process.env.OLMS_WEBUI_OSC_PORT || "8000");
+const AUTH_FILE = process.env.OLMS_AUTH_FILE || "/etc/olms/auth.json";
+const CTRL_DIR = process.env.OLMS_CONTROLLERS_DIR || "/etc/olms/controllers";
+const CTRL_PORT = Number(process.env.OLMS_CTRL_OSC_PORT || "8001");
+const BIND_HOST = process.env.OLMS_WEBUI_BIND_HOST || "127.0.0.1";
 
 // Verified on Ardour 9.11.0 (Spike 2A):
 //   bank_size=0 (all strips), strip_types=255 (AT, B, V, MA, MO), feedback=159 (path-suffixed)
@@ -93,7 +101,11 @@ let nameToSsid = {};
 let ssidToMeta = {};
 let pendingStrips = {};
 let stripRefreshTimer = null;
+let allSendsTimers = [];
+const authMgr = createAuthManager(fs, AUTH_FILE);
+let ctrlHub = null;
 let stripCache = {}; // ssid -> { fader, gainDb, mute, solo, pan, trimDb, meter }
+let masterState = { fader: 0.7817, gainDb: 0.0, mute: 0, meter: -193.0 };
 
 // Send maps: sourceSsid -> { idx: { targetSsid, targetName, fader, enable } }
 let sendsBySsid = {};
@@ -146,8 +158,134 @@ function sendArdourRaw(address, args) {
     });
 }
 
-function emitUI(address, ...vals) {
+function emitClient(clientId, address, ...vals) {
+    if (!clientId) return;
+    receive(address, ...vals, { clientId: clientId });
+}
+
+function emitAll(address, ...vals) {
     receive(address, ...vals);
+}
+
+function emitMasters(address, ...vals) {
+    const ids = authMgr.getMasterClientIds();
+    for (const cid of ids) {
+        emitClient(cid, address, ...vals);
+    }
+}
+
+function emitUI(address, ...vals) {
+    if (
+        address.startsWith("/olms/engine/") ||
+        address.startsWith("/olms/tier/") ||
+        address.startsWith("/olms/meta/") ||
+        address === "/olms/diag/banner"
+    ) {
+        emitAll(address, ...vals);
+        return;
+    }
+    emitMasters(address, ...vals);
+}
+
+function getAuthContext() {
+    return {
+        maxInputs: tierSpec.inputs || 48,
+        maxAux: tierSpec.aux || 16,
+        opState: (engineStatus && engineStatus.op_state) || "show",
+    };
+}
+
+function pushAuthStateToClient(clientId, session) {
+    const pub = authMgr.getPublicPayload(session);
+    emitClient(clientId, "/olms/auth/state", JSON.stringify(pub));
+    emitClient(clientId, "/olms/auth/authenticated", pub.authenticated ? 1 : 0);
+    emitClient(clientId, "/olms/auth/role", pub.role);
+    emitClient(clientId, "/olms/auth/user", pub.username || (pub.authenticated ? "ok" : "locked"));
+    emitClient(clientId, "/olms/auth/active_aux", pub.activeAux || 0);
+    emitClient(clientId, "/olms/auth/aux_sends", JSON.stringify(pub.aux_sends));
+    emitClient(clientId, "/olms/auth/visible_channels", JSON.stringify(pub.visible_channels));
+    emitClient(clientId, "/olms/auth/is_master", pub.authenticated && pub.role === "master" ? 1 : 0);
+    emitClient(clientId, "/olms/auth/is_musician", pub.authenticated && pub.role === "musician" ? 1 : 0);
+    emitClient(clientId, "/olms/auth/need_login", pub.authenticated ? 0 : 1);
+    if (pub.authenticated && pub.role === "musician" && pub.activeAux > 0) {
+        pushMusicianAuxState(clientId, session, pub.activeAux);
+    }
+}
+
+function pushAuthAndCtrlDiag() {
+    const a = authMgr.getStats();
+    const c = ctrlHub ? ctrlHub.getStatus() : { port: CTRL_PORT, profileNames: "-", peerCount: 0, peersSummary: "none", receivedCount: 0, lastEvent: "-" };
+    emitMasters("/olms/auth/diag_users", `${a.userCount} in auth.json | active: ${a.activeSummary}`);
+    emitMasters("/olms/auth/diag_rejected", `${a.rejectedCount}`);
+    emitMasters("/olms/auth/diag_last_rejected", a.lastRejected);
+    emitMasters("/olms/auth/diag_error", a.authError || "OK");
+    emitMasters("/olms/ctrl/diag_port", `UDP ${c.bindHost || BIND_HOST}:${c.port}`);
+    emitMasters("/olms/ctrl/diag_profiles", c.profileNames);
+    emitMasters("/olms/ctrl/diag_peers", `${c.peerCount} (${c.peersSummary})`);
+    emitMasters("/olms/ctrl/diag_rx", `${c.receivedCount}`);
+    emitMasters("/olms/ctrl/diag_last_event", c.lastEvent);
+}
+
+function pushMusicianAuxState(clientId, session, auxId) {
+    if (!session || !session.authenticated) return;
+    if (session.role === "musician" && !session.aux_sends.includes(auxId)) return;
+    const auxSsid = ssidOf(auxName(auxId));
+    const ast = auxSsid != null ? ensureStripState(auxSsid) : { fader: 0, mute: 0 };
+    emitClient(clientId, `/olms/mon/aux/${auxId}/fader`, ast.fader);
+    emitClient(clientId, `/olms/mon/aux/${auxId}/mute`, ast.mute);
+    const vis = session.role === "musician" && session.visible_channels.length > 0
+        ? session.visible_channels
+        : null;
+    for (let ch = 1; ch <= tierSpec.inputs; ch++) {
+        if (vis && !vis.includes(ch)) continue;
+        const chSsid = ssidOf(chName(ch));
+        const sendIdx = chSsid != null ? findSendIdxByTarget(chSsid, auxName(auxId)) : null;
+        const sObj = sendIdx != null ? sendsBySsid[chSsid][sendIdx] : null;
+        emitClient(clientId, `/olms/mon/aux/${auxId}/ch/${ch}/fader`, sObj ? sObj.fader : 0);
+        emitClient(clientId, `/olms/mon/aux/${auxId}/ch/${ch}/enable`, sObj ? sObj.enable : 0);
+    }
+}
+
+function broadcastAuxUpdateToAuthorized(auxId, chId, field, value) {
+    for (const s of authMgr.getAllSessions()) {
+        if (!s.authenticated) continue;
+        if (s.role === "musician") {
+            if (!s.aux_sends.includes(auxId)) continue;
+            if (chId != null && s.visible_channels.length > 0 && !s.visible_channels.includes(chId)) continue;
+        }
+        if (chId != null) {
+            emitClient(s.clientId, `/olms/mon/aux/${auxId}/ch/${chId}/${field}`, value);
+        } else {
+            emitClient(s.clientId, `/olms/mon/aux/${auxId}/${field}`, value);
+        }
+    }
+    if (ctrlHub) {
+        const addr = chId != null
+            ? `/olms/ext/aux/${auxId}/ch/${chId}/${field}`
+            : `/olms/ext/aux/${auxId}/${field}`;
+        const arg = field === "fader" ? fArg(value) : iArg(value ? 1 : 0);
+        ctrlHub.broadcastFeedback(addr, [arg], { auxId, chId });
+    }
+}
+
+function clearAllSendsTimers() {
+    for (const t of allSendsTimers) clearTimeout(t);
+    allSendsTimers = [];
+}
+
+function queryAllInputSendsStaggered() {
+    clearAllSendsTimers();
+    if (!engineConnected) return;
+    let delay = 0;
+    for (let ch = 1; ch <= tierSpec.inputs; ch++) {
+        const ssid = ssidOf(chName(ch));
+        if (ssid == null) continue;
+        const t = setTimeout(() => {
+            if (engineConnected) sendArdour("/strip/sends", [iArg(ssid)]);
+        }, delay);
+        allSendsTimers.push(t);
+        delay += 15;
+    }
 }
 
 // Ardour fader position (0..1) <-> dB approximation (matches Ardour gain curve closely)
@@ -296,6 +434,7 @@ function scheduleStripDiscoveryFinalize() {
         pushActiveBank();
         pushAllCachedRoutes();
         querySelectedChannelDetails();
+        queryAllInputSendsStaggered();
     }, 250);
 }
 
@@ -364,6 +503,7 @@ function checkStatusFile(force) {
         sendsBySsid = {};
         pluginsBySsid = {};
         stripCache = {};
+        clearAllSendsTimers();
     }
 }
 
@@ -415,6 +555,11 @@ function pushRouteToUI(name, st) {
             emitUI(`/olms/ch/${slot}/pan`, st.pan);
             emitUI(`/olms/ch/${slot}/trim`, st.trimDb);
             emitUI(`/olms/ch/${slot}/meter`, st.meter);
+            if (ctrlHub) {
+                ctrlHub.broadcastFeedback(`/olms/ext/ch/${slot}/fader`, [fArg(st.fader)]);
+                ctrlHub.broadcastFeedback(`/olms/ext/ch/${slot}/mute`, [iArg(st.mute)]);
+                ctrlHub.broadcastFeedback(`/olms/ext/ch/${slot}/solo`, [iArg(st.solo)]);
+            }
         }
     } else if ((m = name.match(/^Aux (\d+)$/))) {
         const idx = Number(m[1]);
@@ -422,6 +567,8 @@ function pushRouteToUI(name, st) {
         emitUI(`/olms/aux/${idx}/mute`, st.mute);
         emitUI(`/olms/aux/${idx}/solo`, st.solo);
         emitUI(`/olms/aux/${idx}/meter`, st.meter);
+        broadcastAuxUpdateToAuthorized(idx, null, "fader", st.fader);
+        broadcastAuxUpdateToAuthorized(idx, null, "mute", st.mute);
     } else if ((m = name.match(/^Group (\d+)$/))) {
         const idx = Number(m[1]);
         emitUI(`/olms/group/${idx}/fader`, st.fader);
@@ -452,6 +599,10 @@ function pushRouteToUI(name, st) {
         emitUI("/olms/sys/master/fader", st.fader);
         emitUI("/olms/sys/master/mute", st.mute);
         emitUI("/olms/sys/master/meter", st.meter);
+        if (ctrlHub) {
+            ctrlHub.broadcastFeedback("/olms/ext/master/fader", [fArg(st.fader)]);
+            ctrlHub.broadcastFeedback("/olms/ext/master/mute", [iArg(st.mute)]);
+        }
     } else if (name === "TalkBack") {
         emitUI("/olms/sys/talkback/fader", st.fader);
         emitUI("/olms/sys/talkback/mute", st.mute);
@@ -464,7 +615,9 @@ function pushRouteToUI(name, st) {
 }
 
 function pushAllCachedRoutes() {
+    pushRouteToUI("Master", masterState);
     for (const [name, ssid] of Object.entries(nameToSsid)) {
+        if (name === "Master") continue;
         if (stripCache[ssid]) pushRouteToUI(name, stripCache[ssid]);
     }
     for (let i = 1; i <= 8; i++) emitUI(`/olms/link/aux/${i}`, auxLinks[i] ? 1 : 0);
@@ -599,6 +752,19 @@ function findSendIdxByTarget(srcSsid, targetName) {
 }
 
 function sendStripControl(routeName, control, value, allowLink) {
+    if (routeName === "Master") {
+        if (control === "fader") {
+            const fv = Math.max(0.0, Math.min(1.0, Number(value) || 0.0));
+            sendArdour("/master/fader", [fArg(fv)]);
+            masterState.fader = fv;
+        } else if (control === "mute") {
+            const iv = value ? 1 : 0;
+            sendArdour("/master/mute", [iArg(iv)]);
+            masterState.mute = iv;
+        }
+        pushRouteToUI("Master", masterState);
+        return;
+    }
     const ssid = ssidOf(routeName);
     if (ssid == null) return;
     if (control === "fader") {
@@ -691,6 +857,13 @@ function sendRouteSend(srcSsid, targetName, field, value) {
             linkBusy = false;
         }
     }
+    if (srcMeta && srcMeta.name) {
+        const cm2 = srcMeta.name.match(/^Ch (\d+)$/);
+        const am2 = targetName.match(/^Aux (\d+)$/);
+        if (cm2 && am2) {
+            broadcastAuxUpdateToAuthorized(Number(am2[1]), Number(cm2[1]), field, field === "fader" ? Number(value) : (value ? 1 : 0));
+        }
+    }
     pushSendsToUI();
 }
 
@@ -778,18 +951,107 @@ module.exports = {
         pollTimer = setInterval(() => {
             applyProfileFromDisk(false);
             checkStatusFile(false);
+            authMgr.loadAuthIfChanged(false);
+            if (ctrlHub) ctrlHub.loadProfilesIfChanged(false);
         }, 1000);
 
+        ctrlHub = createControllerHub({
+            fs,
+            path,
+            dgram,
+            auth: authMgr,
+            ctrlDir: CTRL_DIR,
+            ctrlPort: CTRL_PORT,
+            bindHost: BIND_HOST,
+            callbacks: {
+                getContext: getAuthContext,
+                notifyStatus: pushAuthAndCtrlDiag,
+                setBank: (b) => {
+                    const maxBanks = Math.max(1, Math.floor(tierSpec.inputs / 8));
+                    currentBank = Math.max(1, Math.min(maxBanks, b));
+                    pushActiveBank();
+                    emitMasters("/olms/bank", currentBank);
+                },
+                shiftBank: (delta) => {
+                    const maxBanks = Math.max(1, Math.floor(tierSpec.inputs / 8));
+                    currentBank = Math.max(1, Math.min(maxBanks, currentBank + delta));
+                    pushActiveBank();
+                    emitMasters("/olms/bank", currentBank);
+                },
+                setBankChannelControl: (slot, act, val) => {
+                    const ch = (currentBank - 1) * 8 + slot;
+                    if (ch >= 1 && ch <= tierSpec.inputs && engineConnected) {
+                        sendStripControl(chName(ch), act, val, true);
+                    }
+                },
+                setMasterControl: (act, val) => {
+                    if (engineConnected) sendStripControl("Master", act, val, false);
+                },
+                setAuxControl: (auxId, act, val) => {
+                    if (auxId >= 1 && auxId <= tierSpec.aux && engineConnected) {
+                        sendStripControl(auxName(auxId), act, val, true);
+                    }
+                },
+                setAuxSendControl: (auxId, chId, field, val) => {
+                    if (!engineConnected) return;
+                    const chSsid = ssidOf(chName(chId));
+                    if (chSsid != null) {
+                        sendRouteSend(chSsid, auxName(auxId), field, val);
+                    }
+                },
+                setChannelGateActive: (chId, active) => {
+                    if (!engineConnected) return;
+                    setPluginActive(ssidOf(chName(chId)), 1, active);
+                },
+                syncExternalPeer: (sendFn, prof) => {
+                    if (prof.role === "master") {
+                        for (let slot = 1; slot <= 8; slot++) {
+                            const ch = (currentBank - 1) * 8 + slot;
+                            const st = ch <= tierSpec.inputs ? ensureStripState(ssidOf(chName(ch))) : null;
+                            if (st) {
+                                sendFn(`/olms/ext/ch/${slot}/fader`, [fArg(st.fader)]);
+                                sendFn(`/olms/ext/ch/${slot}/mute`, [iArg(st.mute)]);
+                                sendFn(`/olms/ext/ch/${slot}/solo`, [iArg(st.solo)]);
+                            }
+                        }
+                        sendFn("/olms/ext/master/fader", [fArg(masterState.fader)]);
+                        sendFn("/olms/ext/master/mute", [iArg(masterState.mute)]);
+                    } else if (Array.isArray(prof.aux_sends)) {
+                        for (const auxId of prof.aux_sends) {
+                            const ast = ssidOf(auxName(auxId)) != null ? ensureStripState(ssidOf(auxName(auxId))) : null;
+                            if (ast) sendFn(`/olms/ext/aux/${auxId}/fader`, [fArg(ast.fader)]);
+                        }
+                    }
+                },
+            },
+        });
+        ctrlHub.start();
+
         if (typeof app !== "undefined" && app && typeof app.on === "function") {
-            app.on("sessionOpened", () => {
-                syncClientAll();
+            const onClient = (data, client) => {
+                const cid = client && client.id;
+                const ip = client && client.address;
+                const mode = (engineStatus && engineStatus.mode) || "idle";
+                if (cid) {
+                    const sess = authMgr.handleClientOpen(cid, ip, mode);
+                    pushEngineBanner();
+                    pushTierState();
+                    pushAuthStateToClient(cid, sess);
+                    if (sess.authenticated && sess.role === "master") {
+                        syncClientAll();
+                        pushAuthAndCtrlDiag();
+                    }
+                } else {
+                    syncClientAll();
+                }
+            };
+            app.on("sessionOpened", (data, client) => {
+                onClient(data, client);
                 if (engineConnected) performHandshake();
             });
-            app.on("open", () => {
-                syncClientAll();
-            });
+            app.on("open", onClient);
         }
-        console.log(`(OLMS) custom-module initialized (ardour=${ARDOUR_HOST}:${ARDOUR_PORT}, reply=${REPLY_PORT})`);
+        console.log(`(OLMS) custom-module initialized (ardour=${ARDOUR_HOST}:${ARDOUR_PORT}, reply=${REPLY_PORT}, ctrl=${BIND_HOST}:${CTRL_PORT})`);
     },
 
     unload: function () {
@@ -800,6 +1062,11 @@ module.exports = {
         if (stripRefreshTimer) {
             clearTimeout(stripRefreshTimer);
             stripRefreshTimer = null;
+        }
+        clearAllSendsTimers();
+        if (ctrlHub) {
+            ctrlHub.stop();
+            ctrlHub = null;
         }
     },
 
@@ -861,6 +1128,21 @@ module.exports = {
                     map[idx] = { targetSsid, targetName, fader, enable };
                 }
                 sendsBySsid[srcSsid] = map;
+                const smeta = ssidToMeta[srcSsid];
+                if (smeta && smeta.name) {
+                    const cm3 = smeta.name.match(/^Ch (\d+)$/);
+                    if (cm3) {
+                        const chId = Number(cm3[1]);
+                        for (const sinfo of Object.values(map)) {
+                            const am3 = sinfo.targetName.match(/^Aux (\d+)$/);
+                            if (am3) {
+                                const auxId = Number(am3[1]);
+                                broadcastAuxUpdateToAuthorized(auxId, chId, "fader", sinfo.fader);
+                                broadcastAuxUpdateToAuthorized(auxId, chId, "enable", sinfo.enable);
+                            }
+                        }
+                    }
+                }
                 pushSendsToUI();
             }
             return null;
@@ -912,6 +1194,25 @@ module.exports = {
             return null;
         }
 
+        // 4b. Ardour 9 dedicated Master feedback: /master/(fader|gain|mute|meter)
+        const mpm = address.match(/^\/master\/(fader|gain|mute|meter)$/);
+        if (mpm) {
+            const field = mpm[1];
+            const val = getArgVal(args, 0, 0);
+            if (field === "gain") {
+                masterState.gainDb = Number(val);
+                masterState.fader = dbToFader(masterState.gainDb);
+            } else if (field === "fader") {
+                masterState.fader = Number(val);
+            } else if (field === "mute") {
+                masterState.mute = Number(val) > 0.5 ? 1 : 0;
+            } else if (field === "meter") {
+                masterState.meter = Number(val);
+            }
+            pushRouteToUI("Master", masterState);
+            return null;
+        }
+
         // 5. Path-suffixed feedback (feedback=159): /strip/<field>/<ssid> [val]
         const pm = address.match(/^\/strip\/(gain|fader|mute|solo|pan_stereo_position|trimdB|meter|name)\/(\d+)$/);
         if (pm) {
@@ -936,9 +1237,23 @@ module.exports = {
     },
 
     oscOutFilter: function (data) {
-        const { address, args } = data;
-        if (!address || !address.startsWith("/olms/")) {
-            // Do not forward raw widget OSC while engine is idle
+        const { address, args, clientId } = data;
+        if (!address) return null;
+
+        // Dual Enforcement Layer 2: validate EVERY client-originated OSC message
+        // (both /olms/* and raw Ardour paths) BEFORE it can reach Ardour UDP 3819.
+        const authRes = authMgr.authorize(clientId, data, getAuthContext());
+        if (!authRes.allowed) {
+            pushAuthAndCtrlDiag();
+            // Counter any rogue client sending noSync=false so master UI never shows spoofed values
+            setTimeout(() => {
+                pushAllCachedRoutes();
+                pushActiveBank();
+            }, 25);
+            return null;
+        }
+
+        if (!address.startsWith("/olms/")) {
             if (!engineConnected && data.host === ARDOUR_HOST && data.port === ARDOUR_PORT) {
                 return null;
             }
@@ -946,6 +1261,77 @@ module.exports = {
         }
 
         const v0 = getArgVal(args, 0, 0);
+        const mode = (engineStatus && engineStatus.mode) || "idle";
+
+        // Auth endpoints
+        if (address === "/olms/auth/login") {
+            const uname = String(getArgVal(args, 0, ""));
+            const pw = String(getArgVal(args, 1, ""));
+            const res = authMgr.login(clientId, uname, pw);
+            if (res.ok) {
+                emitClient(clientId, "/olms/auth/error", "");
+                pushAuthStateToClient(clientId, res.session);
+                if (res.session.role === "master") syncClientAll();
+            } else {
+                emitClient(clientId, "/olms/auth/error", res.error || "Login failed.");
+                pushAuthStateToClient(clientId, res.session);
+            }
+            pushAuthAndCtrlDiag();
+            return null;
+        }
+        if (address === "/olms/auth/restore") {
+            const tok = String(getArgVal(args, 0, ""));
+            const res = authMgr.restoreByToken(clientId, tok, mode);
+            if (res.ok || res.fallbackLocalMaster) {
+                emitClient(clientId, "/olms/auth/error", "");
+                pushAuthStateToClient(clientId, res.session);
+                if (res.session.role === "master") syncClientAll();
+            } else {
+                emitClient(clientId, "/olms/auth/error", res.error || "Login required.");
+                pushAuthStateToClient(clientId, res.session);
+            }
+            pushAuthAndCtrlDiag();
+            return null;
+        }
+        if (address === "/olms/auth/lock" || address === "/olms/auth/logout") {
+            const s = authMgr.lockOrLogout(clientId);
+            emitClient(clientId, "/olms/auth/error", "Session locked — sign in.");
+            pushAuthStateToClient(clientId, s);
+            pushAuthAndCtrlDiag();
+            return null;
+        }
+        if (address === "/olms/auth/whoami") {
+            const s = authMgr.getSession(clientId) || authMgr.handleClientOpen(clientId, "", mode);
+            pushAuthStateToClient(clientId, s);
+            return null;
+        }
+
+        // Scoped Musician/Master Monitor Mix endpoints
+        let monM;
+        if (address === "/olms/mon/select_aux") {
+            const auxId = Math.round(Number(v0) || 1);
+            const s = authMgr.getSession(clientId);
+            if (s) {
+                s.activeAux = auxId;
+                emitClient(clientId, "/olms/auth/active_aux", auxId);
+                pushMusicianAuxState(clientId, s, auxId);
+            }
+            return null;
+        }
+        if ((monM = address.match(/^\/olms\/mon\/aux\/(\d+)\/(fader|mute)$/))) {
+            if (!engineConnected) return null;
+            const auxId = Number(monM[1]);
+            sendStripControl(auxName(auxId), monM[2], v0, true);
+            return null;
+        }
+        if ((monM = address.match(/^\/olms\/mon\/aux\/(\d+)\/ch\/(\d+)\/(fader|enable)$/))) {
+            if (!engineConnected) return null;
+            const auxId = Number(monM[1]);
+            const chId = Number(monM[2]);
+            const chSsid = ssidOf(chName(chId));
+            if (chSsid != null) sendRouteSend(chSsid, auxName(auxId), monM[3], v0);
+            return null;
+        }
 
         // Diagnostic & selection controls
         if (address === "/olms/diag/resync") {
@@ -953,6 +1339,7 @@ module.exports = {
             checkStatusFile(true);
             if (engineConnected) performHandshake();
             syncClientAll();
+            pushAuthAndCtrlDiag();
             return null;
         }
         if (address === "/olms/bank") {

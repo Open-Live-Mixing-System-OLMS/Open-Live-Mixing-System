@@ -1,0 +1,26 @@
+{
+  "users": {
+    "admin": {
+      "password": "olms-master",
+      "role": "master",
+      "token": "tok_olms_master_default"
+    },
+    "musician_1": {
+      "password": "mon1",
+      "role": "musician",
+      "aux_sends": [1],
+      "visible_channels": [1, 2, 5, 6],
+      "token": "tok_olms_musician_1"
+    },
+    "musician_2": {
+      "password": "mon2",
+      "role": "musician",
+      "aux_sends": [2, 3],
+      "token": "tok_olms_musician_2"
+    }
+  },
+  "roles": {
+    "master": ["full_ui_access", "all_aux_sends", "routing_control"],
+    "musician": ["monitor_mix_only"]
+  }
+}

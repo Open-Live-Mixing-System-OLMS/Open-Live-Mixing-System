@@ -88,6 +88,15 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/webui.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/webui.conf.example" "${DESTDIR}/etc/olms/webui.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/auth.json" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/auth.json.example" "${DESTDIR}/etc/olms/auth.json"
+fi
+mkdir -p "${DESTDIR}/etc/olms/controllers"
+for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json README.md; do
+    if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
+        install -m 0644 "${REPO_ROOT}/config/controllers/${cf}" "${DESTDIR}/etc/olms/controllers/${cf}"
+    fi
+done
 
 # systemd system units
 SYSTEMD_UNITS=(
@@ -101,6 +110,7 @@ SYSTEMD_UNITS=(
     "olms-jack@.service"
     "olms-ardour.service"
     "olms-webui.service"
+    "olms-controllers.service"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -119,6 +129,7 @@ LIB_EXEC_FILES=(
     "ardour-start.sh"
     "health-guard.sh"
     "webui-start.sh"
+    "controller-bridge.py"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -144,6 +155,7 @@ for f in "${TOOL_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/tools/${f}" "/usr/share/olms/tools/${f}" 0755
 done
 install_item "${REPO_ROOT}/tools/generate_olms_session.lua" "/usr/share/olms/tools/generate_olms_session.lua" 0644
+install_item "${REPO_ROOT}/tools/olms-auth-validate.py" "/usr/share/olms/tools/olms-auth-validate.py" 0755
 
 DIAG_FILES=(
     "audio_output_diagnostic.sh"
@@ -157,6 +169,8 @@ done
 WEBUI_FILES=(
     "olms-diag.json"
     "custom-module.js"
+    "olms-auth.js"
+    "olms-controllers.js"
 )
 for f in "${WEBUI_FILES[@]}"; do
     install_item "${REPO_ROOT}/webui/${f}" "/usr/share/olms/webui/${f}" 0644
