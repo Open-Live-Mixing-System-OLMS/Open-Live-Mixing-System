@@ -1,52 +1,63 @@
-# OLMS Core v2.0 — Installation & Usage Guide (Arch Linux DIY)
+# OLMS Core v2.0 — Technical Setup & CLI Reference (RT Linux)
 
-## 1. Prerequisites
-Install required packages:
+This guide covers manual deployment of OLMS Core on an existing real-time Linux system (reference platform: Arch Linux with `linux-rt`). **OLMS Core does not install OS packages or configure kernel, boot, or network settings.**
+
+## 1. Manual System Prerequisites
+Ensure your system provides a real-time kernel (`linux-rt`) and install the required upstream packages manually (see `config/certified-versions.env` for lab-verified versions):
+
 ```bash
-sudo pacman -S alsa-utils ardour jack2 jack-example-tools lsp-plugins-lv2 dragonfly-reverb-lv2 systemd python usbutils pciutils
+sudo pacman -S alsa-utils ardour jack2 jack-example-tools lsp-plugins-lv2 dragonfly-reverb-lv2 systemd python usbutils pciutils nodejs
 ```
+
+Also install the external `open-stage-control` headless Node.js runtime (pinned reference version in `config/certified-versions.env`; not vendored in this repository).
+
 Optional for `olms local` / `olms test`:
 ```bash
 sudo pacman -S xorg-server firefox
 ```
 
-## 2. Bootstrap Environment (Idempotent)
+## 2. Deploy Files & Systemd Units (`setup-env.sh`)
 ```bash
 sudo ./setup-env.sh
 ```
-This script:
-- Removes legacy PoC OS leftovers (`audio.conf`, `jack.service`, `olms-runtime-permissions.service`, hardcoded user udev rules).
-- Installs symlinks into `/usr/bin/olms`, `/usr/lib/olms/`, `/usr/share/olms/tools/`, `/etc/systemd/system/`, `/etc/security/limits.d/`, `/etc/sysctl.d/`, `/etc/udev/rules.d/`.
-- Creates the dedicated `olms` system user (`sysusers.d`) and runtime directories (`tmpfiles.d`).
-- Adds your invoking desktop user to `audio` and `realtime` (log out and back in if newly added).
-- **Never** edits `/etc/default/grub` and **never** force-enables boot auto-start.
 
-## 3. Configure Profile & Verify Hardware
+`setup-env.sh` is a minimal technical deployment script. It:
+- Removes legacy PoC OS leftovers (`audio.conf`, `jack.service`, `olms-runtime-permissions.service`, hardcoded user udev rules).
+- Copies OLMS binaries, configs, Web UI modules, tools, and `systemd` units into standard FHS paths (`/usr/bin/olms`, `/usr/lib/olms/`, `/usr/share/olms/`, `/etc/olms/`, `/etc/systemd/system/`, `/etc/security/limits.d/`, `/etc/sysctl.d/`, `/etc/udev/rules.d/`).
+- Creates/reconciles the dedicated `olms` system user (`sysusers.d`, writable home `/var/lib/olms`) and runtime directories (`tmpfiles.d`).
+- Adds the invoking desktop user to `audio` and `realtime` (re-login if newly added).
+- **Never** installs OS packages, **never** installs desktop `.desktop` launchers, **never** edits `/etc/default/grub`, and **never** force-enables boot auto-start.
+
+## 3. Hardware Profile, Auth & Verification
 ```bash
 # Inspect attached USB audio interface and run a quick 3 s JACK sanity check
 olms probe-usb --test-jack
 
-# Generate and cache your mixer session (8, 16, 24, 32, 40, or 48 channels)
+# Generate and cache a mixer session (8, 16, 24, 32, 40, or 48 channels)
 olms set-profile --tier 16 --buffer 64:3
+
+# Validate /etc/olms/auth.json
+olms auth-validate
 
 # Run system verification
 ./config/scripts/test_complete_system.sh
 ```
 
-## 4. Run OLMS
+## 4. CLI Operations
 ```bash
-olms prod          # Headless production mode (zero X11)
-olms local         # Headless engine + local browser on Core 0
+olms prod          # Headless production mode (zero X11, remote Web UI)
+olms local         # Headless engine + local Web UI & browser on Core 0
 olms test          # Ardour 9 GUI test mode (as desktop user)
 olms virtual       # Virtual snd-aloop mode
+olms idle          # Keep system in engine-stopped idle state
 olms status        # View status.json + systemd unit states
 olms health        # View thermal/disk health report
 olms latency-test  # Run jack_delay RTL measurement -> /run/olms/latency-test.json
-olms usb-topology  # Inspect PCI USB host controller collisions
+olms usb-topology  # Inspect PCI USB host controller topology
 olms stop          # Stop engine cleanly (idle)
 ```
 
-Optional boot auto-start for dedicated stage boxes:
+Optional boot auto-start for dedicated headless boxes:
 ```bash
 sudo systemctl enable olms-prod.target
 ```

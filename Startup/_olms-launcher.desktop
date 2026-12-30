@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=OLMS Prod (Headless)
-Comment=Start OLMS v2.0 headless production mixer
-Exec=olms prod
-Icon=audio-card
-Terminal=true
-Type=Application
-Categories=Audio;AudioVideo;
-StartupNotify=false

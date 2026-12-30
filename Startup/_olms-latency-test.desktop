@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=OLMS Latency Test
-Comment=Run OLMS v2.0 round-trip latency analyzer
-Exec=olms latency-test
-Icon=utilities-system-monitor
-Terminal=true
-Type=Application
-Categories=Audio;AudioVideo;
-StartupNotify=false

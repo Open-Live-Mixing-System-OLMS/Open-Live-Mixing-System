@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=OLMS Test (Ardour 9 GUI)
-Comment=Start OLMS v2.0 in GUI developer test mode
-Exec=olms test
-Icon=audio-card
-Terminal=false
-Type=Application
-Categories=Audio;AudioVideo;
-StartupNotify=false
