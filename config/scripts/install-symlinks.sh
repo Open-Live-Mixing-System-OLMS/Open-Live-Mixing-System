@@ -143,6 +143,7 @@ LIB_DATA_FILES=(
     "common.sh"
     "mode-state.sh"
     "webui-bind-guard.cjs"
+    "webui-http-bridge.cjs"
     "media-gateway-proxy.cjs"
 )
 for f in "${LIB_DATA_FILES[@]}"; do
@@ -184,10 +185,18 @@ WEBUI_FILES=(
     "olms-auth.js"
     "olms-controllers.js"
     "olms-settings.js"
+    "olms-sponsors.js"
+    "sponsors-app.html"
+    "skin-loader.js"
 )
 for f in "${WEBUI_FILES[@]}"; do
     install_item "${REPO_ROOT}/webui/${f}" "/usr/share/olms/webui/${f}" 0644
 done
+
+# Base raw OLMS Web UI theme CSS
+if [[ -f "${REPO_ROOT}/webui/theme/olms-default.css" ]]; then
+    install_item "${REPO_ROOT}/webui/theme/olms-default.css" "/usr/share/olms/webui/theme/olms-default.css" 0644
+fi
 
 # Bundled Founding Angels verified brand assets & raw color CSS skins (GPLv3 §7 carve-out)
 FA_SRC="${REPO_ROOT}/assets/founding-angels"

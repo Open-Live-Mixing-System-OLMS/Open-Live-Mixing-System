@@ -34,6 +34,8 @@ OLMS_WEBUI_LOCAL_ALLOW_LAN=0
 OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
 OLMS_WEBUI_SESSION="/usr/share/olms/webui/olms-diag.json"
 OLMS_WEBUI_CUSTOM_MODULE="/usr/share/olms/webui/custom-module.js"
+OLMS_WEBUI_THEME="/usr/share/olms/webui/theme/olms-default.css"
+OLMS_WEBUI_DIR="/usr/share/olms/webui"
 OLMS_MIDI_DEVICE=""
 OLMS_AUTH_FILE="${OLMS_AUTH_FILE:-/etc/olms/auth.json}"
 OLMS_CONTROLLERS_DIR="${OLMS_CONTROLLERS_DIR:-/etc/olms/controllers}"
@@ -50,6 +52,12 @@ if [[ ! -f "${OLMS_WEBUI_SESSION}" && -n "${OLMS_REPO_ROOT}" && -f "${OLMS_REPO_
 fi
 if [[ ! -f "${OLMS_WEBUI_CUSTOM_MODULE}" && -n "${OLMS_REPO_ROOT}" && -f "${OLMS_REPO_ROOT}/webui/custom-module.js" ]]; then
     OLMS_WEBUI_CUSTOM_MODULE="${OLMS_REPO_ROOT}/webui/custom-module.js"
+fi
+if [[ ! -f "${OLMS_WEBUI_THEME}" && -n "${OLMS_REPO_ROOT}" && -f "${OLMS_REPO_ROOT}/webui/theme/olms-default.css" ]]; then
+    OLMS_WEBUI_THEME="${OLMS_REPO_ROOT}/webui/theme/olms-default.css"
+fi
+if [[ ! -d "${OLMS_WEBUI_DIR}" && -n "${OLMS_REPO_ROOT}" && -d "${OLMS_REPO_ROOT}/webui" ]]; then
+    OLMS_WEBUI_DIR="${OLMS_REPO_ROOT}/webui"
 fi
 
 CUR_MODE="$(olms_get_status_field mode idle)"
@@ -78,6 +86,8 @@ export OLMS_CALIBRATION_FILE
 export OLMS_CALIBRATION_RUN_FILE
 export OLMS_SPONSOR_PACK_DIR
 export OLMS_SPONSOR_MANIFEST_FILE
+export OLMS_WEBUI_DIR
+export OLMS_TOOLS_DIR
 export OLMS_AUTH_FILE
 export OLMS_CONTROLLERS_DIR
 export OLMS_CTRL_OSC_PORT
@@ -85,7 +95,10 @@ export OLMS_CTRL_OSC_PORT
 OSC_CACHE_DIR="${XDG_CACHE_HOME}/open-stage-control"
 mkdir -p "${OSC_CACHE_DIR}"
 
-if [[ "${BIND_HOST}" != "0.0.0.0" && "${BIND_HOST}" != "::" ]]; then
+HTTP_BRIDGE="${OLMS_LIB_DIR}/webui-http-bridge.cjs"
+if [[ -f "${HTTP_BRIDGE}" ]]; then
+    export NODE_OPTIONS="--require ${HTTP_BRIDGE}${NODE_OPTIONS:+ ${NODE_OPTIONS}}"
+elif [[ "${BIND_HOST}" != "0.0.0.0" && "${BIND_HOST}" != "::" ]]; then
     BIND_GUARD="${OLMS_LIB_DIR}/webui-bind-guard.cjs"
     export NODE_OPTIONS="--require ${BIND_GUARD}${NODE_OPTIONS:+ ${NODE_OPTIONS}}"
 fi
@@ -107,6 +120,9 @@ ARGS=(
     --cache-dir "${OSC_CACHE_DIR}"
 )
 
+if [[ -f "${OLMS_WEBUI_THEME}" ]]; then
+    ARGS+=(--theme "${OLMS_WEBUI_THEME}")
+fi
 if [[ -n "${OLMS_MIDI_DEVICE}" ]]; then
     ARGS+=(--midi "${OLMS_MIDI_DEVICE}")
 fi

@@ -31,6 +31,7 @@ const childProcess = nativeRequire("child_process");
 const { createAuthManager } = require("./olms-auth.js");
 const { createControllerHub } = require("./olms-controllers.js");
 const { createSettingsBridge } = require("./olms-settings.js");
+const { createSponsorBridge } = require("./olms-sponsors.js");
 
 const STATUS_FILE = process.env.OLMS_STATUS_FILE || "/run/olms/status.json";
 const HEALTH_FILE = process.env.OLMS_HEALTH_FILE || "/run/olms/health.json";
@@ -38,6 +39,7 @@ const LATENCY_FILE = process.env.OLMS_LATENCY_FILE || "/run/olms/latency-test.js
 const HW_PROFILE_FILE = process.env.OLMS_HW_PROFILE_FILE || "/etc/olms/hardware-profile.json";
 const CALIBRATION_FILE = process.env.OLMS_CALIBRATION_FILE || "/var/lib/olms/profiles/calibration.json";
 const CALIBRATION_RUN_FILE = process.env.OLMS_CALIBRATION_RUN_FILE || "/run/olms/calibration.json";
+const SPONSOR_PACK_DIR = process.env.OLMS_SPONSOR_PACK_DIR || "/var/lib/olms/sponsor-pack";
 const ARDOUR_HOST = "127.0.0.1";
 const ARDOUR_PORT = Number(process.env.OLMS_OSC_PORT || "3819");
 const REPLY_PORT = Number(process.env.OLMS_WEBUI_OSC_PORT || "8000");
@@ -111,6 +113,7 @@ let allSendsTimers = [];
 const authMgr = createAuthManager(fs, AUTH_FILE);
 let ctrlHub = null;
 let settingsBridge = null;
+let sponsorBridge = null;
 let stripCache = {}; // ssid -> { fader, gainDb, mute, solo, pan, trimDb, meter }
 let masterState = { fader: 0.7817, gainDb: 0.0, mute: 0, meter: -193.0 };
 
@@ -750,6 +753,7 @@ function syncClientAll() {
     pushChPluginParams();
     pushFxPluginParams();
     if (settingsBridge) settingsBridge.pushAll();
+    if (sponsorBridge) sponsorBridge.pushAll();
 }
 
 // --- Paired Mono->Stereo Link Helpers ---
@@ -984,9 +988,16 @@ module.exports = {
             onStatusRefresh: () => checkStatusFile(true),
             onProfileRefresh: () => applyProfileFromDisk(true),
         });
+        sponsorBridge = createSponsorBridge({
+            fs,
+            path,
+            sponsorPackDir: SPONSOR_PACK_DIR,
+            emitUI,
+        });
         applyProfileFromDisk(true);
         checkStatusFile(true);
         settingsBridge.poll(true);
+        sponsorBridge.poll(true);
 
         if (pollTimer) clearInterval(pollTimer);
         pollTimer = setInterval(() => {
@@ -995,6 +1006,7 @@ module.exports = {
             authMgr.loadAuthIfChanged(false);
             if (ctrlHub) ctrlHub.loadProfilesIfChanged(false);
             if (settingsBridge) settingsBridge.poll(false);
+            if (sponsorBridge) sponsorBridge.poll(false);
         }, 1000);
 
         ctrlHub = createControllerHub({
@@ -1117,6 +1129,7 @@ module.exports = {
             settingsBridge.stop();
             settingsBridge = null;
         }
+        sponsorBridge = null;
     },
 
     oscInFilter: function (data) {
@@ -1392,6 +1405,7 @@ module.exports = {
             applyProfileFromDisk(true);
             checkStatusFile(true);
             if (settingsBridge) settingsBridge.poll(true);
+            if (sponsorBridge) sponsorBridge.poll(true);
             if (engineConnected) performHandshake();
             syncClientAll();
             pushAuthAndCtrlDiag();

@@ -1,0 +1,75 @@
+/*
+ * Copyright (C) 2026 Francesco Nano
+ *
+ * This file is part of the Open Live Mixing System (OLMS).
+ *
+ * OLMS is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+ *
+ * OLMS Default Raw Theme CSS for Open Stage Control (P2-05 2B).
+ * Maps Open Stage Control native CSS variables to --olms-* tokens so
+ * Founding Angels <slug>.css skins hot-swap instantaneously with zero
+ * reload and zero audio/OSC interruption.
+ */
+
+:root {
+    --olms-bg: #0f141c;
+    --olms-surface: #161d27;
+    --olms-surface-alt: #1f2937;
+    --olms-border: #334155;
+    --olms-text: #eef2f7;
+    --olms-text-muted: #94a3b8;
+    --olms-accent: #38bdf8;
+    --olms-accent-soft: #7dd3fc;
+    --olms-accent-glow: rgba(56, 189, 248, 0.32);
+    --olms-fader-fill: #38bdf8;
+    --olms-fader-cap: #f8fafc;
+    --olms-ok: #22c55e;
+    --olms-warn: #f59e0b;
+    --olms-danger: #ef4444;
+
+    /* Open Stage Control native variable bindings */
+    --nav-height: 40rem;
+    --grid-width: 10;
+    --line-width: 1rem;
+    --alpha-scrollbar: 0.25;
+    --alpha-scrollbar-on: 0.75;
+    --color-grid: rgba(0, 0, 0, 0.12);
+    --color-notification: rgba(9, 12, 18, 0.88);
+
+    --color-background: var(--olms-bg);
+    --color-ui-background: var(--olms-surface);
+    --color-ui-foreground: var(--olms-surface-alt);
+    --color-ui-button: var(--olms-surface-alt);
+    --color-accent: var(--olms-accent);
+    --color-widget: var(--olms-accent);
+    --color-text: var(--olms-text);
+    --color-text-solid: var(--olms-text);
+    --color-error: var(--olms-danger);
+    --color-warning: var(--olms-warn);
+    --color-success: var(--olms-ok);
+    --color-context-menu: var(--olms-surface-alt);
+    --color-context-menu-text: var(--olms-text);
+}
+
+.olms-sponsor-badge {
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    border-radius: 999px;
+    color: var(--olms-accent-soft);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 0 8px;
+    white-space: nowrap;
+    box-shadow: 0 0 6px var(--olms-accent-glow);
+}

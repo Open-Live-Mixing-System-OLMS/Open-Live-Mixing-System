@@ -1,0 +1,1235 @@
+<!DOCTYPE html>
+<!--
+  Copyright (C) 2026 Francesco Nano
+
+  This file is part of the Open Live Mixing System (OLMS).
+
+  OLMS is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+  GNU General Public License for more details.
+
+  Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OLMS — Founding Angels &amp; Themes</title>
+<style>
+:root {
+    --olms-bg: #0f141c;
+    --olms-surface: #161d27;
+    --olms-surface-alt: #1f2937;
+    --olms-border: #334155;
+    --olms-text: #eef2f7;
+    --olms-text-muted: #94a3b8;
+    --olms-accent: #38bdf8;
+    --olms-accent-soft: #7dd3fc;
+    --olms-accent-glow: rgba(56, 189, 248, 0.32);
+    --olms-fader-fill: #38bdf8;
+    --olms-fader-cap: #f8fafc;
+    --olms-ok: #22c55e;
+    --olms-warn: #f59e0b;
+    --olms-danger: #ef4444;
+    --radius: 8px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--olms-bg);
+    color: var(--olms-text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+    font-size: 14px;
+    line-height: 1.4;
+    min-height: 100%;
+}
+
+.wrap {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 14px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+/* Header */
+.header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    background: var(--olms-surface);
+    border: 1px solid var(--olms-border);
+    border-radius: var(--radius);
+}
+
+.title-block h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+}
+
+.title-block .subtitle {
+    margin: 2px 0 0;
+    color: var(--olms-text-muted);
+    font-size: 12px;
+}
+
+.header-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+
+.badge-active {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    color: var(--olms-accent-soft);
+    box-shadow: 0 0 8px var(--olms-accent-glow);
+}
+
+.lang-bar {
+    display: inline-flex;
+    border: 1px solid var(--olms-border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--olms-bg);
+}
+
+.lang-btn {
+    border: 0;
+    background: transparent;
+    color: var(--olms-text-muted);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 6px 9px;
+    cursor: pointer;
+    letter-spacing: 0.04em;
+}
+
+.lang-btn:hover { color: var(--olms-text); background: var(--olms-surface-alt); }
+.lang-btn.active { background: var(--olms-accent); color: #090c12; }
+
+/* Section cards */
+.section {
+    background: var(--olms-surface);
+    border: 1px solid var(--olms-border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+}
+
+.section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.section-head h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--olms-text);
+}
+
+.section-head .meta {
+    font-size: 12px;
+    color: var(--olms-text-muted);
+}
+
+/* Theme switcher strip */
+.skins-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px;
+}
+
+.skin-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-border);
+    border-radius: var(--radius);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.skin-card.active {
+    border-color: var(--olms-accent);
+    box-shadow: 0 0 0 1px var(--olms-accent), 0 0 12px var(--olms-accent-glow);
+}
+
+.skin-card-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.skin-thumb {
+    width: 48px;
+    height: 48px;
+    border-radius: 6px;
+    background: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    flex-shrink: 0;
+    border: 1px solid rgba(255,255,255,0.12);
+}
+
+.skin-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+}
+
+.skin-thumb.default-swatch {
+    background: linear-gradient(135deg, #0f141c 0%, #1f2937 55%, #38bdf8 100%);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+}
+
+.skin-info {
+    min-width: 0;
+    flex: 1;
+}
+
+.skin-name {
+    font-size: 14px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.skin-sub {
+    font-size: 11px;
+    color: var(--olms-text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.skin-swatch-bar {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--swatch, var(--olms-accent));
+}
+
+.skin-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 11px;
+    border-radius: 6px;
+    border: 1px solid var(--olms-border);
+    background: var(--olms-surface);
+    color: var(--olms-text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.btn:hover:not(:disabled) {
+    border-color: var(--olms-accent);
+    background: var(--olms-surface-alt);
+}
+
+.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.btn-primary {
+    background: var(--olms-accent);
+    border-color: var(--olms-accent);
+    color: #090c12;
+}
+
+.btn-primary:hover:not(:disabled) {
+    background: var(--olms-accent-soft);
+    border-color: var(--olms-accent-soft);
+}
+
+.btn-sm { padding: 5px 9px; font-size: 11px; flex: 1; }
+
+/* 10x10 Grid */
+.grid-scroll {
+    overflow-x: auto;
+    padding-bottom: 4px;
+}
+
+.angels-grid {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(74px, 1fr));
+    grid-auto-rows: minmax(76px, auto);
+    gap: 6px;
+    min-width: 780px;
+}
+
+.slot {
+    position: relative;
+    border-radius: 6px;
+    border: 1px dashed var(--olms-border);
+    background: rgba(255, 255, 255, 0.02);
+    color: var(--olms-text-muted);
+    padding: 6px 5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.14s ease, transform 0.12s ease, background 0.14s ease;
+    font-family: inherit;
+    min-height: 76px;
+}
+
+.slot:hover {
+    border-color: var(--olms-accent);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--olms-text);
+}
+
+.slot-coord {
+    position: absolute;
+    top: 3px;
+    left: 5px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    opacity: 0.72;
+}
+
+.slot-cta {
+    font-size: 9.5px;
+    line-height: 1.25;
+    padding-top: 10px;
+    opacity: 0.85;
+}
+
+.slot.occupied {
+    border-style: solid;
+    border-color: var(--olms-border);
+    background: #ffffff;
+    color: #0f172a;
+    padding: 16px 5px 4px;
+}
+
+.slot.occupied:hover {
+    border-color: var(--olms-accent);
+    box-shadow: 0 0 10px var(--olms-accent-glow);
+    transform: translateY(-1px);
+}
+
+.slot.occupied .slot-coord {
+    background: rgba(15, 23, 42, 0.84);
+    color: #f8fafc;
+    padding: 1px 4px;
+    border-radius: 3px;
+    opacity: 1;
+}
+
+.slot.occupied img {
+    width: 100%;
+    height: 44px;
+    object-fit: contain;
+    display: block;
+}
+
+.slot-name {
+    margin-top: 2px;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #1e293b;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Footer pack management */
+.pack-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.pack-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+}
+
+.pack-meta .line-muted { color: var(--olms-text-muted); }
+
+.lock-pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    margin-left: 6px;
+}
+
+.lock-pill.locked { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid var(--olms-danger); }
+.lock-pill.ready  { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid var(--olms-ok); }
+
+.pack-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.status-msg {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--olms-bg);
+    border: 1px solid var(--olms-border);
+    font-size: 12px;
+    color: var(--olms-text-muted);
+    display: none;
+}
+
+.status-msg.visible { display: block; }
+.status-msg.ok { border-color: var(--olms-ok); color: #86efac; }
+.status-msg.warn { border-color: var(--olms-warn); color: #fde68a; }
+.status-msg.err { border-color: var(--olms-danger); color: #fca5a5; }
+
+/* Modal */
+.modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 13, 0.78);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 50;
+}
+
+.modal-backdrop.open { display: flex; }
+
+.modal {
+    width: 100%;
+    max-width: 560px;
+    max-height: 90vh;
+    overflow-y: auto;
+    background: var(--olms-surface);
+    border: 1px solid var(--olms-accent);
+    border-radius: 10px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), 0 0 18px var(--olms-accent-glow);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.modal-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.modal-head h3 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 700;
+}
+
+.coord-tag {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    color: var(--olms-accent-soft);
+    margin-bottom: 4px;
+}
+
+.modal-close {
+    border: 1px solid var(--olms-border);
+    background: var(--olms-surface-alt);
+    color: var(--olms-text);
+    border-radius: 6px;
+    width: 32px;
+    height: 32px;
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.modal-body {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: flex-start;
+}
+
+.modal-logo {
+    width: 136px;
+    height: 136px;
+    border-radius: 8px;
+    background: #ffffff;
+    padding: 8px;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+
+.modal-desc-col {
+    flex: 1;
+    min-width: 200px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.modal-desc {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--olms-text);
+}
+
+.modal-url {
+    font-size: 12px;
+    color: var(--olms-accent-soft);
+    word-break: break-all;
+}
+
+.qr-box {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px;
+    background: var(--olms-bg);
+    border: 1px solid var(--olms-border);
+    border-radius: 8px;
+}
+
+.qr-box img {
+    width: 108px;
+    height: 108px;
+    border-radius: 4px;
+    background: #ffffff;
+    padding: 4px;
+    flex-shrink: 0;
+}
+
+.qr-hint {
+    font-size: 11.5px;
+    color: var(--olms-text-muted);
+}
+
+.modal-notice-pre {
+    margin: 0;
+    padding: 12px;
+    background: var(--olms-bg);
+    border: 1px solid var(--olms-border);
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    color: var(--olms-text);
+}
+
+.modal-foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+    <header class="header">
+        <div class="title-block">
+            <h1>Founding Angels &amp; Themes</h1>
+            <p class="subtitle">Built-in Free Catalog (&euro;0 Forever) &bull; Offline-first &bull; Outside Marketplace</p>
+        </div>
+        <div class="header-controls">
+            <span class="badge-active" id="activeSkinBadge">OLMS Default</span>
+            <div class="lang-bar" id="langBar" role="group" aria-label="Language selector"></div>
+        </div>
+    </header>
+
+    <section class="section">
+        <div class="section-head">
+            <h2>Console Color Skins</h2>
+            <span class="meta" id="skinsMeta">Instant live switch &bull; 0 audio interruption</span>
+        </div>
+        <div class="skins-strip" id="skinsStrip"></div>
+    </section>
+
+    <section class="section">
+        <div class="section-head">
+            <h2>10&times;10 Founding Angels Grid (A1&ndash;J10)</h2>
+            <span class="meta" id="gridMeta">Click any slot for offline sponsor card &amp; QR code</span>
+        </div>
+        <div class="grid-scroll">
+            <div class="angels-grid" id="angelsGrid"></div>
+        </div>
+    </section>
+
+    <section class="section">
+        <div class="pack-footer">
+            <div class="pack-meta">
+                <div>
+                    <strong id="packVersionText">Local Sponsor Pack: loading...</strong>
+                    <span class="lock-pill ready" id="modeLockPill">CONFIG MODE</span>
+                </div>
+                <span class="line-muted" id="packCountsText">100% offline during live SHOW MODE &bull; zero outbound mixer requests</span>
+            </div>
+            <div class="pack-actions">
+                <button class="btn" id="btnSyncPack" type="button">Check Updates (Site &rarr; GitHub)</button>
+                <input id="uploadFileInput" type="file" accept=".tar.gz,.tgz,application/gzip" style="display:none">
+                <button class="btn" id="btnUploadPack" type="button">Upload .tar.gz Pack</button>
+                <button class="btn" id="btnBrandNotice" type="button">Brand Notice</button>
+            </div>
+        </div>
+        <div class="status-msg" id="statusMsg"></div>
+    </section>
+</div>
+
+<div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+        <div class="modal-head">
+            <div>
+                <span class="coord-tag" id="modalCoord">A1</span>
+                <h3 id="modalTitle">Title</h3>
+            </div>
+            <button class="modal-close" id="modalClose" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div id="modalContent"></div>
+        <div class="modal-foot" id="modalFoot"></div>
+    </div>
+</div>
+
+<script>
+(function () {
+    "use strict";
+
+    const LANGS = ["en", "it", "es", "fr", "de", "pt"];
+    const ROWS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+    const BECOME_ANGEL_URL = "https://openlivemixingsystem.org/become-an-angel.html";
+    const FALLBACK_CTA = {
+        en: "This space can be yours — Click here",
+        it: "Questo spazio può essere tuo — Clicca qui",
+        es: "Este espacio puede ser tuyo — Haz clic aquí",
+        fr: "Cet espace peut être le vôtre — Cliquez ici",
+        de: "Dieser Platz kann Ihrer sein — Hier klicken",
+        pt: "Este espaço pode ser seu — Clique aqui",
+    };
+    const QR_HINT = {
+        en: "Offline fallback: scan this local QR code with your phone if this device has no internet.",
+        it: "Modalità offline: scansiona questo QR code locale con il telefono se questo dispositivo è senza internet.",
+        es: "Modo sin conexión: escanea este código QR local con tu móvil si este dispositivo no tiene internet.",
+        fr: "Mode hors ligne : scannez ce QR code local avec votre téléphone si cet appareil n'a pas internet.",
+        de: "Offline-Modus: Scannen Sie diesen lokalen QR-Code mit dem Smartphone, falls kein Internet verfügbar ist.",
+        pt: "Modo offline: leia este código QR local com o telemóvel se este dispositivo estiver sem internet.",
+    };
+    const SKIN_ACCENT_SWATCH = {
+        default: "#38bdf8",
+        keyhelm: "#1B92C7",
+        catcore: "#2554C7",
+        trusstilt: "#007BFF",
+        spettacolopro: "#F2B84B",
+    };
+
+    const SKIN_LINK_ID = "olms-iframe-skin-css";
+
+    let state = {
+        lang: detectLang(),
+        manifest: null,
+        status: null,
+    };
+
+    function detectLang() {
+        try {
+            const saved = localStorage.getItem("olms_ui_lang");
+            if (saved && LANGS.includes(saved)) return saved;
+        } catch (_) {}
+        const nav = (navigator.language || "en").slice(0, 2).toLowerCase();
+        return LANGS.includes(nav) ? nav : "en";
+    }
+
+    function getAuthHeaders(extra) {
+        const headers = Object.assign({}, extra || {});
+        try {
+            if (window.parent && typeof window.parent.__olmsGetAuthToken === "function") {
+                const tok = window.parent.__olmsGetAuthToken();
+                if (tok) headers["X-OLMS-Token"] = tok;
+            } else {
+                const raw = localStorage.getItem("olms_auth_session");
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && parsed.token) headers["X-OLMS-Token"] = parsed.token;
+                }
+            }
+        } catch (_) {}
+        return headers;
+    }
+
+    function showStatus(text, kind) {
+        const el = document.getElementById("statusMsg");
+        el.textContent = text;
+        el.className = "status-msg visible " + (kind || "ok");
+    }
+
+    function applySkinLocallyAndParent(slug, cssUrl, brandLabel) {
+        const clean = slug || "default";
+        let link = document.getElementById(SKIN_LINK_ID);
+        if (clean === "default" || !cssUrl) {
+            if (link && link.parentNode) link.parentNode.removeChild(link);
+            document.documentElement.removeAttribute("data-olms-skin");
+            document.body.removeAttribute("data-olms-skin");
+        } else {
+            if (!link) {
+                link = document.createElement("link");
+                link.id = SKIN_LINK_ID;
+                link.rel = "stylesheet";
+                document.head.appendChild(link);
+            }
+            if (link.getAttribute("href") !== cssUrl) link.setAttribute("href", cssUrl);
+            document.documentElement.setAttribute("data-olms-skin", clean);
+            document.body.setAttribute("data-olms-skin", clean);
+        }
+        document.getElementById("activeSkinBadge").textContent = brandLabel || "OLMS Default";
+
+        if (window.parent && window.parent !== window) {
+            try {
+                window.parent.postMessage({
+                    type: "olms-apply-skin",
+                    slug: clean,
+                    cssUrl: cssUrl || null,
+                    brandLabel: brandLabel || "OLMS Default",
+                }, window.location.origin);
+            } catch (_) {}
+        }
+    }
+
+    function selectSkin(slug) {
+        fetch("/olms-sponsors/skin", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ slug }),
+        })
+            .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+            .then(({ ok, j }) => {
+                if (!ok) {
+                    showStatus("Failed to switch skin: " + (j.error || "unknown error"), "err");
+                    return;
+                }
+                if (!state.status) state.status = {};
+                state.status.active_skin = j.active_skin;
+                state.status.brand_label = j.brand_label;
+                state.status.active_css_url = j.active_css_url;
+                applySkinLocallyAndParent(j.active_skin, j.active_css_url, j.brand_label);
+                renderSkins();
+            })
+            .catch(() => showStatus("Unable to reach local console server.", "err"));
+    }
+
+    function renderLangBar() {
+        const bar = document.getElementById("langBar");
+        bar.innerHTML = "";
+        LANGS.forEach((code) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "lang-btn" + (state.lang === code ? " active" : "");
+            btn.textContent = code.toUpperCase();
+            btn.addEventListener("click", () => {
+                state.lang = code;
+                try { localStorage.setItem("olms_ui_lang", code); } catch (_) {}
+                renderLangBar();
+                renderGrid();
+            });
+            bar.appendChild(btn);
+        });
+    }
+
+    function getPackVersion() {
+        return (state.manifest && state.manifest.pack_version) ? encodeURIComponent(state.manifest.pack_version) : "1";
+    }
+
+    function getActiveSlug() {
+        return (state.status && state.status.active_skin) ? state.status.active_skin : "default";
+    }
+
+    function renderSkins() {
+        const strip = document.getElementById("skinsStrip");
+        strip.innerHTML = "";
+        const activeSlug = getActiveSlug();
+        const sponsors = (state.manifest && Array.isArray(state.manifest.sponsors)) ? state.manifest.sponsors : [];
+        const ver = getPackVersion();
+
+        // Default OLMS card
+        const defCard = document.createElement("div");
+        defCard.className = "skin-card" + (activeSlug === "default" ? " active" : "");
+        defCard.innerHTML =
+            '<div class="skin-card-top">' +
+                '<div class="skin-thumb default-swatch">OLMS</div>' +
+                '<div class="skin-info">' +
+                    '<div class="skin-name">OLMS Default</div>' +
+                    '<div class="skin-sub">Essential stage slate</div>' +
+                '</div>' +
+            '</div>' +
+            '<div class="skin-swatch-bar" style="--swatch:' + SKIN_ACCENT_SWATCH.default + '"></div>';
+        const defActs = document.createElement("div");
+        defActs.className = "skin-actions";
+        const defBtn = document.createElement("button");
+        defBtn.type = "button";
+        defBtn.className = "btn btn-sm" + (activeSlug === "default" ? " btn-primary" : "");
+        defBtn.textContent = activeSlug === "default" ? "Active" : "Apply Skin";
+        defBtn.addEventListener("click", () => selectSkin("default"));
+        defActs.appendChild(defBtn);
+        defCard.appendChild(defActs);
+        strip.appendChild(defCard);
+
+        // Verified Founding Angels skins
+        sponsors.forEach((sp) => {
+            if (!sp || !sp.skin || !sp.skin.raw_css) return;
+            const isAct = activeSlug === sp.slug;
+            const card = document.createElement("div");
+            card.className = "skin-card" + (isAct ? " active" : "");
+
+            const top = document.createElement("div");
+            top.className = "skin-card-top";
+            const thumb = document.createElement("div");
+            thumb.className = "skin-thumb";
+            const img = document.createElement("img");
+            img.src = "/olms-sponsors/assets/" + sp.img + "?v=" + ver;
+            img.alt = sp.name;
+            thumb.appendChild(img);
+
+            const info = document.createElement("div");
+            info.className = "skin-info";
+            const nm = document.createElement("div");
+            nm.className = "skin-name";
+            nm.textContent = sp.name;
+            const sub = document.createElement("div");
+            sub.className = "skin-sub";
+            sub.textContent = sp.coord + " \u2022 " + (sp.skin.brand_label || ("Skin powered by " + sp.name));
+            info.appendChild(nm);
+            info.appendChild(sub);
+            top.appendChild(thumb);
+            top.appendChild(info);
+
+            const bar = document.createElement("div");
+            bar.className = "skin-swatch-bar";
+            bar.style.setProperty("--swatch", SKIN_ACCENT_SWATCH[sp.slug] || "#38bdf8");
+
+            const acts = document.createElement("div");
+            acts.className = "skin-actions";
+            const applyBtn = document.createElement("button");
+            applyBtn.type = "button";
+            applyBtn.className = "btn btn-sm" + (isAct ? " btn-primary" : "");
+            applyBtn.textContent = isAct ? "Active" : "Apply Skin";
+            applyBtn.addEventListener("click", () => selectSkin(sp.slug));
+
+            const qrBtn = document.createElement("button");
+            qrBtn.type = "button";
+            qrBtn.className = "btn btn-sm";
+            qrBtn.textContent = "Card / QR";
+            qrBtn.addEventListener("click", () => openSponsorModal(sp));
+
+            acts.appendChild(applyBtn);
+            acts.appendChild(qrBtn);
+
+            card.appendChild(top);
+            card.appendChild(bar);
+            card.appendChild(acts);
+            strip.appendChild(card);
+        });
+
+        const skinCount = sponsors.filter((s) => s && s.skin && s.skin.raw_css).length;
+        document.getElementById("skinsMeta").textContent =
+            skinCount + " sponsor theme" + (skinCount === 1 ? "" : "s") + " + default \u2022 instant live switch \u2022 0 audio interruption";
+    }
+
+    function getCtaLabel() {
+        const labels = state.manifest && state.manifest.empty_slot_cta && state.manifest.empty_slot_cta.labels;
+        if (labels && labels[state.lang]) return labels[state.lang];
+        return FALLBACK_CTA[state.lang] || FALLBACK_CTA.en;
+    }
+
+    function renderGrid() {
+        const grid = document.getElementById("angelsGrid");
+        grid.innerHTML = "";
+        const sponsors = (state.manifest && Array.isArray(state.manifest.sponsors)) ? state.manifest.sponsors : [];
+        const byCoord = {};
+        sponsors.forEach((sp) => {
+            if (sp && sp.coord) byCoord[String(sp.coord).toUpperCase()] = sp;
+        });
+
+        const covered = new Set();
+        const ver = getPackVersion();
+        const ctaText = getCtaLabel();
+
+        for (let r = 0; r < ROWS.length; r++) {
+            for (let c = 1; c <= 10; c++) {
+                const coord = ROWS[r] + c;
+                if (covered.has(coord)) continue;
+
+                const sp = byCoord[coord];
+                const btn = document.createElement("button");
+                btn.type = "button";
+
+                if (sp) {
+                    const spanCols = (sp.span && sp.span.cols) ? Math.max(1, Math.min(10 - c + 1, sp.span.cols)) : 1;
+                    const spanRows = (sp.span && sp.span.rows) ? Math.max(1, Math.min(ROWS.length - r, sp.span.rows)) : 1;
+                    for (let dr = 0; dr < spanRows; dr++) {
+                        for (let dc = 0; dc < spanCols; dc++) {
+                            if (dr !== 0 || dc !== 0) {
+                                covered.add(ROWS[r + dr] + (c + dc));
+                            }
+                        }
+                    }
+                    if (spanCols > 1) btn.style.gridColumn = "span " + spanCols;
+                    if (spanRows > 1) btn.style.gridRow = "span " + spanRows;
+
+                    btn.className = "slot occupied";
+                    btn.title = sp.name + " (" + coord + ")";
+
+                    const tag = document.createElement("span");
+                    tag.className = "slot-coord";
+                    tag.textContent = coord;
+                    const img = document.createElement("img");
+                    img.src = "/olms-sponsors/assets/" + sp.img + "?v=" + ver;
+                    img.alt = sp.name;
+                    const nm = document.createElement("span");
+                    nm.className = "slot-name";
+                    nm.textContent = sp.name;
+
+                    btn.appendChild(tag);
+                    btn.appendChild(img);
+                    btn.appendChild(nm);
+                    btn.addEventListener("click", () => openSponsorModal(sp));
+                } else {
+                    btn.className = "slot";
+                    btn.title = coord + " — " + ctaText;
+                    const tag = document.createElement("span");
+                    tag.className = "slot-coord";
+                    tag.textContent = coord;
+                    const cta = document.createElement("span");
+                    cta.className = "slot-cta";
+                    cta.textContent = ctaText;
+                    btn.appendChild(tag);
+                    btn.appendChild(cta);
+                    btn.addEventListener("click", () => openEmptySlotModal(coord));
+                }
+                grid.appendChild(btn);
+            }
+        }
+        document.getElementById("gridMeta").textContent =
+            sponsors.length + " verified Founding Angel" + (sponsors.length === 1 ? "" : "s") +
+            " \u2022 " + (100 - sponsors.length - covered.size) + " open slots";
+    }
+
+    function renderFooter() {
+        const st = state.status || {};
+        const installed = Boolean(state.manifest && state.manifest.installed !== false && state.manifest.pack_version);
+        document.getElementById("packVersionText").textContent = installed
+            ? "Local Sponsor Pack v" + state.manifest.pack_version
+            : "Local Sponsor Pack: not installed yet (showing empty 10\u00d710 grid)";
+
+        const sponsors = (state.manifest && Array.isArray(state.manifest.sponsors)) ? state.manifest.sponsors : [];
+        const skinCount = sponsors.filter((s) => s && s.skin && s.skin.raw_css).length;
+        document.getElementById("packCountsText").textContent =
+            sponsors.length + " verified sponsors \u2022 " + skinCount + " color skins \u2022 100% offline in SHOW MODE";
+
+        const pill = document.getElementById("modeLockPill");
+        const locked = Boolean(st.show_mode_locked);
+        const isMaster = st.is_master !== false;
+        if (locked) {
+            pill.textContent = "SHOW MODE (locked)";
+            pill.className = "lock-pill locked";
+        } else if (!isMaster) {
+            pill.textContent = "READ-ONLY (master required)";
+            pill.className = "lock-pill locked";
+        } else {
+            pill.textContent = "CONFIG MODE (ready)";
+            pill.className = "lock-pill ready";
+        }
+
+        const disableUpdates = locked || !isMaster;
+        document.getElementById("btnSyncPack").disabled = disableUpdates;
+        document.getElementById("btnUploadPack").disabled = disableUpdates;
+    }
+
+    function openModal(coord, title, contentNode, footButtons) {
+        document.getElementById("modalCoord").textContent = coord;
+        document.getElementById("modalTitle").textContent = title;
+        const body = document.getElementById("modalContent");
+        body.innerHTML = "";
+        body.appendChild(contentNode);
+        const foot = document.getElementById("modalFoot");
+        foot.innerHTML = "";
+        (footButtons || []).forEach((b) => foot.appendChild(b));
+        document.getElementById("modalBackdrop").classList.add("open");
+    }
+
+    function closeModal() {
+        document.getElementById("modalBackdrop").classList.remove("open");
+    }
+
+    function openSponsorModal(sp) {
+        const ver = getPackVersion();
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex";
+        wrap.style.flexDirection = "column";
+        wrap.style.gap = "14px";
+
+        const top = document.createElement("div");
+        top.className = "modal-body";
+        const logo = document.createElement("img");
+        logo.className = "modal-logo";
+        logo.src = "/olms-sponsors/assets/" + sp.img + "?v=" + ver;
+        logo.alt = sp.name;
+
+        const descCol = document.createElement("div");
+        descCol.className = "modal-desc-col";
+        const p = document.createElement("p");
+        p.className = "modal-desc";
+        p.textContent = (sp.descriptions && (sp.descriptions[state.lang] || sp.descriptions.en)) || "";
+        const link = document.createElement("a");
+        link.className = "modal-url";
+        link.href = sp.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = sp.url;
+        descCol.appendChild(p);
+        descCol.appendChild(link);
+        top.appendChild(logo);
+        top.appendChild(descCol);
+        wrap.appendChild(top);
+
+        if (sp.qr) {
+            const qrBox = document.createElement("div");
+            qrBox.className = "qr-box";
+            const qrImg = document.createElement("img");
+            qrImg.src = "/olms-sponsors/assets/" + sp.qr + "?v=" + ver;
+            qrImg.alt = "QR " + sp.name;
+            const hint = document.createElement("div");
+            hint.className = "qr-hint";
+            hint.textContent = QR_HINT[state.lang] || QR_HINT.en;
+            qrBox.appendChild(qrImg);
+            qrBox.appendChild(hint);
+            wrap.appendChild(qrBox);
+        }
+
+        const buttons = [];
+        if (sp.skin && sp.skin.raw_css) {
+            const skinBtn = document.createElement("button");
+            skinBtn.type = "button";
+            skinBtn.className = "btn btn-primary";
+            skinBtn.textContent = getActiveSlug() === sp.slug
+                ? "Skin Active"
+                : "Apply " + sp.name + " Skin";
+            skinBtn.addEventListener("click", () => {
+                selectSkin(sp.slug);
+                closeModal();
+            });
+            buttons.push(skinBtn);
+        }
+        const openBtn = document.createElement("a");
+        openBtn.className = "btn";
+        openBtn.href = sp.url;
+        openBtn.target = "_blank";
+        openBtn.rel = "noopener noreferrer";
+        openBtn.textContent = "Open Website";
+        buttons.push(openBtn);
+
+        openModal(sp.coord, sp.name, wrap, buttons);
+    }
+
+    function openEmptySlotModal(coord) {
+        const cta = (state.manifest && state.manifest.empty_slot_cta) || null;
+        const url = (cta && cta.url) ? cta.url : BECOME_ANGEL_URL;
+        const ver = getPackVersion();
+
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex";
+        wrap.style.flexDirection = "column";
+        wrap.style.gap = "12px";
+
+        const p = document.createElement("p");
+        p.className = "modal-desc";
+        p.textContent = getCtaLabel() + " — " + coord;
+        wrap.appendChild(p);
+
+        const link = document.createElement("a");
+        link.className = "modal-url";
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = url;
+        wrap.appendChild(link);
+
+        if (cta && cta.qr) {
+            const qrBox = document.createElement("div");
+            qrBox.className = "qr-box";
+            const qrImg = document.createElement("img");
+            qrImg.src = "/olms-sponsors/assets/" + cta.qr + "?v=" + ver;
+            qrImg.alt = "QR Become a Founding Angel";
+            const hint = document.createElement("div");
+            hint.className = "qr-hint";
+            hint.textContent = QR_HINT[state.lang] || QR_HINT.en;
+            qrBox.appendChild(qrImg);
+            qrBox.appendChild(hint);
+            wrap.appendChild(qrBox);
+        }
+
+        const openBtn = document.createElement("a");
+        openBtn.className = "btn btn-primary";
+        openBtn.href = url;
+        openBtn.target = "_blank";
+        openBtn.rel = "noopener noreferrer";
+        openBtn.textContent = "Become a Founding Angel";
+        openModal(coord, getCtaLabel(), wrap, [openBtn]);
+    }
+
+    function openNoticeModal() {
+        fetch("/olms-sponsors/assets/NOTICE", { cache: "no-store" })
+            .then((r) => (r.ok ? r.text() : "No brand assets NOTICE installed in current pack."))
+            .then((txt) => {
+                const pre = document.createElement("pre");
+                pre.className = "modal-notice-pre";
+                pre.textContent = txt;
+                const closeBtn = document.createElement("button");
+                closeBtn.type = "button";
+                closeBtn.className = "btn";
+                closeBtn.textContent = "Close";
+                closeBtn.addEventListener("click", closeModal);
+                openModal("GPLv3 §7", "Brand Assets Notice", pre, [closeBtn]);
+            })
+            .catch(() => showStatus("Could not load NOTICE file.", "err"));
+    }
+
+    function loadAll() {
+        return Promise.all([
+            fetch("/olms-sponsors/manifest.json", { cache: "no-store" }).then((r) => r.json()),
+            fetch("/olms-sponsors/status", { headers: getAuthHeaders(), cache: "no-store" }).then((r) => r.json()),
+        ]).then(([manifest, status]) => {
+            state.manifest = manifest;
+            state.status = status;
+            applySkinLocallyAndParent(status.active_skin, status.active_css_url, status.brand_label);
+            renderLangBar();
+            renderSkins();
+            renderGrid();
+            renderFooter();
+        }).catch(() => {
+            showStatus("Failed to load local sponsor pack data.", "err");
+        });
+    }
+
+    document.getElementById("modalClose").addEventListener("click", closeModal);
+    document.getElementById("modalBackdrop").addEventListener("click", (ev) => {
+        if (ev.target === ev.currentTarget) closeModal();
+    });
+    document.getElementById("btnBrandNotice").addEventListener("click", openNoticeModal);
+
+    document.getElementById("btnSyncPack").addEventListener("click", () => {
+        const btn = document.getElementById("btnSyncPack");
+        btn.disabled = true;
+        showStatus("Checking mirrors (openlivemixingsystem.org \u2192 GitHub)...", "warn");
+        fetch("/olms-sponsors/sync", { method: "POST", headers: getAuthHeaders() })
+            .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+            .then(({ ok, j }) => {
+                if (!ok) {
+                    showStatus("Sync refused: " + (j.error || "error"), "err");
+                } else if (j.status === "offline") {
+                    showStatus("Offline — local pack remains active and intact.", "warn");
+                } else if (j.status === "up_to_date") {
+                    showStatus("Up to date (v" + (j.installed_version || "?") + ").", "ok");
+                } else if (j.status === "installed") {
+                    showStatus("Updated to v" + j.pack_version + " via " + (j.mirror || "mirror") + ".", "ok");
+                    return loadAll();
+                } else {
+                    showStatus("Sync status: " + (j.status || "done"), "ok");
+                }
+            })
+            .catch(() => showStatus("Sync request failed.", "err"))
+            .finally(() => renderFooter());
+    });
+
+    const fileInput = document.getElementById("uploadFileInput");
+    document.getElementById("btnUploadPack").addEventListener("click", () => {
+        fileInput.value = "";
+        fileInput.click();
+    });
+    fileInput.addEventListener("change", () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        if (file.size > 25 * 1024 * 1024) {
+            showStatus("Archive exceeds 25 MB limit.", "err");
+            return;
+        }
+        showStatus("Verifying and installing " + file.name + "...", "warn");
+        fetch("/olms-sponsors/upload", {
+            method: "POST",
+            headers: getAuthHeaders({ "Content-Type": "application/gzip" }),
+            body: file,
+        })
+            .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+            .then(({ ok, j }) => {
+                if (!ok) {
+                    showStatus("Upload rejected (previous pack kept intact): " + (j.error || "invalid archive"), "err");
+                    return;
+                }
+                showStatus("Installed v" + j.pack_version + " (" + j.sponsor_count + " sponsors, " + j.skin_count + " skins).", "ok");
+                return loadAll();
+            })
+            .catch(() => showStatus("Upload failed.", "err"));
+    });
+
+    loadAll();
+})();
+</script>
+</body>
+</html>
