@@ -27,11 +27,17 @@
 const fs = nativeRequire("fs");
 const path = nativeRequire("path");
 const dgram = nativeRequire("dgram");
+const childProcess = nativeRequire("child_process");
 const { createAuthManager } = require("./olms-auth.js");
 const { createControllerHub } = require("./olms-controllers.js");
+const { createSettingsBridge } = require("./olms-settings.js");
 
 const STATUS_FILE = process.env.OLMS_STATUS_FILE || "/run/olms/status.json";
+const HEALTH_FILE = process.env.OLMS_HEALTH_FILE || "/run/olms/health.json";
+const LATENCY_FILE = process.env.OLMS_LATENCY_FILE || "/run/olms/latency-test.json";
 const HW_PROFILE_FILE = process.env.OLMS_HW_PROFILE_FILE || "/etc/olms/hardware-profile.json";
+const CALIBRATION_FILE = process.env.OLMS_CALIBRATION_FILE || "/var/lib/olms/profiles/calibration.json";
+const CALIBRATION_RUN_FILE = process.env.OLMS_CALIBRATION_RUN_FILE || "/run/olms/calibration.json";
 const ARDOUR_HOST = "127.0.0.1";
 const ARDOUR_PORT = Number(process.env.OLMS_OSC_PORT || "3819");
 const REPLY_PORT = Number(process.env.OLMS_WEBUI_OSC_PORT || "8000");
@@ -104,6 +110,7 @@ let stripRefreshTimer = null;
 let allSendsTimers = [];
 const authMgr = createAuthManager(fs, AUTH_FILE);
 let ctrlHub = null;
+let settingsBridge = null;
 let stripCache = {}; // ssid -> { fader, gainDb, mute, solo, pan, trimDb, meter }
 let masterState = { fader: 0.7817, gainDb: 0.0, mute: 0, meter: -193.0 };
 
@@ -492,6 +499,7 @@ function checkStatusFile(force) {
     const nowReady = Boolean(engineStatus.ready);
     engineConnected = nowReady;
     pushEngineBanner();
+    if (settingsBridge) settingsBridge.onStatusChanged();
 
     if (nowReady && !wasConnected) {
         console.log("(OLMS) Engine ready -> running Ardour 9 /set_surface handshake");
@@ -725,6 +733,7 @@ function syncClientAll() {
     pushSendsToUI();
     pushChPluginParams();
     pushFxPluginParams();
+    if (settingsBridge) settingsBridge.pushAll();
 }
 
 // --- Paired Mono->Stereo Link Helpers ---
@@ -944,8 +953,24 @@ function handleStripField(field, ssid, val) {
 
 module.exports = {
     init: function () {
+        settingsBridge = createSettingsBridge({
+            fs,
+            childProcess,
+            paths: {
+                healthFile: HEALTH_FILE,
+                latencyFile: LATENCY_FILE,
+                hwProfileFile: HW_PROFILE_FILE,
+                calibrationFile: CALIBRATION_FILE,
+                calibrationRunFile: CALIBRATION_RUN_FILE,
+            },
+            emitMasters,
+            getStatus: () => engineStatus,
+            onStatusRefresh: () => checkStatusFile(true),
+            onProfileRefresh: () => applyProfileFromDisk(true),
+        });
         applyProfileFromDisk(true);
         checkStatusFile(true);
+        settingsBridge.poll(true);
 
         if (pollTimer) clearInterval(pollTimer);
         pollTimer = setInterval(() => {
@@ -953,6 +978,7 @@ module.exports = {
             checkStatusFile(false);
             authMgr.loadAuthIfChanged(false);
             if (ctrlHub) ctrlHub.loadProfilesIfChanged(false);
+            if (settingsBridge) settingsBridge.poll(false);
         }, 1000);
 
         ctrlHub = createControllerHub({
@@ -1067,6 +1093,10 @@ module.exports = {
         if (ctrlHub) {
             ctrlHub.stop();
             ctrlHub = null;
+        }
+        if (settingsBridge) {
+            settingsBridge.stop();
+            settingsBridge = null;
         }
     },
 
@@ -1334,9 +1364,15 @@ module.exports = {
         }
 
         // Diagnostic & selection controls
+        // Stage-Safety, Health & Settings bridge (works even when engine is idle/waiting USB)
+        if (settingsBridge && (address.startsWith("/olms/safety/") || address.startsWith("/olms/settings/"))) {
+            if (settingsBridge.handleAddress(address, args)) return null;
+        }
+
         if (address === "/olms/diag/resync") {
             applyProfileFromDisk(true);
             checkStatusFile(true);
+            if (settingsBridge) settingsBridge.poll(true);
             if (engineConnected) performHandshake();
             syncClientAll();
             pushAuthAndCtrlDiag();

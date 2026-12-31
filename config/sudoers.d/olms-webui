@@ -1,0 +1,31 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# Least-privilege allowlist for olms-webui (Open Stage Control custom module).
+# Permits system user "olms" to run ONLY fixed /usr/bin/olms subcommands.
+# Must be installed as a regular root:root file with mode 0440 (never a symlink).
+
+Defaults:olms !requiretty, env_reset
+olms ALL=(root) NOPASSWD: /usr/bin/olms show-mode
+olms ALL=(root) NOPASSWD: /usr/bin/olms config-mode
+olms ALL=(root) NOPASSWD: /usr/bin/olms latency-test
+olms ALL=(root) NOPASSWD: /usr/bin/olms latency-test --software-only
+olms ALL=(root) NOPASSWD: /usr/bin/olms latency-test --hardware-only
+olms ALL=(root) NOPASSWD: /usr/bin/olms probe-usb --json
+olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier 8 --buffer [36][24]\:[23] --apply
+olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier 8 --buffer 128\:[23] --apply
+olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier [1234][02468] --buffer [36][24]\:[23] --apply
+olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier [1234][02468] --buffer 128\:[23] --apply

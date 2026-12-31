@@ -26,6 +26,7 @@ sudo ./setup-env.sh
 - Copies OLMS binaries, configs, Web UI modules, tools, and `systemd` units into standard FHS paths (`/usr/bin/olms`, `/usr/lib/olms/`, `/usr/share/olms/`, `/etc/olms/`, `/etc/systemd/system/`, `/etc/security/limits.d/`, `/etc/sysctl.d/`, `/etc/udev/rules.d/`).
 - Creates/reconciles the dedicated `olms` system user (`sysusers.d`, writable home `/var/lib/olms`) and runtime directories (`tmpfiles.d`).
 - Adds the invoking desktop user to `audio` and `realtime` (re-login if newly added).
+- Installs `/etc/sudoers.d/olms-webui` (regular `0440` `root:root` file), a least-privilege allowlist permitting user `olms` to run only fixed `/usr/bin/olms` subcommands (`show-mode`, `config-mode`, `latency-test`, `probe-usb`, `set-profile`).
 - **Never** installs OS packages, **never** installs desktop `.desktop` launchers, **never** edits `/etc/default/grub`, and **never** force-enables boot auto-start.
 
 ## 3. Hardware Profile, Auth & Verification

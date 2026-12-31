@@ -39,7 +39,7 @@ usage() {
     cat <<USAGE
 Usage:
   $(basename "$0") probe-usb [--test-jack] [--buffer 64:3] [--sample-rate 48000] [--json]
-  $(basename "$0") set-profile --tier 8|16|24|32|40|48 --buffer F:P [--bit-depth 32|24|16] [--sample-rate 48000] [--role console|dsp-node]
+  $(basename "$0") set-profile --tier 8|16|24|32|40|48 --buffer F:P [--bit-depth 32|24|16] [--sample-rate 48000] [--role console|dsp-node] [--apply]
 USAGE
 }
 
@@ -192,6 +192,7 @@ cmd_set_profile() {
     local bit_depth=""
     local rate="48000"
     local role="console"
+    local do_apply=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -200,6 +201,7 @@ cmd_set_profile() {
             --bit-depth)   bit_depth="$2"; shift 2 ;;
             --sample-rate) rate="$2"; shift 2 ;;
             --role)        role="$2"; shift 2 ;;
+            --apply)       do_apply=1; shift ;;
             -h|--help)     usage; exit 0 ;;
             *) log_err "Unknown option: $1"; usage; exit 1 ;;
         esac
@@ -229,6 +231,20 @@ cmd_set_profile() {
         48) bus_total=48 ;;
     esac
     local session_name="OLMS_${tier}ch_${bus_total}bus"
+
+    local prev_tier="" prev_buffer="" prev_rate="" prev_depth=""
+    if [[ -f "${OLMS_HW_PROFILE_FILE}" ]]; then
+        read -r prev_tier prev_buffer prev_rate prev_depth < <(python3 - "${OLMS_HW_PROFILE_FILE}" <<'EOF_PREV'
+import json, sys
+from pathlib import Path
+try:
+    ap = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("active_profile", {})
+    print(ap.get("tier", ""), ap.get("buffer", ""), ap.get("sample_rate", ""), ap.get("bit_depth", ""))
+except Exception:
+    print("   ")
+EOF_PREV
+)
+    fi
 
     local cards_json
     cards_json="$(detect_usb_json)"
@@ -341,6 +357,36 @@ EOF_PY
 
     log_info "Active profile set: tier=${tier}ch (${session_name}), buffer=${buffer} @ ${rate} Hz (${bit_depth}-bit), role=${role}."
     log_info "Session cached at: ${dest_dir}"
+
+    if (( do_apply )) && [[ "${EUID}" -eq 0 ]]; then
+        local ardour_active=0 jack_unit=""
+        systemctl is-active --quiet olms-ardour.service 2>/dev/null && ardour_active=1
+        if systemctl is-active --quiet olms-jack@alsa.service 2>/dev/null; then
+            jack_unit="olms-jack@alsa.service"
+        elif systemctl is-active --quiet olms-jack@aloop.service 2>/dev/null; then
+            jack_unit="olms-jack@aloop.service"
+        elif systemctl is-active --quiet olms-jack@dummy.service 2>/dev/null; then
+            jack_unit="olms-jack@dummy.service"
+        fi
+
+        if [[ -n "${jack_unit}" ]] && [[ "${prev_buffer}" != "${buffer}" || "${prev_rate}" != "${rate}" || "${prev_depth}" != "${bit_depth}" ]]; then
+            log_info "Applying audio engine restart (${jack_unit} + olms-ardour.service) for buffer/rate/depth change..."
+            if (( ardour_active )); then
+                systemctl stop olms-ardour.service
+            fi
+            systemctl restart "${jack_unit}"
+            if (( ardour_active )); then
+                systemctl start olms-ardour.service
+            fi
+            log_info "Profile applied (JACK + Ardour restarted)."
+        elif (( ardour_active )) && [[ "${prev_tier}" != "${tier}" ]]; then
+            log_info "Applying Ardour restart for tier change (${prev_tier:-?} -> ${tier}ch)..."
+            systemctl restart olms-ardour.service
+            log_info "Profile applied (Ardour restarted)."
+        else
+            log_info "Profile saved; engine restart not required (or engine inactive)."
+        fi
+    fi
 }
 
 case "${1:-}" in

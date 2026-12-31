@@ -130,6 +130,19 @@ def read_ac_online():
     return False
 
 
+def read_smart_ok():
+    bad_states = {"offline", "blocked", "transport-offline"}
+    for pattern in ("sd*/device/state", "nvme*/device/state"):
+        for state_file in Path("/sys/block").glob(pattern):
+            try:
+                st = state_file.read_text(encoding="utf-8").strip().lower()
+                if st in bad_states:
+                    return False
+            except Exception:
+                pass
+    return True
+
+
 while not stop_flag:
     cpu_temp = read_cpu_temp()
     throttle = read_thermal_throttle()
@@ -137,6 +150,7 @@ while not stop_flag:
     rec_mounted = rec_mount.is_dir() and os.path.ismount(str(rec_mount))
     rec_free = free_pct(rec_mount) if rec_mounted else None
     ac_online = read_ac_online()
+    smart_ok = read_smart_ok()
 
     status = "ok"
     if (cpu_temp is not None and cpu_temp >= temp_crit) or throttle:
@@ -145,7 +159,7 @@ while not stop_flag:
         status = "crit"
     elif rec_free is not None and rec_free <= disk_crit:
         status = "crit"
-    elif (cpu_temp is not None and cpu_temp >= temp_warn) or not ac_online:
+    elif (cpu_temp is not None and cpu_temp >= temp_warn) or not ac_online or not smart_ok:
         status = "warn"
     elif root_free is not None and root_free <= disk_warn:
         status = "warn"
@@ -161,7 +175,7 @@ while not stop_flag:
         "rec_mounted": rec_mounted,
         "rec_free_pct": rec_free,
         "ac_online": ac_online,
-        "smart_ok": True,
+        "smart_ok": smart_ok,
         "updated_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
     }
 

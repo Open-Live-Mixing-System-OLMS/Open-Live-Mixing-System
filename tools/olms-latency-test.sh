@@ -17,15 +17,29 @@
 
 # Modernized OLMS Round-Trip Latency Analyzer (v2.0).
 # - Username-agnostic, zero sudo -u, uses JACK_PROMISCUOUS_SERVER=audio
+# - Safe CONFIG MODE handling: unmutes ONLY the measured path briefly, EXIT trap restores mute
 # - Emits machine-readable JSON to /run/olms/latency-test.json (zero jq)
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../lib/olms/common.sh" ]]; then
+    # shellcheck source=../lib/olms/common.sh
+    source "${SCRIPT_DIR}/../lib/olms/common.sh"
+    # shellcheck source=../lib/olms/mode-state.sh
+    source "${SCRIPT_DIR}/../lib/olms/mode-state.sh"
+else
+    # shellcheck source=/usr/lib/olms/common.sh
+    source /usr/lib/olms/common.sh
+    # shellcheck source=/usr/lib/olms/mode-state.sh
+    source /usr/lib/olms/mode-state.sh
+fi
 
 export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"
 export JACK_PROMISCUOUS_SERVER="${JACK_PROMISCUOUS_SERVER:-audio}"
 export JACK_NO_START_SERVER="1"
 
-JSON_OUT="/run/olms/latency-test.json"
+JSON_OUT="${OLMS_LATENCY_FILE:-/run/olms/latency-test.json}"
 DO_SW=1
 DO_HW=1
 DURATION=4
@@ -47,6 +61,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+TEST_MODE="full"
+if (( DO_SW && ! DO_HW )); then
+    TEST_MODE="software-only"
+elif (( ! DO_SW && DO_HW )); then
+    TEST_MODE="hardware-only"
+fi
+
 if ! command -v jack_delay >/dev/null 2>&1; then
     echo "[OLMS ERROR] jack_delay not found. Install jack-example-tools." >&2
     exit 1
@@ -59,6 +80,21 @@ fi
 
 RATE="$(jack_samplerate 2>/dev/null || echo 48000)"
 BUF="$(jack_bufsize 2>/dev/null || echo 64)"
+
+WAS_CONFIG="$(olms_get_status_field op_state show)"
+USB_CARD="$(olms_alsa_find_usb_card || true)"
+
+restore_config_mute() {
+    if [[ "${WAS_CONFIG}" == "config" ]]; then
+        olms_osc_cmd mute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
+        [[ -n "${USB_CARD}" ]] && olms_alsa_mute_and_unity "${USB_CARD}"
+    fi
+}
+trap restore_config_mute EXIT
+
+if [[ "${WAS_CONFIG}" == "config" ]]; then
+    restore_config_mute
+fi
 
 measure_pair() {
     local out_port="$1"
@@ -91,7 +127,16 @@ if (( DO_SW )); then
     ARD_OUT="ardour:Master/audio_out 1"
     if [[ -n "${ARD_IN}" ]] && jack_lsp 2>/dev/null | grep -Fqx "${ARD_OUT}"; then
         echo "[OLMS] Measuring software RTL (${ARD_IN} -> ${ARD_OUT})..."
+        if [[ "${WAS_CONFIG}" == "config" ]]; then
+            # Keep ALSA physical DAC MUTED while briefly unmuting Ardour Master for internal SW loop
+            [[ -n "${USB_CARD}" ]] && olms_alsa_mute_and_unity "${USB_CARD}"
+            olms_osc_cmd unmute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
+            sleep 0.2
+        fi
         SW_MS="$(measure_pair "${ARD_IN}" "${ARD_OUT}")"
+        if [[ "${WAS_CONFIG}" == "config" ]]; then
+            olms_osc_cmd mute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
+        fi
         echo "[OLMS] Software RTL: ${SW_MS:-n/a} ms"
     else
         echo "[OLMS WARN] Ardour input/Master ports not found; skipping software RTL." >&2
@@ -101,25 +146,38 @@ fi
 if (( DO_HW )); then
     if jack_lsp 2>/dev/null | grep -Fqx "system:playback_1" && jack_lsp 2>/dev/null | grep -Fqx "system:capture_1"; then
         echo "[OLMS] Measuring hardware loopback RTL (system:playback_1 -> physical cable -> system:capture_1)..."
+        if [[ "${WAS_CONFIG}" == "config" ]]; then
+            # Keep Ardour Master MUTED while briefly unmuting ALSA hardware for OUT1->IN1 loopback cable
+            olms_osc_cmd mute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
+            [[ -n "${USB_CARD}" ]] && olms_alsa_unmute "${USB_CARD}"
+            sleep 0.2
+        fi
         HW_MS="$(measure_pair "system:playback_1" "system:capture_1")"
+        if [[ "${WAS_CONFIG}" == "config" ]]; then
+            [[ -n "${USB_CARD}" ]] && olms_alsa_mute_and_unity "${USB_CARD}"
+        fi
         echo "[OLMS] Hardware RTL: ${HW_MS:-n/a} ms"
     else
         echo "[OLMS WARN] system:playback_1/capture_1 not found; skipping hardware RTL." >&2
     fi
 fi
 
-python3 - "${JSON_OUT}" "${RATE}" "${BUF}" "${SW_MS}" "${HW_MS}" <<'EOF_PY'
+python3 - "${JSON_OUT}" "${RATE}" "${BUF}" "${SW_MS}" "${HW_MS}" "${TEST_MODE}" "${DO_SW}" "${DO_HW}" <<'EOF_PY'
 import datetime
+import grp
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
-import sys
 
 out_path = Path(sys.argv[1])
 rate = int(sys.argv[2])
 buf = int(sys.argv[3])
 sw_raw, hw_raw = sys.argv[4], sys.argv[5]
+mode = sys.argv[6]
+do_sw = sys.argv[7] == "1"
+do_hw = sys.argv[8] == "1"
 
 def parse_float(s):
     try:
@@ -127,12 +185,30 @@ def parse_float(s):
     except Exception:
         return None
 
+sw_val = parse_float(sw_raw)
+hw_val = parse_float(hw_raw)
+
+ok_sw = (not do_sw) or (sw_val is not None)
+ok_hw = (not do_hw) or (hw_val is not None)
+if ok_sw and ok_hw:
+    status = "ok"
+    message = "RTL measurement complete."
+elif sw_val is not None or hw_val is not None:
+    status = "partial"
+    message = "Partial RTL result (check OUT1->IN1 loopback cable for hardware RTL)."
+else:
+    status = "no_loopback"
+    message = "No loopback signal detected (verify ports and OUT1->IN1 cable)."
+
 payload = {
     "backend": "olms",
+    "mode": mode,
+    "status": status,
+    "message": message,
     "buffer": f"{buf}",
     "sample_rate": rate,
-    "software_rtl_ms": parse_float(sw_raw),
-    "hardware_rtl_ms": parse_float(hw_raw),
+    "software_rtl_ms": sw_val,
+    "hardware_rtl_ms": hw_val,
     "measured_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
 }
 
@@ -143,6 +219,12 @@ try:
         json.dump(payload, fh, indent=2)
         fh.write("\n")
     os.chmod(tmp_name, 0o664)
+    if os.geteuid() == 0:
+        try:
+            audio_gid = grp.getgrnam("audio").gr_gid
+            os.chown(tmp_name, -1, audio_gid)
+        except (KeyError, OSError):
+            pass
     os.replace(tmp_name, out_path)
     print(f"[OLMS] Wrote latency report: {out_path}")
 except PermissionError:

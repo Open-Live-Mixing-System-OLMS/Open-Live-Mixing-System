@@ -171,10 +171,18 @@ WEBUI_FILES=(
     "custom-module.js"
     "olms-auth.js"
     "olms-controllers.js"
+    "olms-settings.js"
 )
 for f in "${WEBUI_FILES[@]}"; do
     install_item "${REPO_ROOT}/webui/${f}" "/usr/share/olms/webui/${f}" 0644
 done
+
+# Least-privilege sudoers allowlist (ALWAYS a regular 0440 file, never a symlink)
+if [[ -f "${REPO_ROOT}/config/sudoers.d/olms-webui" ]]; then
+    mkdir -p "${DESTDIR}/etc/sudoers.d"
+    rm -f "${DESTDIR}/etc/sudoers.d/olms-webui"
+    install -m 0440 "${REPO_ROOT}/config/sudoers.d/olms-webui" "${DESTDIR}/etc/sudoers.d/olms-webui"
+fi
 
 MODE_LABEL="symlink"
 (( COPY_MODE )) && MODE_LABEL="copy"

@@ -32,6 +32,8 @@ OLMS_CTRL_OSC_PORT="${OLMS_CTRL_OSC_PORT:-8001}"
 OLMS_STATUS_FILE="${OLMS_STATUS_FILE:-/run/olms/status.json}"
 OLMS_HEALTH_FILE="${OLMS_HEALTH_FILE:-/run/olms/health.json}"
 OLMS_LATENCY_FILE="${OLMS_LATENCY_FILE:-/run/olms/latency-test.json}"
+OLMS_CALIBRATION_FILE="${OLMS_CALIBRATION_FILE:-/var/lib/olms/profiles/calibration.json}"
+OLMS_CALIBRATION_RUN_FILE="${OLMS_CALIBRATION_RUN_FILE:-/run/olms/calibration.json}"
 OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
 
 export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"

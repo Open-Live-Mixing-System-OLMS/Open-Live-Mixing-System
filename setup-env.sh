@@ -106,6 +106,13 @@ mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control
 chown -R olms:audio /var/lib/olms
 udevadm control --reload-rules
 udevadm trigger --subsystem-match=sound || true
+if [[ -f /etc/sudoers.d/olms-webui ]]; then
+    chown root:root /etc/sudoers.d/olms-webui
+    chmod 0440 /etc/sudoers.d/olms-webui
+    if command -v visudo >/dev/null 2>&1; then
+        visudo -cf /etc/sudoers.d/olms-webui
+    fi
+fi
 sysctl --system >/dev/null
 systemctl daemon-reload
 

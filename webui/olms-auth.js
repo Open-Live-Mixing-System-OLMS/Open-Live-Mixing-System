@@ -249,11 +249,14 @@ function createAuthManager(fs, authFilePath) {
     }
 
     function isStructuralAction(address) {
-        // Explicit structural/routing/plugin-insert toggles locked in SHOW MODE
+        // Explicit structural/routing/plugin-insert/settings triggers locked in SHOW MODE
         return (
             /^\/olms\/ext\/routing(\/|$)/.test(address) ||
             /^\/olms\/ext\/plugin\/\d+\/active$/.test(address) ||
-            /^\/olms\/link\//.test(address)
+            /^\/olms\/link\//.test(address) ||
+            /^\/olms\/settings\/latency\/run/.test(address) ||
+            /^\/olms\/settings\/profile\/(apply|probe_usb)$/.test(address) ||
+            /^\/olms\/settings\/xolms\//.test(address)
         );
     }
 
