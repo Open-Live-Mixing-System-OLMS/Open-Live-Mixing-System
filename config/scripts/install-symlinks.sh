@@ -91,6 +91,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/auth.json" ]]; then
     install -m 0644 "${REPO_ROOT}/config/auth.json.example" "${DESTDIR}/etc/olms/auth.json"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/media-gateway.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/media-gateway.conf.example" "${DESTDIR}/etc/olms/media-gateway.conf"
+fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
 for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
@@ -111,6 +114,7 @@ SYSTEMD_UNITS=(
     "olms-ardour.service"
     "olms-webui.service"
     "olms-controllers.service"
+    "olms-media-gateway.service"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -130,6 +134,7 @@ LIB_EXEC_FILES=(
     "health-guard.sh"
     "webui-start.sh"
     "controller-bridge.py"
+    "media-gateway-start.sh"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -138,11 +143,15 @@ LIB_DATA_FILES=(
     "common.sh"
     "mode-state.sh"
     "webui-bind-guard.cjs"
+    "media-gateway-proxy.cjs"
 )
 for f in "${LIB_DATA_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0644
 done
 install_item "${REPO_ROOT}/config/systemd/olms-cpu-shield.sh" "/usr/lib/olms/olms-cpu-shield.sh" 0755
+if [[ -x "${REPO_ROOT}/src/media-gateway/olms-media-gateway" ]]; then
+    install_item "${REPO_ROOT}/src/media-gateway/olms-media-gateway" "/usr/lib/olms/olms-media-gateway" 0755
+fi
 
 # Tools under /usr/share/olms/tools/
 TOOL_EXEC_FILES=(
@@ -150,6 +159,7 @@ TOOL_EXEC_FILES=(
     "olms-profile.sh"
     "olms-latency-test.sh"
     "olms-usb-topology.sh"
+    "olms-tls-init.sh"
 )
 for f in "${TOOL_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/tools/${f}" "/usr/share/olms/tools/${f}" 0755

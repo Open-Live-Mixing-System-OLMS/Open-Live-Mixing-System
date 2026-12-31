@@ -6,7 +6,7 @@ This guide covers manual deployment of OLMS Core on an existing real-time Linux 
 Ensure your system provides a real-time kernel (`linux-rt`) and install the required upstream packages manually (see `config/certified-versions.env` for lab-verified versions):
 
 ```bash
-sudo pacman -S alsa-utils ardour jack2 jack-example-tools lsp-plugins-lv2 dragonfly-reverb-lv2 systemd python usbutils pciutils nodejs
+sudo pacman -S alsa-utils ardour jack2 jack-example-tools lsp-plugins-lv2 dragonfly-reverb-lv2 systemd python usbutils pciutils nodejs opus libdatachannel openssl gcc make pkgconf
 ```
 
 Also install the external `open-stage-control` headless Node.js runtime (pinned reference version in `config/certified-versions.env`; not vendored in this repository).
@@ -16,8 +16,9 @@ Optional for `olms local` / `olms test`:
 sudo pacman -S xorg-server firefox
 ```
 
-## 2. Deploy Files & Systemd Units (`setup-env.sh`)
+## 2. Build & Deploy Files / Systemd Units (`setup-env.sh`)
 ```bash
+make -C src/media-gateway
 sudo ./setup-env.sh
 ```
 
@@ -55,6 +56,8 @@ olms status        # View status.json + systemd unit states
 olms health        # View thermal/disk health report
 olms latency-test  # Run jack_delay RTL measurement -> /run/olms/latency-test.json
 olms usb-topology  # Inspect PCI USB host controller topology
+olms tls-init      # Generate local self-signed TLS cert for HTTPS :8443 remote Talkback
+olms media-gateway # Start/stop/status for Core 0 WebRTC gateway (standby by default in --local)
 olms stop          # Stop engine cleanly (idle)
 ```
 

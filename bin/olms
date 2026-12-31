@@ -77,6 +77,8 @@ Operation & Profiles:
   set-profile [args]      Generate & cache active tier session (8..48ch)
   probe-usb [args]        Inspect USB audio interface(s) (+ optional --test-jack)
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
+  tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
+  media-gateway <action>  Control Core 0 WebRTC gateway (start|stop|status)
 
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
@@ -230,7 +232,7 @@ cmd_idle() {
 cmd_stop() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-prod.target olms-controllers.service olms-webui.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-prod.target olms-media-gateway.service olms-controllers.service olms-webui.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     log_info "OLMS stopped cleanly (all services including Web UI)."
 }
@@ -272,9 +274,46 @@ EOF_PY
     fi
     echo "  webui_url   : ${webui_url} (${webui_state:-inactive})"
     echo "--- systemd units ---"
-    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-ardour.service olms-webui.service olms-controllers.service; do
+    local mg_state="inactive"
+    mg_state="$(systemctl is-active olms-media-gateway.service 2>/dev/null || true)"
+    local tls_ready="no"
+    [[ -r /etc/olms/tls/olms.crt && -r /etc/olms/tls/olms.key ]] && tls_ready="yes"
+    echo "  https_8443  : tls_cert=${tls_ready} (gateway=${mg_state:-inactive})"
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-ardour.service olms-webui.service olms-controllers.service olms-media-gateway.service; do
         printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
     done
+}
+
+cmd_media_gateway() {
+    local action="${1:-status}"
+    local demand_flag="${OLMS_RUN_DIR}/media-gateway-demand"
+    case "${action}" in
+        start)
+            if [[ "${EUID}" -eq 0 ]]; then
+                mkdir -p "${OLMS_RUN_DIR}" && touch "${demand_flag}"
+            else
+                sudo mkdir -p "${OLMS_RUN_DIR}" && sudo touch "${demand_flag}"
+            fi
+            run_ctl start olms-media-gateway.service
+            log_info "Media gateway started (demand flag set)."
+            ;;
+        stop)
+            if [[ "${EUID}" -eq 0 ]]; then
+                rm -f "${demand_flag}"
+            else
+                sudo rm -f "${demand_flag}"
+            fi
+            run_ctl stop olms-media-gateway.service || true
+            log_info "Media gateway stopped (standby)."
+            ;;
+        status)
+            systemctl status --no-pager olms-media-gateway.service || true
+            ;;
+        *)
+            log_err "Usage: olms media-gateway <start|stop|status>"
+            exit 1
+            ;;
+    esac
 }
 
 cmd_health() {
@@ -308,6 +347,8 @@ case "${1:-}" in
         ;;
     probe-usb)    shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-usb "$@" ;;
     auth-validate) shift; exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" "$@" ;;
+    tls-init)      shift; exec "${OLMS_TOOLS_DIR}/olms-tls-init.sh" "$@" ;;
+    media-gateway) shift; cmd_media_gateway "$@" ;;
     latency-test) shift; exec "${OLMS_TOOLS_DIR}/olms-latency-test.sh" "$@" ;;
     usb-topology) shift; exec "${OLMS_TOOLS_DIR}/olms-usb-topology.sh" "$@" ;;
     status)       shift; cmd_status "$@" ;;

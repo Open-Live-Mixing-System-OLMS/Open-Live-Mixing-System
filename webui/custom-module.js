@@ -477,6 +477,10 @@ function querySelectedChannelDetails() {
     if (matSsid != null) {
         sendArdour("/strip/sends", [iArg(matSsid)]);
     }
+    const tbSsid = ssidOf("TalkBack");
+    if (tbSsid != null) {
+        sendArdour("/strip/sends", [iArg(tbSsid)]);
+    }
     const fxSsid = ssidOf(fxName(selectedFx));
     if (fxSsid != null) {
         sendArdour("/strip/plugin/list", [iArg(fxSsid)]);
@@ -657,6 +661,18 @@ function pushSendsToUI() {
                 const i = Number(m[1]);
                 emitUI(`/olms/send/matrix/${i}/fader`, info.fader);
                 emitUI(`/olms/send/matrix/${i}/enable`, info.enable);
+            }
+        }
+    }
+
+    const tbSsid = ssidOf("TalkBack");
+    if (tbSsid != null && sendsBySsid[tbSsid]) {
+        for (const info of Object.values(sendsBySsid[tbSsid])) {
+            let m;
+            if ((m = info.targetName.match(/^Aux (\d+)$/))) {
+                emitUI(`/olms/tb/send/aux/${Number(m[1])}/enable`, info.enable ? 1 : 0);
+            } else if ((m = info.targetName.match(/^Matrix (\d+)$/))) {
+                emitUI(`/olms/tb/send/matrix/${Number(m[1])}/enable`, info.enable ? 1 : 0);
             }
         }
     }

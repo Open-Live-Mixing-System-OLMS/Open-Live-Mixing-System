@@ -1,0 +1,44 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# OLMS Core 0 WebRTC + Opus Media Gateway configuration (/etc/olms/media-gateway.conf)
+
+# Set to 0 to disable the gateway entirely
+OLMS_MG_ENABLED=1
+
+# HTTP signaling port for master-only /webrtc/* endpoints
+OLMS_MG_HTTP_PORT=8081
+
+# Internal loopback-only port used between media-gateway-proxy.cjs and olms-media-gateway
+OLMS_MG_INTERNAL_PORT=18081
+
+# Dual-Port Option A TLS proxy (ADR-011 #2):
+#   auto = enable HTTPS :8443 automatically if /etc/olms/tls/olms.{crt,key} exist
+#   1    = force-enable (logs error if cert/key missing)
+#   0    = disabled (plain HTTP :8080 and :8081 only)
+OLMS_WEBUI_HTTPS_ENABLE=auto
+OLMS_WEBUI_HTTPS_PORT=8443
+OLMS_TLS_CERT=/etc/olms/tls/olms.crt
+OLMS_TLS_KEY=/etc/olms/tls/olms.key
+
+# Talkback input source:
+#   webrtc     = WebRTC olms-talkback-in:out_1 -> ardour:TalkBack/audio_in 1 (default)
+#   capture:N  = direct wired mic system:capture_N -> ardour:TalkBack/audio_in 1 (< 5 ms, no HTTPS needed)
+OLMS_TALKBACK_SOURCE=webrtc
+
+# Opus target bitrates (bps)
+OLMS_MONITOR_BITRATE=96000
+OLMS_TALKBACK_BITRATE=24000

@@ -20,3 +20,6 @@ engine/session-template/OLMS-POC/instant.xml
 # Appunti personali
 AppuntiFra.MD
 
+# Compiled binaries (OLMS DIY builds from source; X-OLMS ships pre-compiled)
+src/media-gateway/olms-media-gateway
+src/media-gateway/*.o
