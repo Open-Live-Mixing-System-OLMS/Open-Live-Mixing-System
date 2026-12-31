@@ -583,22 +583,107 @@ html, body {
     justify-content: flex-end;
     gap: 8px;
 }
+
+/* Startup Splash Mode & Signature Launch Button */
+.splash-launch-wrap { display: none; margin-top: 14px; }
+body.is-splash .wrap { max-width: 1180px; padding: 10px 14px 16px; gap: 10px; }
+body.is-splash .header { padding: 8px 14px; }
+body.is-splash .skins-section,
+body.is-splash .pack-section,
+body.is-splash #btnPreviewSplash { display: none; }
+body.is-splash .grid-section { padding: 12px 14px; }
+body.is-splash .angels-grid { grid-auto-rows: minmax(60px, auto); gap: 5px; }
+body.is-splash .slot { min-height: 60px; padding: 4px; }
+body.is-splash .slot.occupied { padding: 14px 4px 3px; }
+body.is-splash .slot.occupied img { height: 34px; }
+body.is-splash .splash-launch-wrap { display: block; }
+
+.startup-btn {
+    position: relative;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 16px;
+    width: 100%;
+    max-width: 780px;
+    margin: 0 auto;
+    padding: 13px 18px;
+    background: linear-gradient(180deg, var(--olms-surface-alt) 0%, var(--olms-bg) 100%);
+    color: var(--olms-text);
+    text-align: left;
+    font-family: inherit;
+    border: 1px solid var(--olms-accent);
+    border-radius: 12px;
+    box-shadow: 0 12px 26px -12px rgba(0, 0, 0, 0.85), 0 0 14px var(--olms-accent-glow);
+    cursor: pointer;
+    overflow: hidden;
+    transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+.startup-btn::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--olms-ok) 0%, var(--olms-accent) 60%, transparent 100%);
+}
+.startup-btn:hover {
+    transform: translateY(-2px);
+    border-color: var(--olms-ok);
+    box-shadow: 0 16px 32px -12px rgba(0, 0, 0, 0.9), 0 0 0 1px var(--olms-ok), 0 0 18px var(--olms-accent-glow);
+}
+.startup-btn:active { transform: translateY(0); }
+.startup-btn-key {
+    width: 44px; height: 44px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, var(--olms-ok) 0%, var(--olms-accent) 100%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.45), 0 4px 12px rgba(0,0,0,0.4);
+}
+.startup-btn-key svg { width: 24px; height: 24px; }
+.startup-btn-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.startup-btn-label { font-size: 16px; font-weight: 700; letter-spacing: 0.01em; color: var(--olms-text); }
+.startup-btn-meta { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--olms-text-muted); }
+.startup-btn-led { width: 9px; height: 9px; border-radius: 50%; background: var(--olms-accent); box-shadow: 0 0 8px var(--olms-accent); flex-shrink: 0; }
+.startup-btn-led.ready { background: var(--olms-ok); box-shadow: 0 0 10px var(--olms-ok); }
+.startup-btn-led.booting { background: var(--olms-warn); box-shadow: 0 0 10px var(--olms-warn); }
+.startup-btn-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: var(--olms-accent);
+    color: #090c12;
+    font-size: 12.5px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+@media (max-width: 640px) {
+    .startup-btn { grid-template-columns: auto 1fr; gap: 12px; }
+    .startup-btn-action { grid-column: 1 / -1; justify-content: center; }
+}
 </style>
 </head>
 <body>
 <div class="wrap">
     <header class="header">
         <div class="title-block">
-            <h1>Founding Angels &amp; Themes</h1>
-            <p class="subtitle">Built-in Free Catalog (&euro;0 Forever) &bull; Offline-first &bull; Outside Marketplace</p>
+            <h1 id="pageTitle">Founding Angels &amp; Themes</h1>
+            <p class="subtitle" id="pageSubtitle">Built-in Free Catalog (&euro;0 Forever) &bull; Offline-first &bull; Outside Marketplace</p>
         </div>
         <div class="header-controls">
+            <button class="btn" id="btnPreviewSplash" type="button">Preview Startup Splash</button>
             <span class="badge-active" id="activeSkinBadge">OLMS Default</span>
             <div class="lang-bar" id="langBar" role="group" aria-label="Language selector"></div>
         </div>
     </header>
 
-    <section class="section">
+    <section class="section skins-section">
         <div class="section-head">
             <h2>Console Color Skins</h2>
             <span class="meta" id="skinsMeta">Instant live switch &bull; 0 audio interruption</span>
@@ -606,7 +691,7 @@ html, body {
         <div class="skins-strip" id="skinsStrip"></div>
     </section>
 
-    <section class="section">
+    <section class="section grid-section">
         <div class="section-head">
             <h2>10&times;10 Founding Angels Grid (A1&ndash;J10)</h2>
             <span class="meta" id="gridMeta">Click any slot for offline sponsor card &amp; QR code</span>
@@ -614,9 +699,27 @@ html, body {
         <div class="grid-scroll">
             <div class="angels-grid" id="angelsGrid"></div>
         </div>
+        <div class="splash-launch-wrap">
+            <button type="button" class="startup-btn" id="btnLaunchMixer">
+                <span class="startup-btn-key" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="#0B1120" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2.75v8.5"/>
+                        <path d="M6.34 6.64a8.25 8.25 0 1 0 11.32 0"/>
+                    </svg>
+                </span>
+                <span class="startup-btn-copy">
+                    <span class="startup-btn-label">Startup Open Live Mixing System</span>
+                    <span class="startup-btn-meta">
+                        <span class="startup-btn-led" id="launchLed" aria-hidden="true"></span>
+                        <span id="launchMetaText">Engine Idle &middot; Enter Console</span>
+                    </span>
+                </span>
+                <span class="startup-btn-action">Launch Mixer</span>
+            </button>
+        </div>
     </section>
 
-    <section class="section">
+    <section class="section pack-section">
         <div class="pack-footer">
             <div class="pack-meta">
                 <div>
@@ -683,11 +786,43 @@ html, body {
 
     const SKIN_LINK_ID = "olms-iframe-skin-css";
 
+    const IS_SPLASH = new URLSearchParams(window.location.search).get("mode") === "splash";
+    let splashPollTimer = null;
+
+    if (IS_SPLASH) {
+        document.body.classList.add("is-splash");
+        const t = document.getElementById("pageTitle");
+        const s = document.getElementById("pageSubtitle");
+        if (t) t.textContent = "Open Live Mixing System — Founding Angels";
+        if (s) s.textContent = "Permanent 10×10 startup wall (A1–J10) • Click any slot for offline card & QR";
+    }
+
     let state = {
         lang: detectLang(),
         manifest: null,
         status: null,
     };
+
+    function updateLaunchIndicator(st) {
+        const led = document.getElementById("launchLed");
+        const txt = document.getElementById("launchMetaText");
+        if (!led || !txt || !st) return;
+        const phase = String(st.engine_phase || "idle");
+        if (st.engine_ready) {
+            led.className = "startup-btn-led ready";
+            if (st.tier_inputs && st.buffer_cfg) {
+                txt.textContent = st.tier_inputs + " ch · " + st.buffer_cfg + " · RT Kernel Ready";
+            } else {
+                txt.textContent = "RT Audio Engine Ready";
+            }
+        } else if (/^0[0-5]$/.test(phase)) {
+            led.className = "startup-btn-led booting";
+            txt.textContent = "Preparing audio engine (Phase " + phase + ")...";
+        } else {
+            led.className = "startup-btn-led";
+            txt.textContent = "Engine Idle · Enter Console";
+        }
+    }
 
     function detectLang() {
         try {
@@ -1163,6 +1298,7 @@ html, body {
             renderSkins();
             renderGrid();
             renderFooter();
+            updateLaunchIndicator(status);
         }).catch(() => {
             showStatus("Failed to load local sponsor pack data.", "err");
         });
@@ -1228,7 +1364,37 @@ html, body {
             .catch(() => showStatus("Upload failed.", "err"));
     });
 
+    const btnLaunch = document.getElementById("btnLaunchMixer");
+    if (btnLaunch) {
+        btnLaunch.addEventListener("click", () => {
+            if (splashPollTimer) {
+                clearInterval(splashPollTimer);
+                splashPollTimer = null;
+            }
+            if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: "olms-dismiss-splash" }, window.location.origin);
+            }
+        });
+    }
+
+    const btnPreviewSplash = document.getElementById("btnPreviewSplash");
+    if (btnPreviewSplash) {
+        btnPreviewSplash.addEventListener("click", () => {
+            if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: "olms-open-splash" }, window.location.origin);
+            }
+        });
+    }
+
     loadAll();
+    if (IS_SPLASH) {
+        splashPollTimer = setInterval(() => {
+            fetch("/olms-sponsors/status", { headers: getAuthHeaders(), cache: "no-store" })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((st) => { if (st) updateLaunchIndicator(st); })
+                .catch(() => {});
+        }, 1500);
+    }
 })();
 </script>
 </body>

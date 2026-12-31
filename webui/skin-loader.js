@@ -24,6 +24,46 @@
 
     const LINK_ID = "olms-active-skin-css";
     const STORAGE_KEY = "olms_active_skin";
+    const SPLASH_ID = "olms-startup-splash-overlay";
+    const SPLASH_SESSION_KEY = "olms_splash_dismissed";
+
+    function mountStartupSplash(force) {
+        if (!document.body) return;
+        if (!force) {
+            try {
+                if (window.sessionStorage.getItem(SPLASH_SESSION_KEY) === "1") return;
+            } catch (_) {}
+        }
+        if (document.getElementById(SPLASH_ID)) return;
+        const overlay = document.createElement("div");
+        overlay.id = SPLASH_ID;
+        overlay.style.cssText = [
+            "position:fixed",
+            "inset:0",
+            "z-index:99999",
+            "background:var(--olms-bg,#0f141c)",
+            "opacity:1",
+            "transition:opacity 0.22s ease",
+        ].join(";");
+        const frame = document.createElement("iframe");
+        frame.src = "/olms-sponsors/app.html?mode=splash";
+        frame.title = "OLMS Startup Splash";
+        frame.style.cssText = "width:100%;height:100%;border:0;display:block;";
+        overlay.appendChild(frame);
+        document.body.appendChild(overlay);
+    }
+
+    function dismissStartupSplash() {
+        try {
+            window.sessionStorage.setItem(SPLASH_SESSION_KEY, "1");
+        } catch (_) {}
+        const overlay = document.getElementById(SPLASH_ID);
+        if (!overlay) return;
+        overlay.style.opacity = "0";
+        setTimeout(() => {
+            if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        }, 220);
+    }
 
     function applyOlmsSkin(slug, cssUrl, brandLabel) {
         const cleanSlug = (typeof slug === "string" && slug.trim()) ? slug.trim().toLowerCase() : "default";
@@ -110,12 +150,21 @@
         if (!data || typeof data !== "object") return;
         if (data.type === "olms-apply-skin") {
             applyOlmsSkin(data.slug || "default", data.cssUrl || null, data.brandLabel || "OLMS Default");
+        } else if (data.type === "olms-dismiss-splash") {
+            dismissStartupSplash();
+        } else if (data.type === "olms-open-splash") {
+            mountStartupSplash(true);
         }
     });
 
-    if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", syncFromServer);
-    } else {
+    function boot() {
         syncFromServer();
+        mountStartupSplash(false);
+    }
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", boot);
+    } else {
+        boot();
     }
 })();
