@@ -202,8 +202,8 @@ function getAuthContext() {
     };
 }
 
-function pushAuthStateToClient(clientId, session) {
-    const pub = authMgr.getPublicPayload(session);
+function pushAuthStateToClient(clientId, session, extra) {
+    const pub = Object.assign(authMgr.getPublicPayload(session), extra || {});
     emitClient(clientId, "/olms/auth/state", JSON.stringify(pub));
     emitClient(clientId, "/olms/auth/authenticated", pub.authenticated ? 1 : 0);
     emitClient(clientId, "/olms/auth/role", pub.role);
@@ -1076,6 +1076,9 @@ module.exports = {
                 if (engineConnected) performHandshake();
             });
             app.on("open", onClient);
+            app.on("close", (data, client) => {
+                if (client && client.id) authMgr.handleClientClose(client.id);
+            });
         }
         console.log(`(OLMS) custom-module initialized (ardour=${ARDOUR_HOST}:${ARDOUR_PORT}, reply=${REPLY_PORT}, ctrl=${BIND_HOST}:${CTRL_PORT})`);
     },
@@ -1318,7 +1321,7 @@ module.exports = {
                 if (res.session.role === "master") syncClientAll();
             } else {
                 emitClient(clientId, "/olms/auth/error", res.error || "Login required.");
-                pushAuthStateToClient(clientId, res.session);
+                pushAuthStateToClient(clientId, res.session, { invalidToken: true });
             }
             pushAuthAndCtrlDiag();
             return null;
