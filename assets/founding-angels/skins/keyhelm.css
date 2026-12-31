@@ -1,0 +1,45 @@
+/*
+ * Copyright (C) 2026 Francesco Nano
+ *
+ * This file is part of the Open Live Mixing System (OLMS).
+ *
+ * OLMS is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+ *
+ * OLMS Raw Color Skin — Keyhelm (A4)
+ */
+
+:root[data-olms-skin="keyhelm"],
+body[data-olms-skin="keyhelm"] {
+    --olms-bg: #14181D;
+    --olms-surface: #1C2229;
+    --olms-surface-alt: #242C36;
+    --olms-border: #2E3A47;
+    --olms-text: #EAF1F7;
+    --olms-text-muted: #98A9B9;
+    --olms-accent: #1B92C7;
+    --olms-accent-soft: #38B2E6;
+    --olms-accent-glow: rgba(27, 146, 199, 0.35);
+    --olms-fader-fill: #1B92C7;
+    --olms-fader-cap: #E6F4FA;
+    --olms-ok: #27B86A;
+    --olms-warn: #E8A838;
+    --olms-danger: #E04646;
+}
+
+:root[data-olms-skin="keyhelm"] .olms-sponsor-badge,
+body[data-olms-skin="keyhelm"] .olms-sponsor-badge {
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    color: var(--olms-accent-soft);
+    box-shadow: 0 0 8px var(--olms-accent-glow);
+}

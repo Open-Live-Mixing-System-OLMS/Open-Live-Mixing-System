@@ -160,12 +160,14 @@ TOOL_EXEC_FILES=(
     "olms-latency-test.sh"
     "olms-usb-topology.sh"
     "olms-tls-init.sh"
+    "olms-sponsor-pack.py"
 )
 for f in "${TOOL_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/tools/${f}" "/usr/share/olms/tools/${f}" 0755
 done
 install_item "${REPO_ROOT}/tools/generate_olms_session.lua" "/usr/share/olms/tools/generate_olms_session.lua" 0644
 install_item "${REPO_ROOT}/tools/olms-auth-validate.py" "/usr/share/olms/tools/olms-auth-validate.py" 0755
+install_item "${REPO_ROOT}/tools/olms_qr.py" "/usr/share/olms/tools/olms_qr.py" 0644
 
 DIAG_FILES=(
     "audio_output_diagnostic.sh"
@@ -186,6 +188,24 @@ WEBUI_FILES=(
 for f in "${WEBUI_FILES[@]}"; do
     install_item "${REPO_ROOT}/webui/${f}" "/usr/share/olms/webui/${f}" 0644
 done
+
+# Bundled Founding Angels verified brand assets & raw color CSS skins (GPLv3 §7 carve-out)
+FA_SRC="${REPO_ROOT}/assets/founding-angels"
+if [[ -d "${FA_SRC}" ]]; then
+    for notice_file in NOTICE LICENSE-BRANDS.md; do
+        if [[ -f "${FA_SRC}/${notice_file}" ]]; then
+            install_item "${FA_SRC}/${notice_file}" "/usr/share/olms/assets/founding-angels/${notice_file}" 0644
+        fi
+    done
+    for subdir in slots skins; do
+        if [[ -d "${FA_SRC}/${subdir}" ]]; then
+            for asset in "${FA_SRC}/${subdir}"/*; do
+                [[ -f "${asset}" ]] || continue
+                install_item "${asset}" "/usr/share/olms/assets/founding-angels/${subdir}/$(basename "${asset}")" 0644
+            done
+        fi
+    done
+fi
 
 # Least-privilege sudoers allowlist (ALWAYS a regular 0440 file, never a symlink)
 if [[ -f "${REPO_ROOT}/config/sudoers.d/olms-webui" ]]; then

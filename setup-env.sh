@@ -102,7 +102,16 @@ if [[ "${OLMS_CUR_HOME}" != "/var/lib/olms" || "${OLMS_CUR_SHELL}" != "/usr/bin/
 fi
 usermod -aG audio,realtime olms
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/olms.conf
-mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control
+mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control /var/lib/olms/sponsor-pack
+if [[ -d /usr/share/olms/assets/founding-angels && -x /usr/share/olms/tools/olms-sponsor-pack.py ]]; then
+    SP_BUILD_TMP="$(mktemp -d /tmp/olms-sponsor-seed.XXXXXX)"
+    if python3 /usr/share/olms/tools/olms-sponsor-pack.py build --source /usr/share/olms/assets/founding-angels --out-dir "${SP_BUILD_TMP}/pack" >/dev/null 2>&1; then
+        python3 /usr/share/olms/tools/olms-sponsor-pack.py install "${SP_BUILD_TMP}/pack" --root /var/lib/olms/sponsor-pack --allow-in-show-mode --if-missing-or-newer >/dev/null || true
+    else
+        echo "[OLMS WARN] Failed to seed default Founding Angels sponsor pack." >&2
+    fi
+    rm -rf "${SP_BUILD_TMP}"
+fi
 chown -R olms:audio /var/lib/olms
 udevadm control --reload-rules
 udevadm trigger --subsystem-match=sound || true

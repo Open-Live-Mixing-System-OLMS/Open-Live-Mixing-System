@@ -1,0 +1,45 @@
+/*
+ * Copyright (C) 2026 Francesco Nano
+ *
+ * This file is part of the Open Live Mixing System (OLMS).
+ *
+ * OLMS is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+ *
+ * OLMS Raw Color Skin — Trusstilt (B8)
+ */
+
+:root[data-olms-skin="trusstilt"],
+body[data-olms-skin="trusstilt"] {
+    --olms-bg: #1B1E24;
+    --olms-surface: #23272D;
+    --olms-surface-alt: #2B3038;
+    --olms-border: #3A424E;
+    --olms-text: #F0F3F7;
+    --olms-text-muted: #9EA7B3;
+    --olms-accent: #007BFF;
+    --olms-accent-soft: #3DA0FF;
+    --olms-accent-glow: rgba(0, 123, 255, 0.38);
+    --olms-fader-fill: #007BFF;
+    --olms-fader-cap: #EBF4FF;
+    --olms-ok: #27B86A;
+    --olms-warn: #E8A838;
+    --olms-danger: #D93838;
+}
+
+:root[data-olms-skin="trusstilt"] .olms-sponsor-badge,
+body[data-olms-skin="trusstilt"] .olms-sponsor-badge {
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    color: var(--olms-accent-soft);
+    box-shadow: 0 0 8px var(--olms-accent-glow);
+}

@@ -1,0 +1,12 @@
+{
+    "name": "SpettacoloPRO",
+    "url": "https://spettacolo.live/",
+    "descriptions": {
+        "en": "Show control software for theater and live events featuring multichannel audio up to 128 channels, video projection, DMX/Art-Net lighting, OSC and KNX automation, SMPTE timecode sync, wireless companion, and EU CRA security.",
+        "it": "Software di show control per teatro e live con audio multicanale fino a 128 canali, proiezione video, controllo luci DMX/Art-Net, automazione OSC e KNX, timecode SMPTE, companion wireless e conformità EU CRA.",
+        "es": "Software de control de espectáculos para teatro y directo con audio multicanal hasta 128 canales, proyección vídeo, iluminación DMX/Art-Net, automatización OSC y KNX, código de tiempo SMPTE, control inalámbrico y EU CRA.",
+        "fr": "Logiciel de régie pour théâtre et spectacle vivant avec audio multicanal jusqu'à 128 canaux, projection vidéo, éclairage DMX/Art-Net, automatisation OSC et KNX, timecode SMPTE, compagnon sans fil et conformité EU CRA.",
+        "de": "Show-Control-Software für Theater und Live-Events mit Mehrkanal-Audio bis 128 Kanäle, Videoprojektion, DMX/Art-Net-Lichtsteuerung, OSC- und KNX-Automatisierung, SMPTE-Timecode, WLAN-Companion und EU-CRA-Sicherheit.",
+        "pt": "Software de controlo de espetáculos para teatro e eventos ao vivo com áudio multicanal até 128 canais, projeção de vídeo, iluminação DMX/Art-Net, automação OSC e KNX, timecode SMPTE, companion sem fios e EU CRA."
+    }
+}

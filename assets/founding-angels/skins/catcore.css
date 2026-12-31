@@ -1,0 +1,45 @@
+/*
+ * Copyright (C) 2026 Francesco Nano
+ *
+ * This file is part of the Open Live Mixing System (OLMS).
+ *
+ * OLMS is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+ *
+ * OLMS Raw Color Skin — CatCore (B3)
+ */
+
+:root[data-olms-skin="catcore"],
+body[data-olms-skin="catcore"] {
+    --olms-bg: #101318;
+    --olms-surface: #181D26;
+    --olms-surface-alt: #202735;
+    --olms-border: #2C374C;
+    --olms-text: #EEF2F8;
+    --olms-text-muted: #95A3BC;
+    --olms-accent: #2554C7;
+    --olms-accent-soft: #4778F0;
+    --olms-accent-glow: rgba(37, 84, 199, 0.40);
+    --olms-fader-fill: #2554C7;
+    --olms-fader-cap: #E8EEFC;
+    --olms-ok: #27B86A;
+    --olms-warn: #E8A838;
+    --olms-danger: #E04646;
+}
+
+:root[data-olms-skin="catcore"] .olms-sponsor-badge,
+body[data-olms-skin="catcore"] .olms-sponsor-badge {
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    color: var(--olms-accent-soft);
+    box-shadow: 0 0 8px var(--olms-accent-glow);
+}

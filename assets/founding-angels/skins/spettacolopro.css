@@ -1,0 +1,45 @@
+/*
+ * Copyright (C) 2026 Francesco Nano
+ *
+ * This file is part of the Open Live Mixing System (OLMS).
+ *
+ * OLMS is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+ *
+ * OLMS Raw Color Skin — SpettacoloPRO (D5)
+ */
+
+:root[data-olms-skin="spettacolopro"],
+body[data-olms-skin="spettacolopro"] {
+    --olms-bg: #090A0E;
+    --olms-surface: #13151C;
+    --olms-surface-alt: #1C1F29;
+    --olms-border: #332C1E;
+    --olms-text: #F4F2EC;
+    --olms-text-muted: #AEA695;
+    --olms-accent: #F2B84B;
+    --olms-accent-soft: #D49332;
+    --olms-accent-glow: rgba(242, 184, 75, 0.35);
+    --olms-fader-fill: #F2B84B;
+    --olms-fader-cap: #FFF8E6;
+    --olms-ok: #38C172;
+    --olms-warn: #F2B84B;
+    --olms-danger: #E04B4B;
+}
+
+:root[data-olms-skin="spettacolopro"] .olms-sponsor-badge,
+body[data-olms-skin="spettacolopro"] .olms-sponsor-badge {
+    background: var(--olms-surface-alt);
+    border: 1px solid var(--olms-accent);
+    color: var(--olms-accent-soft);
+    box-shadow: 0 0 8px var(--olms-accent-glow);
+}

@@ -1,0 +1,22 @@
+OLMS Founding Angels Brand Assets Notice
+========================================
+
+1. OLMS Source Code and Stylesheets (GPLv3)
+   All OLMS source code, tools, scripts, manifests, and raw color CSS skin
+   stylesheets under assets/founding-angels/skins/ are free software licensed
+   under the GNU General Public License v3.0 (GPLv3). See /LICENSE.
+
+2. Third-Party Brand Assets Carve-Out (GPLv3 Section 7)
+   Third-party Founding Angels logos, wordmarks, brand names, and trademarks
+   stored under assets/founding-angels/slots/ (and mirrored in generated
+   offline sponsor packs under logos/) remain the exclusive property of their
+   respective owners.
+
+   These brand assets are permanently included in OLMS-Core solely as
+   Founding Angels attribution credits with written authorization from each
+   owner, pursuant to the trademark/brand carve-out permitted under Section 7
+   of the GNU General Public License v3.0. They are NOT licensed under GPLv3
+   for standalone reuse, modification, endorsement, or redistribution outside
+   OLMS.
+
+   See LICENSE-BRANDS.md in this directory for details.

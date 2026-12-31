@@ -79,6 +79,7 @@ Operation & Profiles:
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
   tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
   media-gateway <action>  Control Core 0 WebRTC gateway (start|stop|status)
+  sponsor-pack <action>   Manage offline Founding Angels pack (build|verify|install|sync|status)
 
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
@@ -349,6 +350,7 @@ case "${1:-}" in
     auth-validate) shift; exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" "$@" ;;
     tls-init)      shift; exec "${OLMS_TOOLS_DIR}/olms-tls-init.sh" "$@" ;;
     media-gateway) shift; cmd_media_gateway "$@" ;;
+    sponsor-pack)  shift; exec python3 "${OLMS_TOOLS_DIR}/olms-sponsor-pack.py" "$@" ;;
     latency-test) shift; exec "${OLMS_TOOLS_DIR}/olms-latency-test.sh" "$@" ;;
     usb-topology) shift; exec "${OLMS_TOOLS_DIR}/olms-usb-topology.sh" "$@" ;;
     status)       shift; cmd_status "$@" ;;
