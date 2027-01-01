@@ -23,3 +23,13 @@ AppuntiFra.MD
 # Compiled binaries (OLMS DIY builds from source; X-OLMS ships pre-compiled)
 src/media-gateway/olms-media-gateway
 src/media-gateway/*.o
+
+# olms-engine & Phase B olms-control-hub (source-only in OLMS-Core; binaries built in X-OLMS)
+src/olms-engine/build/
+src/olms-engine/build-*/
+src/olms-engine/olms-engine
+src/olms-engine/olms-plugin-sandbox
+src/olms-engine/test_*
+src/olms-engine/*.o
+src/olms-engine/*.a
+src/olms-control-hub/target/
