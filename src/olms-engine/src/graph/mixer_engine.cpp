@@ -17,6 +17,7 @@
 #include "graph/mixer_engine.hpp"
 #include "rt/rt_utils.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -25,12 +26,20 @@
 namespace olms::graph {
 
 MixerEngine::~MixerEngine() {
+    close_vsc();
     stop_recording();
     stop_workers();
     if (initialized_) {
-        for (auto& s : strips_) {
-            s.destroy();
-        }
+        for (auto& s : strips_) s.destroy();
+        for (auto& b : aux_strips_) b.destroy();
+        for (auto& b : grp_strips_) b.destroy();
+        for (auto& b : mtx_strips_) b.destroy();
+        main_strip_.destroy();
+        master_strip_.destroy();
+        media_a_strip_.destroy();
+        media_b_strip_.destroy();
+        talkback_strip_.destroy();
+        monitor_strip_.destroy();
         initialized_ = false;
     }
 }
@@ -38,76 +47,132 @@ MixerEngine::~MixerEngine() {
 bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     cfg_ = cfg;
     rt::enable_ftz_daz();
-
-    // Initialize runtime CPU SIMD dispatch inside lsp-dsp-lib
     lsp::dsp::init();
 
     // Pre-fault all audio buffers
-    std::memset(ch_out_, 0, sizeof(ch_out_));
-    std::memset(aux_buf_, 0, sizeof(aux_buf_));
-    std::memset(grp_buf_, 0, sizeof(grp_buf_));
+    std::memset(vsc_buf_, 0, sizeof(vsc_buf_));
+    std::memset(ch_mix_in_, 0, sizeof(ch_mix_in_));
+    std::memset(ch_pre_, 0, sizeof(ch_pre_));
+    std::memset(ch_post_, 0, sizeof(ch_post_));
+    std::memset(media_a_post_, 0, sizeof(media_a_post_));
+    std::memset(media_b_post_, 0, sizeof(media_b_post_));
+    std::memset(talkback_post_, 0, sizeof(talkback_post_));
+    std::memset(aux_in_, 0, sizeof(aux_in_));
+    std::memset(aux_post_, 0, sizeof(aux_post_));
+    std::memset(grp_in_, 0, sizeof(grp_in_));
+    std::memset(grp_post_, 0, sizeof(grp_post_));
     std::memset(fx_in_, 0, sizeof(fx_in_));
     std::memset(fx_out_, 0, sizeof(fx_out_));
-    std::memset(mtx_buf_, 0, sizeof(mtx_buf_));
-    std::memset(main_buf_, 0, sizeof(main_buf_));
+    std::memset(mtx_in_, 0, sizeof(mtx_in_));
+    std::memset(mtx_post_, 0, sizeof(mtx_post_));
+    std::memset(main_in_, 0, sizeof(main_in_));
+    std::memset(main_post_, 0, sizeof(main_post_));
+    std::memset(master_post_, 0, sizeof(master_post_));
+    std::memset(mon_in_, 0, sizeof(mon_in_));
+    std::memset(mon_post_, 0, sizeof(mon_post_));
     std::memset(silence_buf_, 0, sizeof(silence_buf_));
+    std::memset(vsc_cur_, 0, sizeof(vsc_cur_));
+    std::memset(vsc_tgt_, 0, sizeof(vsc_tgt_));
+    std::memset(vsc_step_, 0, sizeof(vsc_step_));
+    std::memset(vsc_rem_, 0, sizeof(vsc_rem_));
 
-    // Wire sparse matrix source pointer table
+    // Wire sparse matrix source pointers
+    using namespace matrix::layout;
     for (uint32_t i = 0; i < kNumChannels; ++i) {
-        matrix_src_ptrs_[i] = ch_out_[i];
+        matrix_src_ptrs_[kSrcChPostBase + i] = ch_post_[i];
+        matrix_src_ptrs_[kSrcChPreBase + i] = ch_pre_[i];
     }
+    matrix_src_ptrs_[kSrcMediaAL] = media_a_post_[0];
+    matrix_src_ptrs_[kSrcMediaAR] = media_a_post_[1];
+    matrix_src_ptrs_[kSrcMediaBL] = media_b_post_[0];
+    matrix_src_ptrs_[kSrcMediaBR] = media_b_post_[1];
+    matrix_src_ptrs_[kSrcTalkback] = talkback_post_;
     for (uint32_t i = 0; i < kNumGroups * 2; ++i) {
-        matrix_src_ptrs_[48 + i] = grp_buf_[i];
+        matrix_src_ptrs_[kSrcGroupBase + i] = grp_post_[i];
     }
     for (uint32_t i = 0; i < kNumFx * 2; ++i) {
-        matrix_src_ptrs_[80 + i] = fx_out_[i];
+        matrix_src_ptrs_[kSrcFxBase + i] = fx_out_[i];
     }
-    matrix_src_ptrs_[96] = main_buf_[0];
-    matrix_src_ptrs_[97] = main_buf_[1];
+    matrix_src_ptrs_[kSrcMainL] = main_post_[0];
+    matrix_src_ptrs_[kSrcMainR] = main_post_[1];
 
-    // Wire sparse matrix destination pointer table
+    // Wire sparse matrix destination pointers
     for (uint32_t i = 0; i < kNumAux; ++i) {
-        matrix_dst_ptrs_[i] = aux_buf_[i];
+        matrix_dst_ptrs_[kDstAuxBase + i] = aux_in_[i];
     }
     for (uint32_t i = 0; i < kNumGroups * 2; ++i) {
-        matrix_dst_ptrs_[16 + i] = grp_buf_[i];
+        matrix_dst_ptrs_[kDstGroupBase + i] = grp_in_[i];
     }
     for (uint32_t i = 0; i < kNumFx * 2; ++i) {
-        matrix_dst_ptrs_[48 + i] = fx_in_[i];
+        matrix_dst_ptrs_[kDstFxBase + i] = fx_in_[i];
     }
     for (uint32_t i = 0; i < kNumMatrix * 2; ++i) {
-        matrix_dst_ptrs_[64 + i] = mtx_buf_[i];
+        matrix_dst_ptrs_[kDstMatrixBase + i] = mtx_in_[i];
     }
-    matrix_dst_ptrs_[80] = main_buf_[0];
-    matrix_dst_ptrs_[81] = main_buf_[1];
+    matrix_dst_ptrs_[kDstMainL] = main_in_[0];
+    matrix_dst_ptrs_[kDstMainR] = main_in_[1];
 
+    const double sr = static_cast<double>(cfg_.sample_rate);
     for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
-        if (!strips_[ch].init(static_cast<double>(cfg_.sample_rate))) {
-            return false;
-        }
+        if (!strips_[ch].init(sr)) return false;
     }
+    for (uint32_t i = 0; i < kNumAux; ++i) {
+        if (!aux_strips_[i].init(sr, false, false, cfg_.buses_active_default)) return false;
+    }
+    for (uint32_t i = 0; i < kNumGroups; ++i) {
+        if (!grp_strips_[i].init(sr, true, false, cfg_.buses_active_default)) return false;
+    }
+    for (uint32_t i = 0; i < kNumMatrix; ++i) {
+        if (!mtx_strips_[i].init(sr, true, false, cfg_.buses_active_default)) return false;
+    }
+    if (!main_strip_.init(sr, true, false, true)) return false;
+    if (!master_strip_.init(sr, true, false, true)) return false;
+    master_strip_.set_limiter(true, 0.9885531f, 60.0f);
+    // Media A/B: 8-band Stereo PEQ allocated, bypassed by default, zero Gate/Comp (ADR-012)
+    if (!media_a_strip_.init(sr, true, true, true)) return false;
+    if (!media_b_strip_.init(sr, true, true, true)) return false;
+    if (!talkback_strip_.init(sr, false, false, true)) return false;
+    talkback_strip_.set_effective_gain(0.0f, 0); // muted by default for stage safety
+    if (!monitor_strip_.init(sr, true, false, true)) return false;
 
     auto routing = matrix::SparseMatrix::build_canonical_48x48_routing(&logical_sends_);
-    matrix_.init(kNumMatrixDst, routing);
+    matrix_.init(matrix::layout::kNumDst, routing, true);
 
-    if (!fx_rack_.init(static_cast<double>(cfg_.sample_rate))) {
-        return false;
-    }
+    if (!fx_rack_.init(sr)) return false;
+    if (!recorder_.init(cfg_.sample_rate)) return false;
+    if (!vsc_player_.init(cfg_.sample_rate)) return false;
 
-    if (!recorder_.init(cfg_.sample_rate)) {
-        return false;
-    }
+    // Initialize triple-buffered ConsoleScene with exact matrix gains
+    control::ConsoleScene initial{};
+    initial.init_defaults();
+    for (uint32_t i = 0; i < kNumAux; ++i) initial.aux[i].active = cfg_.buses_active_default;
+    for (uint32_t i = 0; i < kNumGroups; ++i) initial.grp[i].active = cfg_.buses_active_default;
+    for (uint32_t i = 0; i < kNumMatrix; ++i) initial.mtx[i].active = cfg_.buses_active_default;
+    initial.master.limiter_enabled = true;
+    const size_t n_sends = std::min<size_t>(matrix_.send_count(), control::kMaxMatrixSends);
+    initial.matrix_send_count = static_cast<uint32_t>(n_sends);
+    matrix_.export_target_gains(initial.matrix_gains, n_sends);
+    initial.resolve_effective_gains();
+    scene_staging_.init(initial);
+
+    ch_stereo_link_rt_ = 0;
+    aux_stereo_link_rt_ = 0;
+    mode_.store(cfg_.initial_mode, std::memory_order_relaxed);
+    const bool start_muted = (cfg_.initial_mode == control::EngineMode::CONFIG);
+    safety_cur_ = safety_tgt_ = start_muted ? 0.0f : 1.0f;
+    safety_step_ = 0.0f;
+    safety_rem_ = 0;
+    graceful_mute_req_.store(false, std::memory_order_relaxed);
+    output_silenced_.store(start_muted, std::memory_order_relaxed);
 
     block_counter_ = 0;
+    active_scene_gen_ = 0;
     initialized_ = true;
     return true;
 }
 
 bool MixerEngine::start_workers() noexcept {
-    if (!cfg_.dual_core) {
-        return true;
-    }
-    return worker_.start(cfg_.worker_core, cfg_.worker_fifo_prio);
+    return cfg_.dual_core ? worker_.start(cfg_.worker_core, cfg_.worker_fifo_prio) : true;
 }
 
 void MixerEngine::stop_workers() noexcept {
@@ -122,11 +187,221 @@ void MixerEngine::stop_recording() noexcept {
     recorder_.stop();
 }
 
-void MixerEngine::run_stage1_range(uint32_t begin, uint32_t end, uint32_t nframes) noexcept {
-    for (uint32_t ch = begin; ch < end; ++ch) {
-        const float* in = (cur_inputs_ && cur_inputs_[ch]) ? cur_inputs_[ch] : silence_buf_;
-        strips_[ch].process(in, ch_out_[ch], nframes);
+bool MixerEngine::open_vsc(const std::string& path, bool auto_heal) noexcept {
+    return vsc_player_.open(path, cfg_.io_core, auto_heal);
+}
+
+void MixerEngine::set_vsc_channel(uint32_t ch, bool playback) noexcept {
+    if (ch >= kNumChannels) return;
+    auto& sc = scene_staging_.staging();
+    sc.ch[ch].vsc_playback = playback;
+    sc.ramp_samples = vsc_ramp_samples_.load(std::memory_order_relaxed);
+    scene_staging_.commit(false);
+}
+
+void MixerEngine::set_vsc_all(bool playback) noexcept {
+    auto& sc = scene_staging_.staging();
+    for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
+        sc.ch[ch].vsc_playback = playback;
     }
+    sc.ramp_samples = vsc_ramp_samples_.load(std::memory_order_relaxed);
+    scene_staging_.commit(false);
+}
+
+void MixerEngine::set_vsc_ramp_samples(uint32_t samples) noexcept {
+    if (samples < control::kMinSceneRampSamples) samples = control::kMinSceneRampSamples;
+    if (samples > control::kMaxSceneRampSamples) samples = control::kMaxSceneRampSamples;
+    vsc_ramp_samples_.store(samples, std::memory_order_relaxed);
+}
+
+void MixerEngine::set_mode(control::EngineMode m) noexcept {
+    mode_.store(m, std::memory_order_release);
+}
+
+control::ErrorCode MixerEngine::set_tier_channels(uint8_t ch_tier) noexcept {
+    if (mode_.load(std::memory_order_acquire) != control::EngineMode::CONFIG) {
+        return control::ErrorCode::LockedInShowMode;
+    }
+    if (ch_tier != 8 && ch_tier != 16 && ch_tier != 24 &&
+        ch_tier != 32 && ch_tier != 40 && ch_tier != 48) {
+        return control::ErrorCode::InvalidArgument;
+    }
+    active_tier_ch_.store(ch_tier, std::memory_order_release);
+    return control::ErrorCode::Ok;
+}
+
+control::ErrorCode MixerEngine::set_bus_active(uint32_t bus_kind, uint32_t bus_idx, bool active) noexcept {
+    if (mode_.load(std::memory_order_acquire) != control::EngineMode::CONFIG) {
+        return control::ErrorCode::LockedInShowMode;
+    }
+    auto& sc = scene_staging_.staging();
+    // bus_kind: 0=Aux, 1=Group, 2=Matrix
+    if (bus_kind == 0 && bus_idx < kNumAux) {
+        sc.aux[bus_idx].active = active;
+    } else if (bus_kind == 1 && bus_idx < kNumGroups) {
+        sc.grp[bus_idx].active = active;
+    } else if (bus_kind == 2 && bus_idx < kNumMatrix) {
+        sc.mtx[bus_idx].active = active;
+    } else {
+        return control::ErrorCode::InvalidArgument;
+    }
+    scene_staging_.commit(false);
+    return control::ErrorCode::Ok;
+}
+
+control::ErrorCode MixerEngine::reconfigure_sample_rate(uint32_t sample_rate) noexcept {
+    if (mode_.load(std::memory_order_acquire) != control::EngineMode::CONFIG) {
+        return control::ErrorCode::LockedInShowMode;
+    }
+    if (sample_rate != 44100 && sample_rate != 48000 && sample_rate != 96000) {
+        return control::ErrorCode::InvalidArgument;
+    }
+    cfg_.sample_rate = sample_rate;
+    return control::ErrorCode::Ok;
+}
+
+void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
+    const uint32_t ramp = sc.ramp_samples;
+    ch_stereo_link_rt_ = sc.ch_stereo_link;
+    aux_stereo_link_rt_ = sc.aux_stereo_link;
+    active_scene_gen_ = sc.generation;
+
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        const auto& cc = sc.ch[c];
+        strips_[c].apply_targets(
+            cc.trim_gain, cc.polarity_invert, sc.eff_ch_gain[c],
+            cc.pan, cc.solo_pfl, cc.solo_afl, ramp);
+
+        const float vsc_t = cc.vsc_playback ? 1.0f : 0.0f;
+        if (vsc_t != vsc_tgt_[c]) {
+            const uint32_t vr = vsc_ramp_samples_.load(std::memory_order_relaxed);
+            vsc_tgt_[c] = vsc_t;
+            vsc_step_[c] = (vsc_t - vsc_cur_[c]) / static_cast<float>(vr);
+            vsc_rem_[c] = vr;
+        }
+    }
+
+    for (uint32_t i = 0; i < kNumAux; ++i) {
+        aux_strips_[i].set_active(sc.aux[i].active);
+        aux_strips_[i].set_limiter(sc.aux[i].limiter_enabled);
+        aux_strips_[i].apply_targets(
+            sc.aux[i].trim_gain, sc.eff_aux_gain[i], sc.aux[i].pan,
+            false, sc.aux[i].solo_pfl, sc.aux[i].solo_afl, ramp);
+    }
+    for (uint32_t i = 0; i < kNumGroups; ++i) {
+        grp_strips_[i].set_active(sc.grp[i].active);
+        grp_strips_[i].set_limiter(sc.grp[i].limiter_enabled);
+        grp_strips_[i].apply_targets(
+            sc.grp[i].trim_gain, sc.eff_grp_gain[i], sc.grp[i].pan,
+            false, sc.grp[i].solo_pfl, sc.grp[i].solo_afl, ramp);
+    }
+    for (uint32_t i = 0; i < kNumMatrix; ++i) {
+        mtx_strips_[i].set_active(sc.mtx[i].active);
+        mtx_strips_[i].set_limiter(sc.mtx[i].limiter_enabled);
+        mtx_strips_[i].apply_targets(
+            sc.mtx[i].trim_gain, sc.eff_mtx_gain[i], sc.mtx[i].pan,
+            false, sc.mtx[i].solo_pfl, sc.mtx[i].solo_afl, ramp);
+    }
+
+    main_strip_.apply_targets(
+        sc.main_mix.trim_gain, sc.eff_main_gain, sc.main_mix.pan,
+        false, sc.main_mix.solo_pfl, sc.main_mix.solo_afl, ramp);
+    master_strip_.set_limiter(sc.master.limiter_enabled);
+    master_strip_.apply_targets(
+        sc.master.trim_gain, sc.eff_master_gain, sc.master.pan,
+        false, false, false, ramp);
+    media_a_strip_.apply_targets(
+        sc.media_a.trim_gain, sc.eff_media_a_gain, sc.media_a.pan,
+        false, sc.media_a.solo_pfl, sc.media_a.solo_afl, ramp);
+    media_b_strip_.apply_targets(
+        sc.media_b.trim_gain, sc.eff_media_b_gain, sc.media_b.pan,
+        false, sc.media_b.solo_pfl, sc.media_b.solo_afl, ramp);
+    talkback_strip_.apply_targets(
+        sc.talkback.trim_gain, sc.eff_talkback_gain, 0.0f,
+        false, false, false, ramp);
+    monitor_strip_.apply_targets(
+        1.0f, sc.eff_monitor_gain, 0.0f, false, false, false, ramp);
+
+    if (sc.apply_matrix && sc.matrix_send_count > 0) {
+        matrix_.apply_target_gains(sc.matrix_gains, sc.matrix_send_count, ramp);
+    }
+}
+
+void MixerEngine::mix_vsc_input(uint32_t ch, const float* live, float* dst, uint32_t nframes) noexcept {
+    if (vsc_rem_[ch] == 0) {
+        const float m = vsc_cur_[ch];
+        if (m == 0.0f) {
+            std::memcpy(dst, live, sizeof(float) * nframes);
+        } else if (m == 1.0f) {
+            std::memcpy(dst, vsc_buf_[ch], sizeof(float) * nframes);
+        } else {
+            const float inv = 1.0f - m;
+            for (uint32_t i = 0; i < nframes; ++i) {
+                dst[i] = inv * live[i] + m * vsc_buf_[ch][i];
+            }
+        }
+        return;
+    }
+
+    float m = vsc_cur_[ch];
+    const float step = vsc_step_[ch];
+    uint32_t rem = vsc_rem_[ch];
+    for (uint32_t i = 0; i < nframes; ++i) {
+        if (rem > 0) {
+            m += step;
+            --rem;
+            if (rem == 0) m = vsc_tgt_[ch];
+        }
+        dst[i] = (1.0f - m) * live[i] + m * vsc_buf_[ch][i];
+    }
+    vsc_cur_[ch] = m;
+    vsc_rem_[ch] = rem;
+    if (rem == 0) vsc_step_[ch] = 0.0f;
+}
+
+void MixerEngine::run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint32_t nframes) noexcept {
+    const bool has_vsc = vsc_player_.is_playing();
+    const uint32_t link_mask = ch_stereo_link_rt_;
+
+    for (uint32_t p = pair_begin; p < pair_end; ++p) {
+        const uint32_t l = p * 2;
+        const uint32_t r = l + 1;
+        const float* live_l = (cur_bufs_ && cur_bufs_->ch_in[l]) ? cur_bufs_->ch_in[l] : silence_buf_;
+        const float* live_r = (cur_bufs_ && cur_bufs_->ch_in[r]) ? cur_bufs_->ch_in[r] : silence_buf_;
+
+        const float* in_l = live_l;
+        const float* in_r = live_r;
+        if (has_vsc || vsc_cur_[l] > 0.0f || vsc_rem_[l] > 0) {
+            mix_vsc_input(l, live_l, ch_mix_in_[l], nframes);
+            in_l = ch_mix_in_[l];
+        }
+        if (has_vsc || vsc_cur_[r] > 0.0f || vsc_rem_[r] > 0) {
+            mix_vsc_input(r, live_r, ch_mix_in_[r], nframes);
+            in_r = ch_mix_in_[r];
+        }
+
+        if ((link_mask & (1u << p)) != 0) {
+            dsp::ChannelStrip::process_stereo_linked(
+                strips_[l], strips_[r], in_l, in_r,
+                ch_pre_[l], ch_pre_[r], ch_post_[l], ch_post_[r], nframes);
+        } else {
+            strips_[l].process_pre_post(in_l, ch_pre_[l], ch_post_[l], nframes);
+            strips_[r].process_pre_post(in_r, ch_pre_[r], ch_post_[r], nframes);
+        }
+    }
+}
+
+void MixerEngine::run_system_inputs(uint32_t nframes) noexcept {
+    const float* ma_l = (cur_bufs_ && cur_bufs_->media_a_in[0]) ? cur_bufs_->media_a_in[0] : silence_buf_;
+    const float* ma_r = (cur_bufs_ && cur_bufs_->media_a_in[1]) ? cur_bufs_->media_a_in[1] : silence_buf_;
+    media_a_strip_.process_stereo(ma_l, ma_r, media_a_post_[0], media_a_post_[1], nframes);
+
+    const float* mb_l = (cur_bufs_ && cur_bufs_->media_b_in[0]) ? cur_bufs_->media_b_in[0] : silence_buf_;
+    const float* mb_r = (cur_bufs_ && cur_bufs_->media_b_in[1]) ? cur_bufs_->media_b_in[1] : silence_buf_;
+    media_b_strip_.process_stereo(mb_l, mb_r, media_b_post_[0], media_b_post_[1], nframes);
+
+    const float* tb = (cur_bufs_ && cur_bufs_->talkback_in) ? cur_bufs_->talkback_in : silence_buf_;
+    talkback_strip_.process_mono(tb, talkback_post_, nframes);
 }
 
 void MixerEngine::run_fx_range(uint32_t begin, uint32_t end, uint32_t nframes) noexcept {
@@ -141,87 +416,264 @@ void MixerEngine::run_fx_range(uint32_t begin, uint32_t end, uint32_t nframes) n
 
 void MixerEngine::worker_stage1(void* ctx, uint32_t nframes) noexcept {
     auto* self = static_cast<MixerEngine*>(ctx);
-    self->run_stage1_range(25, kNumChannels, nframes);
+    // Worker handles channel pairs 12..23 (channels 24..47)
+    self->run_stage1_range(12, kNumChannels / 2, nframes);
 }
 
 void MixerEngine::worker_stage2(void* ctx, uint32_t nframes) noexcept {
     auto* self = static_cast<MixerEngine*>(ctx);
-    // Worker handles FX slots 4..7 (pull inputs + run DSP) and Matrix buses 0..7
-    self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_, 56, 64, nframes);
+    // Worker handles FX slots 4..7 (pull inputs + run DSP)
+    self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_,
+                             matrix::layout::kDstFxBase + 8,
+                             matrix::layout::kDstFxBase + 16, nframes);
     self->run_fx_range(4, kNumFx, nframes);
-    self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_, 64, 80, nframes);
+}
+
+void MixerEngine::update_output_safety_ramp(float target, uint32_t nframes) noexcept {
+    if (target != safety_tgt_) {
+        safety_tgt_ = target;
+        safety_step_ = (target - safety_cur_) / static_cast<float>(kSafetyMuteRampSamples);
+        safety_rem_ = kSafetyMuteRampSamples;
+    }
+    if (safety_rem_ == 0) {
+        for (uint32_t i = 0; i < nframes; ++i) safety_buf_[i] = safety_cur_;
+        output_silenced_.store(safety_cur_ == 0.0f, std::memory_order_release);
+        return;
+    }
+    float g = safety_cur_;
+    const float step = safety_step_;
+    uint32_t rem = safety_rem_;
+    for (uint32_t i = 0; i < nframes; ++i) {
+        if (rem > 0) {
+            g += step;
+            --rem;
+            if (rem == 0) g = safety_tgt_;
+        }
+        safety_buf_[i] = g;
+    }
+    safety_cur_ = g;
+    safety_rem_ = rem;
+    if (rem == 0) {
+        safety_step_ = 0.0f;
+        output_silenced_.store(safety_cur_ == 0.0f, std::memory_order_release);
+    }
+}
+
+void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nframes) noexcept {
+    if (!initialized_ || nframes == 0 || nframes > kMaxBlock) {
+        return;
+    }
+
+    rt::enable_ftz_daz();
+    cur_bufs_ = &bufs;
+
+    // 0. Atomic scene commit consume (single block-boundary check, zero heap alloc)
+    if (const auto* new_sc = scene_staging_.try_consume_rt()) {
+        apply_scene_rt(*new_sc);
+    }
+
+    // 0b. Pull next Virtual Soundcheck block (wait-free; zeros on EOF/underrun)
+    if (vsc_player_.is_playing()) {
+        vsc_player_.try_pop_block(vsc_buf_, nframes);
+    }
+
+    const bool use_worker = cfg_.dual_core && worker_.is_running();
+
+    // Stage 1: 48 independent/stereo-linked strips + Media A/B + TalkBack
+    if (use_worker) {
+        worker_.dispatch(&MixerEngine::worker_stage1, this, nframes);
+        run_stage1_range(0, 12, nframes);
+        run_system_inputs(nframes);
+        worker_.wait();
+    } else {
+        run_stage1_range(0, kNumChannels / 2, nframes);
+        run_system_inputs(nframes);
+    }
+
+    // Barrier 1 -> Stage 2: Aux 0..15, Group 0..15, FX 0..7
+    using namespace matrix::layout;
+    if (use_worker) {
+        worker_.dispatch(&MixerEngine::worker_stage2, this, nframes);
+        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstAuxBase, kDstFxBase + 8, nframes);
+        for (uint32_t a = 0; a < kNumAux; ++a) {
+            aux_strips_[a].process_mono(aux_in_[a], aux_post_[a], nframes);
+        }
+        for (uint32_t g = 0; g < kNumGroups; ++g) {
+            grp_strips_[g].process_stereo(grp_in_[g * 2], grp_in_[g * 2 + 1],
+                                          grp_post_[g * 2], grp_post_[g * 2 + 1], nframes);
+        }
+        run_fx_range(0, 4, nframes);
+        worker_.wait();
+    } else {
+        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstAuxBase, kDstMatrixBase, nframes);
+        for (uint32_t a = 0; a < kNumAux; ++a) {
+            aux_strips_[a].process_mono(aux_in_[a], aux_post_[a], nframes);
+        }
+        for (uint32_t g = 0; g < kNumGroups; ++g) {
+            grp_strips_[g].process_stereo(grp_in_[g * 2], grp_in_[g * 2 + 1],
+                                          grp_post_[g * 2], grp_post_[g * 2 + 1], nframes);
+        }
+        run_fx_range(0, kNumFx, nframes);
+    }
+
+    // Barrier 2 -> Stage 3 (Core 2):
+    //   1) Main Mix L/R -> Master L/R
+    matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstMainL, kDstMainR + 1, nframes);
+    main_strip_.process_stereo(main_in_[0], main_in_[1], main_post_[0], main_post_[1], nframes);
+    master_strip_.process_stereo(main_post_[0], main_post_[1], master_post_[0], master_post_[1], nframes);
+
+    //   2) Matrix 0..7 L/R (pulled AFTER Main Mix -> zero 1-block latency!)
+    matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstMatrixBase, kDstMainL, nframes);
+    for (uint32_t m = 0; m < kNumMatrix; ++m) {
+        mtx_strips_[m].process_stereo(mtx_in_[m * 2], mtx_in_[m * 2 + 1],
+                                      mtx_post_[m * 2], mtx_post_[m * 2 + 1], nframes);
+    }
+
+    //   3) Monitor/Solo bus (any active PFL/AFL overrides Main Mix fallback)
+    bool any_solo = false;
+    std::memset(mon_in_[0], 0, sizeof(float) * nframes);
+    std::memset(mon_in_[1], 0, sizeof(float) * nframes);
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        if (strips_[c].solo_pfl() || strips_[c].solo_afl()) {
+            any_solo = true;
+            const float* src = strips_[c].solo_pfl() ? ch_pre_[c] : ch_post_[c];
+            const float pl = strips_[c].pan_l();
+            const float pr = strips_[c].pan_r();
+            for (uint32_t i = 0; i < nframes; ++i) {
+                mon_in_[0][i] += src[i] * pl;
+                mon_in_[1][i] += src[i] * pr;
+            }
+        }
+    }
+    if (media_a_strip_.solo_pfl() || media_a_strip_.solo_afl()) {
+        any_solo = true;
+        for (uint32_t i = 0; i < nframes; ++i) {
+            mon_in_[0][i] += media_a_post_[0][i];
+            mon_in_[1][i] += media_a_post_[1][i];
+        }
+    }
+    if (media_b_strip_.solo_pfl() || media_b_strip_.solo_afl()) {
+        any_solo = true;
+        for (uint32_t i = 0; i < nframes; ++i) {
+            mon_in_[0][i] += media_b_post_[0][i];
+            mon_in_[1][i] += media_b_post_[1][i];
+        }
+    }
+    for (uint32_t a = 0; a < kNumAux; ++a) {
+        if (aux_strips_[a].solo_pfl() || aux_strips_[a].solo_afl()) {
+            any_solo = true;
+            for (uint32_t i = 0; i < nframes; ++i) {
+                mon_in_[0][i] += aux_post_[a][i];
+                mon_in_[1][i] += aux_post_[a][i];
+            }
+        }
+    }
+    for (uint32_t g = 0; g < kNumGroups; ++g) {
+        if (grp_strips_[g].solo_pfl() || grp_strips_[g].solo_afl()) {
+            any_solo = true;
+            for (uint32_t i = 0; i < nframes; ++i) {
+                mon_in_[0][i] += grp_post_[g * 2][i];
+                mon_in_[1][i] += grp_post_[g * 2 + 1][i];
+            }
+        }
+    }
+    for (uint32_t m = 0; m < kNumMatrix; ++m) {
+        if (mtx_strips_[m].solo_pfl() || mtx_strips_[m].solo_afl()) {
+            any_solo = true;
+            for (uint32_t i = 0; i < nframes; ++i) {
+                mon_in_[0][i] += mtx_post_[m * 2][i];
+                mon_in_[1][i] += mtx_post_[m * 2 + 1][i];
+            }
+        }
+    }
+    if (!any_solo) {
+        std::memcpy(mon_in_[0], main_post_[0], sizeof(float) * nframes);
+        std::memcpy(mon_in_[1], main_post_[1], sizeof(float) * nframes);
+    }
+    monitor_strip_.process_stereo(mon_in_[0], mon_in_[1], mon_post_[0], mon_post_[1], nframes);
+
+    //   4) Output safety mute ramp (CONFIG MODE or SIGTERM graceful teardown)
+    const bool mute_all = graceful_mute_req_.load(std::memory_order_acquire) ||
+                          (mode_.load(std::memory_order_acquire) == control::EngineMode::CONFIG);
+    update_output_safety_ramp(mute_all ? 0.0f : 1.0f, nframes);
+
+    if (bufs.master_out[0]) {
+        if (cfg_.passthrough_ch0 && bufs.ch_in[0]) {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.master_out[0][i] = bufs.ch_in[0][i] * safety_buf_[i];
+        } else {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.master_out[0][i] = master_post_[0][i] * safety_buf_[i];
+        }
+    }
+    if (bufs.master_out[1]) {
+        for (uint32_t i = 0; i < nframes; ++i) bufs.master_out[1][i] = master_post_[1][i] * safety_buf_[i];
+    }
+    if (bufs.monitor_out[0]) {
+        for (uint32_t i = 0; i < nframes; ++i) bufs.monitor_out[0][i] = mon_post_[0][i] * safety_buf_[i];
+    }
+    if (bufs.monitor_out[1]) {
+        for (uint32_t i = 0; i < nframes; ++i) bufs.monitor_out[1][i] = mon_post_[1][i] * safety_buf_[i];
+    }
+    for (uint32_t a = 0; a < kNumAux; ++a) {
+        if (bufs.aux_out[a]) {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.aux_out[a][i] = aux_post_[a][i] * safety_buf_[i];
+        }
+    }
+    for (uint32_t m = 0; m < kNumMatrix; ++m) {
+        if (bufs.matrix_out[m * 2]) {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.matrix_out[m * 2][i] = mtx_post_[m * 2][i] * safety_buf_[i];
+        }
+        if (bufs.matrix_out[m * 2 + 1]) {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.matrix_out[m * 2 + 1][i] = mtx_post_[m * 2 + 1][i] * safety_buf_[i];
+        }
+    }
+
+    //   5) Wait-free enqueue of raw LIVE inputs to Core 0 RF64 recorder
+    if (recorder_.is_recording()) {
+        recorder_.try_push_block(bufs.ch_in, nframes);
+    }
+
+    //   6) Wait-free SeqLock telemetry publish
+    MeterSnapshot snap{};
+    snap.block_counter = ++block_counter_;
+    snap.scene_generation = active_scene_gen_;
+    for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
+        snap.ch_peak[ch] = strips_[ch].peak_level();
+        snap.ch_gate_gr[ch] = strips_[ch].gate_gr();
+        snap.ch_comp_gr[ch] = strips_[ch].comp_gr();
+    }
+    for (uint32_t a = 0; a < kNumAux; ++a) snap.aux_peak[a] = aux_strips_[a].peak_max();
+    for (uint32_t g = 0; g < kNumGroups; ++g) snap.grp_peak[g] = grp_strips_[g].peak_max();
+    for (uint32_t m = 0; m < kNumMatrix; ++m) snap.mtx_peak[m] = mtx_strips_[m].peak_max();
+    snap.media_a_peak[0] = media_a_strip_.peak_l();
+    snap.media_a_peak[1] = media_a_strip_.peak_r();
+    snap.media_b_peak[0] = media_b_strip_.peak_l();
+    snap.media_b_peak[1] = media_b_strip_.peak_r();
+    snap.talkback_peak = talkback_strip_.peak_max();
+    snap.main_l_peak = main_strip_.peak_l();
+    snap.main_r_peak = main_strip_.peak_r();
+    snap.master_l_peak = master_strip_.peak_l();
+    snap.master_r_peak = master_strip_.peak_r();
+    snap.master_lim_gr = master_strip_.limiter_gr();
+    snap.monitor_l_peak = monitor_strip_.peak_l();
+    snap.monitor_r_peak = monitor_strip_.peak_r();
+    meters_.store(snap);
+
+    cur_bufs_ = nullptr;
 }
 
 void MixerEngine::process_block(const float* const* inputs,
                                 float* out_l,
                                 float* out_r,
                                 uint32_t nframes) noexcept {
-    if (!initialized_ || nframes == 0 || nframes > kMaxBlock) {
-        return;
-    }
-
-    rt::enable_ftz_daz();
-    cur_inputs_ = inputs;
-
-    const bool use_worker = cfg_.dual_core && worker_.is_running();
-
-    // Stage 1: 48 independent mono channel strips
-    if (use_worker) {
-        worker_.dispatch(&MixerEngine::worker_stage1, this, nframes);
-        run_stage1_range(0, 25, nframes);
-        worker_.wait();
-    } else {
-        run_stage1_range(0, kNumChannels, nframes);
-    }
-
-    // Barrier 1 -> Stage 2: Output-pull sparse matrix + 8 stereo FX (4+4 split)
-    if (use_worker) {
-        worker_.dispatch(&MixerEngine::worker_stage2, this, nframes);
-        // Core 2 handles Aux 0..15, Group 0..15, FX 0..3 inputs + FX 0..3 DSP
-        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, 0, 56, nframes);
-        run_fx_range(0, 4, nframes);
-        worker_.wait();
-    } else {
-        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, 0, 80, nframes);
-        run_fx_range(0, kNumFx, nframes);
-    }
-
-    // Barrier 2 -> Stage 3 (Core 2): Main Mix L/R pull -> Master outputs
-    matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, 80, 82, nframes);
-
-    float pk_l = 0.0f;
-    float pk_r = 0.0f;
-    for (uint32_t i = 0; i < nframes; ++i) {
-        const float sl = main_buf_[0][i];
-        const float sr = main_buf_[1][i];
-        if (out_l) {
-            out_l[i] = (cfg_.passthrough_ch0 && inputs && inputs[0]) ? inputs[0][i] : sl;
+    backend::ProcessBuffers bufs{};
+    if (inputs) {
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            bufs.ch_in[c] = inputs[c];
         }
-        if (out_r) {
-            out_r[i] = sr;
-        }
-        const float al = std::fabs(sl);
-        const float ar = std::fabs(sr);
-        if (al > pk_l) pk_l = al;
-        if (ar > pk_r) pk_r = ar;
     }
-
-    // Wait-free enqueue to Core 0 RF64 recorder ring (if active)
-    if (recorder_.is_recording() && inputs) {
-        recorder_.try_push_block(inputs, nframes);
-    }
-
-    // Wait-free SeqLock telemetry publish (off-RT readers use try_load)
-    MeterSnapshot snap{};
-    snap.block_counter = ++block_counter_;
-    for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
-        snap.ch_peak[ch] = strips_[ch].peak_level();
-    }
-    snap.master_l_peak = pk_l;
-    snap.master_r_peak = pk_r;
-    meters_.store(snap);
-
-    cur_inputs_ = nullptr;
+    bufs.master_out[0] = out_l;
+    bufs.master_out[1] = out_r;
+    process_block(bufs, nframes);
 }
 
 } // namespace olms::graph

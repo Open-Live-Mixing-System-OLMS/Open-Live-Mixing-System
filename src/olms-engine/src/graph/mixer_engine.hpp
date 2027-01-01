@@ -18,15 +18,20 @@
 #define OLMS_ENGINE_MIXER_ENGINE_HPP
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 
 #include <crill/seqlock_object.h>
 
+#include "backend/audio_backend.hpp"
+#include "control/console_state.hpp"
+#include "dsp/bus_strip.hpp"
 #include "dsp/channel_strip.hpp"
 #include "fx/stereo_fx_rack.hpp"
 #include "graph/futex_worker.hpp"
 #include "matrix/sparse_matrix.hpp"
+#include "recorder/rf64_player.hpp"
 #include "recorder/rf64_recorder.hpp"
 
 namespace olms::graph {
@@ -39,19 +44,39 @@ struct EngineConfig {
     int worker_fifo_prio{70};
     int io_core{0};
     bool passthrough_ch0{false};
+    bool buses_active_default{true}; // true for full-load benchmarks, false per strict jack-routing initial state
+    control::EngineMode initial_mode{control::EngineMode::SHOW};
 };
 
 struct MeterSnapshot {
     uint64_t block_counter{0};
+    uint64_t scene_generation{0};
     float ch_peak[48]{};
+    float ch_gate_gr[48]{};
+    float ch_comp_gr[48]{};
+    float aux_peak[16]{};
+    float grp_peak[16]{};
+    float mtx_peak[8]{};
+    float media_a_peak[2]{};
+    float media_b_peak[2]{};
+    float talkback_peak{0.0f};
+    float main_l_peak{0.0f};
+    float main_r_peak{0.0f};
     float master_l_peak{0.0f};
     float master_r_peak{0.0f};
+    float master_lim_gr{1.0f};
+    float monitor_l_peak{0.0f};
+    float monitor_r_peak{0.0f};
 };
 
-// Complete 48ch/48bus clean-room OLMS Gate 1 RT audio graph:
-//   Stage 1 (parallel): 48 mono strips (Core 2: 0..24, Core 3: 25..47)
-//   Stage 2 (parallel): SparseMatrix pull + 8 stereo FX (Core 2: Aux+Grp+FX0..3, Core 3: FX4..7+Mtx)
-//   Stage 3 (Core 2):   Main Mix -> Master -> output L/R + RF64 SPSC push + SeqLock meter publish
+// Complete 48ch/48bus clean-room OLMS Gate 2 RT audio graph:
+//   Stage 1 (parallel): VSC 5-10 ms crossfade + 48 mono/stereo-linked strips
+//                       (Core 2: ch 0..23 + Media A/B + TalkBack, Core 3: ch 24..47)
+//   Stage 2 (parallel): SparseMatrix pull + Aux/Grp BusStrips + 8 stereo FX
+//                       (Core 2: Aux 0..15 + Grp 0..15 + FX 0..3, Core 3: FX 4..7)
+//   Stage 3 (Core 2):   Main Mix -> Master -> Matrix 0..7 (zero 1-block delay!)
+//                       -> Monitor/Solo (PFL/AFL or Main Mix fallback)
+//                       -> Graceful/CONFIG mute ramp -> RF64 SPSC push -> SeqLock meter publish
 class MixerEngine {
 public:
     static constexpr uint32_t kNumChannels = 48;
@@ -60,10 +85,8 @@ public:
     static constexpr uint32_t kNumFx = 8;
     static constexpr uint32_t kNumMatrix = 8;
     static constexpr uint32_t kMaxBlock = 256;
-
-    // Matrix buffer index layout (see SparseMatrix::build_canonical_48x48_routing)
-    static constexpr uint32_t kNumMatrixSrc = 48 + 32 + 16 + 2; // 98
-    static constexpr uint32_t kNumMatrixDst = 16 + 32 + 16 + 16 + 2; // 82
+    static constexpr uint32_t kDefaultVscRampSamples = 384; // 8 ms @ 48 kHz
+    static constexpr uint32_t kSafetyMuteRampSamples = 240; // 5 ms @ 48 kHz
 
     MixerEngine() = default;
     ~MixerEngine();
@@ -77,8 +100,50 @@ public:
 
     bool start_recording(const std::string& path) noexcept;
     void stop_recording() noexcept;
+    void set_recorder_checkpoint_ms(uint32_t ms) noexcept {
+        recorder_.set_checkpoint_interval_ms(ms);
+    }
 
-    // Strictly zero-allocation RT block entry.
+    // Virtual Soundcheck (Core 0 RF64 playback + click-free 5-10 ms crossfade)
+    bool open_vsc(const std::string& path, bool auto_heal = true) noexcept;
+    void play_vsc() noexcept { vsc_player_.play(); }
+    void pause_vsc() noexcept { vsc_player_.pause(); }
+    void close_vsc() noexcept { vsc_player_.close(); }
+    void set_vsc_channel(uint32_t ch, bool playback) noexcept;
+    void set_vsc_all(bool playback) noexcept;
+    void set_vsc_ramp_samples(uint32_t samples) noexcept;
+
+    // SHOW / CONFIG structural safety locks (system-rt.md §4)
+    control::EngineMode mode() const noexcept {
+        return mode_.load(std::memory_order_acquire);
+    }
+    void set_mode(control::EngineMode m) noexcept;
+    control::ErrorCode set_tier_channels(uint8_t ch_tier) noexcept;
+    control::ErrorCode set_bus_active(uint32_t bus_kind, uint32_t bus_idx, bool active) noexcept;
+    control::ErrorCode reconfigure_sample_rate(uint32_t sample_rate) noexcept;
+    uint8_t active_tier_channels() const noexcept { return active_tier_ch_.load(std::memory_order_relaxed); }
+
+    // Graceful click-free output fade to digital silence for SIGTERM teardown (< 2 s).
+    void request_graceful_mute() noexcept {
+        graceful_mute_req_.store(true, std::memory_order_release);
+    }
+    bool is_output_silenced() const noexcept {
+        return output_silenced_.load(std::memory_order_acquire);
+    }
+
+    // Off-RT atomic scene staging & commit (12 VCA, 12 MG, Stereo Link, Matrix sends)
+    control::ConsoleScene& stage_scene() noexcept { return scene_staging_.staging(); }
+    uint64_t commit_scene(bool apply_matrix_gains = true) noexcept {
+        return scene_staging_.commit(apply_matrix_gains);
+    }
+    uint64_t committed_scene_generation() const noexcept {
+        return scene_staging_.committed_generation();
+    }
+
+    // Full Gate 2 RT block entry (strictly zero allocation).
+    void process_block(const backend::ProcessBuffers& bufs, uint32_t nframes) noexcept;
+
+    // Gate 1 compatibility overload (maps inputs -> ch_in, out_l/out_r -> master_out).
     void process_block(const float* const* inputs,
                        float* out_l,
                        float* out_r,
@@ -87,49 +152,110 @@ public:
     bool try_read_meters(MeterSnapshot& out) const noexcept { return meters_.try_load(out); }
     uint64_t recorder_dropped_blocks() const noexcept { return recorder_.dropped_blocks(); }
     uint64_t recorder_frames_written() const noexcept { return recorder_.frames_written(); }
+    uint64_t vsc_underrun_blocks() const noexcept { return vsc_player_.underrun_blocks(); }
+    bool vsc_eof() const noexcept { return vsc_player_.eof_reached(); }
     int io_core_actual() const noexcept { return recorder_.io_core_actual(); }
     WorkerInfo worker_info() const noexcept { return worker_.worker_info(); }
     size_t matrix_send_count() const noexcept { return matrix_.send_count(); }
     size_t logical_send_count() const noexcept { return logical_sends_; }
 
-    // Accessors for targeted tests
+    // Accessors for targeted unit tests
     dsp::ChannelStrip& strip(uint32_t ch) noexcept { return strips_[ch]; }
+    dsp::BusStrip& aux_strip(uint32_t i) noexcept { return aux_strips_[i]; }
+    dsp::BusStrip& grp_strip(uint32_t i) noexcept { return grp_strips_[i]; }
+    dsp::BusStrip& mtx_strip(uint32_t i) noexcept { return mtx_strips_[i]; }
+    dsp::BusStrip& main_strip() noexcept { return main_strip_; }
+    dsp::BusStrip& master_strip() noexcept { return master_strip_; }
+    dsp::BusStrip& media_a_strip() noexcept { return media_a_strip_; }
+    dsp::BusStrip& media_b_strip() noexcept { return media_b_strip_; }
+    dsp::BusStrip& talkback_strip() noexcept { return talkback_strip_; }
+    dsp::BusStrip& monitor_strip() noexcept { return monitor_strip_; }
     matrix::SparseMatrix& matrix() noexcept { return matrix_; }
     fx::StereoFxRack& fx_rack() noexcept { return fx_rack_; }
 
 private:
     static void worker_stage1(void* ctx, uint32_t nframes) noexcept;
     static void worker_stage2(void* ctx, uint32_t nframes) noexcept;
-    void run_stage1_range(uint32_t begin, uint32_t end, uint32_t nframes) noexcept;
+    void run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint32_t nframes) noexcept;
+    void run_system_inputs(uint32_t nframes) noexcept;
     void run_fx_range(uint32_t begin, uint32_t end, uint32_t nframes) noexcept;
+    void apply_scene_rt(const control::ConsoleScene& sc) noexcept;
+    void mix_vsc_input(uint32_t ch, const float* live, float* dst, uint32_t nframes) noexcept;
+    void update_output_safety_ramp(float target, uint32_t nframes) noexcept;
 
     EngineConfig cfg_{};
     size_t logical_sends_{0};
     uint64_t block_counter_{0};
+    uint64_t active_scene_gen_{0};
     bool initialized_{false};
 
-    // Active input pointer table valid during a single process_block call
-    const float* const* cur_inputs_{nullptr};
+    const backend::ProcessBuffers* cur_bufs_{nullptr};
 
+    // Control plane state
+    control::SceneStaging scene_staging_{};
+    uint32_t ch_stereo_link_rt_{0};
+    uint8_t aux_stereo_link_rt_{0};
+    std::atomic<control::EngineMode> mode_{control::EngineMode::SHOW};
+    std::atomic<uint8_t> active_tier_ch_{48};
+    std::atomic<bool> graceful_mute_req_{false};
+    std::atomic<bool> output_silenced_{false};
+    float safety_cur_{1.0f};
+    float safety_tgt_{1.0f};
+    float safety_step_{0.0f};
+    uint32_t safety_rem_{0};
+    float safety_buf_[kMaxBlock]{};
+
+    // Virtual Soundcheck per-channel crossfade state
+    std::atomic<uint32_t> vsc_ramp_samples_{kDefaultVscRampSamples};
+    float vsc_cur_[kNumChannels]{};
+    float vsc_tgt_[kNumChannels]{};
+    float vsc_step_[kNumChannels]{};
+    uint32_t vsc_rem_[kNumChannels]{};
+
+    // DSP objects (all pre-allocated off-RT)
     alignas(64) std::array<dsp::ChannelStrip, kNumChannels> strips_{};
+    alignas(64) std::array<dsp::BusStrip, kNumAux> aux_strips_{};
+    alignas(64) std::array<dsp::BusStrip, kNumGroups> grp_strips_{};
+    alignas(64) std::array<dsp::BusStrip, kNumMatrix> mtx_strips_{};
+    dsp::BusStrip main_strip_{};
+    dsp::BusStrip master_strip_{};
+    dsp::BusStrip media_a_strip_{};
+    dsp::BusStrip media_b_strip_{};
+    dsp::BusStrip talkback_strip_{};
+    dsp::BusStrip monitor_strip_{};
+
     matrix::SparseMatrix matrix_{};
     fx::StereoFxRack fx_rack_{};
     recorder::Rf64Recorder recorder_{};
+    recorder::Rf64Player vsc_player_{};
     FutexWorker worker_{};
     alignas(64) crill::seqlock_object<MeterSnapshot> meters_{};
 
     // Pre-allocated, cache-line-aligned audio buffers (zero runtime alloc)
-    alignas(64) float ch_out_[kNumChannels][kMaxBlock]{};
-    alignas(64) float aux_buf_[kNumAux][kMaxBlock]{};
-    alignas(64) float grp_buf_[kNumGroups * 2][kMaxBlock]{};
+    alignas(64) float vsc_buf_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_mix_in_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_pre_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_post_[kNumChannels][kMaxBlock]{};
+    alignas(64) float media_a_post_[2][kMaxBlock]{};
+    alignas(64) float media_b_post_[2][kMaxBlock]{};
+    alignas(64) float talkback_post_[kMaxBlock]{};
+    alignas(64) float aux_in_[kNumAux][kMaxBlock]{};
+    alignas(64) float aux_post_[kNumAux][kMaxBlock]{};
+    alignas(64) float grp_in_[kNumGroups * 2][kMaxBlock]{};
+    alignas(64) float grp_post_[kNumGroups * 2][kMaxBlock]{};
     alignas(64) float fx_in_[kNumFx * 2][kMaxBlock]{};
     alignas(64) float fx_out_[kNumFx * 2][kMaxBlock]{};
-    alignas(64) float mtx_buf_[kNumMatrix * 2][kMaxBlock]{};
-    alignas(64) float main_buf_[2][kMaxBlock]{};
+    alignas(64) float mtx_in_[kNumMatrix * 2][kMaxBlock]{};
+    alignas(64) float mtx_post_[kNumMatrix * 2][kMaxBlock]{};
+    alignas(64) float main_in_[2][kMaxBlock]{};
+    alignas(64) float main_post_[2][kMaxBlock]{};
+    alignas(64) float master_post_[2][kMaxBlock]{};
+    alignas(64) float mon_in_[2][kMaxBlock]{};
+    alignas(64) float mon_post_[2][kMaxBlock]{};
     alignas(64) float silence_buf_[kMaxBlock]{};
 
-    const float* matrix_src_ptrs_[kNumMatrixSrc]{};
-    float* matrix_dst_ptrs_[kNumMatrixDst]{};
+    const float* matrix_src_ptrs_[matrix::layout::kNumSrc]{};
+    float* matrix_dst_ptrs_[matrix::layout::kNumDst]{};
 };
 
 } // namespace olms::graph

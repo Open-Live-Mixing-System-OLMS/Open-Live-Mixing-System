@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 // Copyright (C) 2026 Francesco Nano
 //
 // This file is part of the Open Live Mixing System (OLMS).
@@ -17,17 +20,19 @@
 #include "recorder/rf64_recorder.hpp"
 #include "rt/rt_utils.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace olms::recorder {
 
 namespace {
 
-constexpr uint32_t kHeaderSize = 80;
-// Layout of minimal canonical 32-bit IEEE float RF64 header (80 bytes):
+// Canonical 32-bit IEEE float RF64 header (80 bytes):
 //   [0..3]   "RF64"
 //   [4..7]   0xFFFFFFFF
 //   [8..11]  "WAVE"
@@ -48,6 +53,21 @@ constexpr uint32_t kHeaderSize = 80;
 //   [72..75] "data"
 //   [76..79] 0xFFFFFFFF
 
+inline uint16_t get_u16(const uint8_t* p) noexcept {
+    uint16_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+inline uint32_t get_u32(const uint8_t* p) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+inline uint64_t get_u64(const uint8_t* p) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
 inline void put_u16(uint8_t* p, uint16_t v) noexcept {
     std::memcpy(p, &v, sizeof(v));
 }
@@ -62,7 +82,13 @@ ssize_t write_all(int fd, const uint8_t* buf, size_t len) noexcept {
     size_t done = 0;
     while (done < len) {
         const ssize_t n = ::write(fd, buf + done, len - done);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
             return -1;
         }
         done += static_cast<size_t>(n);
@@ -72,23 +98,112 @@ ssize_t write_all(int fd, const uint8_t* buf, size_t len) noexcept {
 
 } // namespace
 
+Rf64HealResult rf64_auto_heal(const std::string& path) noexcept {
+    const uint64_t t0 = rt::monotonic_ns();
+    Rf64HealResult res{};
+
+    const int fd = ::open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+        res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+        return res;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(Rf64Recorder::kHeaderSize)) {
+        ::close(fd);
+        res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+        return res;
+    }
+
+    uint8_t hdr[Rf64Recorder::kHeaderSize]{};
+    if (::pread(fd, hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) {
+        ::close(fd);
+        res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+        return res;
+    }
+
+    const bool tags_ok =
+        std::memcmp(hdr + 0, "RF64", 4) == 0 &&
+        std::memcmp(hdr + 8, "WAVE", 4) == 0 &&
+        std::memcmp(hdr + 12, "ds64", 4) == 0 &&
+        std::memcmp(hdr + 48, "fmt ", 4) == 0 &&
+        std::memcmp(hdr + 72, "data", 4) == 0;
+    const uint16_t audio_fmt = get_u16(hdr + 56);
+    const uint16_t num_ch = get_u16(hdr + 58);
+    const uint32_t sr = get_u32(hdr + 60);
+    const uint16_t bps = get_u16(hdr + 70);
+    if (!tags_ok || audio_fmt != 3u || bps != 32u || num_ch == 0 || sr == 0) {
+        ::close(fd);
+        res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+        return res;
+    }
+
+    const uint64_t block_align = static_cast<uint64_t>(num_ch) * sizeof(float);
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    const uint64_t raw_data_bytes = file_size - Rf64Recorder::kHeaderSize;
+    const uint64_t valid_data_bytes = (raw_data_bytes / block_align) * block_align;
+    const uint64_t valid_frames = valid_data_bytes / block_align;
+    const uint64_t expected_riff = (Rf64Recorder::kHeaderSize - 8ULL) + valid_data_bytes;
+
+    const uint64_t cur_riff = get_u64(hdr + 20);
+    const uint64_t cur_data = get_u64(hdr + 28);
+    const uint64_t cur_samples = get_u64(hdr + 36);
+
+    const bool has_partial_tail = (valid_data_bytes != raw_data_bytes);
+    const bool header_mismatch = (cur_riff != expected_riff) ||
+                                 (cur_data != valid_data_bytes) ||
+                                 (cur_samples != valid_frames);
+
+    if (has_partial_tail || header_mismatch) {
+        if (has_partial_tail) {
+            if (::ftruncate(fd, static_cast<off_t>(Rf64Recorder::kHeaderSize + valid_data_bytes)) != 0) {
+                ::close(fd);
+                res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+                return res;
+            }
+        }
+        put_u64(hdr + 20, expected_riff);
+        put_u64(hdr + 28, valid_data_bytes);
+        put_u64(hdr + 36, valid_frames);
+        if (::pwrite(fd, hdr + 20, 24, 20) != 24) {
+            ::close(fd);
+            res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+            return res;
+        }
+        res.metadata_us = (rt::monotonic_ns() - t0) / 1000ULL;
+        (void)::fdatasync(fd);
+        res.was_healed = true;
+    } else {
+        res.metadata_us = (rt::monotonic_ns() - t0) / 1000ULL;
+    }
+
+    ::close(fd);
+    res.ok = true;
+    res.num_channels = num_ch;
+    res.sample_rate = sr;
+    res.recovered_frames = valid_frames;
+    res.elapsed_us = (rt::monotonic_ns() - t0) / 1000ULL;
+    return res;
+}
+
 Rf64Recorder::~Rf64Recorder() {
     stop();
 }
 
 bool Rf64Recorder::init(uint32_t sample_rate) noexcept {
     sample_rate_ = sample_rate;
-    const size_t total_floats = static_cast<size_t>(kRingBlocks) * kBlockFrames * kNumChannels;
+    const size_t total_floats = static_cast<size_t>(kRingFrames) * kNumChannels;
     ring_.assign(total_floats, 0.0f);
     io_buf_.assign(kChunkBytes, 0);
     // Explicitly touch every page to guarantee zero runtime page faults
     for (size_t i = 0; i < total_floats; i += 1024) {
         ring_[i] = 0.0f;
     }
-    write_idx_.store(0, std::memory_order_relaxed);
-    read_idx_.store(0, std::memory_order_relaxed);
+    write_frame_.store(0, std::memory_order_relaxed);
+    read_frame_.store(0, std::memory_order_relaxed);
     dropped_blocks_.store(0, std::memory_order_relaxed);
     frames_written_.store(0, std::memory_order_relaxed);
+    checkpoints_.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -164,10 +279,11 @@ bool Rf64Recorder::start(const std::string& path, int io_core_id) noexcept {
     prealloc_end_ = 0;
     data_bytes_written_ = 0;
     io_buf_pos_ = 0;
-    write_idx_.store(0, std::memory_order_relaxed);
-    read_idx_.store(0, std::memory_order_relaxed);
+    write_frame_.store(0, std::memory_order_relaxed);
+    read_frame_.store(0, std::memory_order_relaxed);
     dropped_blocks_.store(0, std::memory_order_relaxed);
     frames_written_.store(0, std::memory_order_relaxed);
+    checkpoints_.store(0, std::memory_order_relaxed);
     stop_requested_.store(false, std::memory_order_relaxed);
 
     ensure_prealloc(fd_, kPreallocChunkBytes);
@@ -204,25 +320,24 @@ void Rf64Recorder::stop() noexcept {
 }
 
 bool Rf64Recorder::try_push_block(const float* const* inputs, uint32_t nframes) noexcept {
-    if (!recording_.load(std::memory_order_acquire) || nframes != kBlockFrames) {
+    if (!recording_.load(std::memory_order_acquire) || !inputs || nframes == 0 || nframes > kRingFrames) {
         return false;
     }
-    const uint64_t w = write_idx_.load(std::memory_order_relaxed);
-    const uint64_t r = read_idx_.load(std::memory_order_acquire);
-    if (w - r >= kRingBlocks) {
+    const uint64_t w = write_frame_.load(std::memory_order_relaxed);
+    const uint64_t r = read_frame_.load(std::memory_order_acquire);
+    if ((w - r) + nframes > kRingFrames) {
         dropped_blocks_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
-    const size_t slot = static_cast<size_t>(w % kRingBlocks);
-    float* dst = ring_.data() + slot * kBlockFrames * kNumChannels;
-    for (uint32_t f = 0; f < kBlockFrames; ++f) {
-        float* frame = dst + f * kNumChannels;
+    for (uint32_t f = 0; f < nframes; ++f) {
+        const size_t slot = static_cast<size_t>((w + f) % kRingFrames);
+        float* frame = ring_.data() + slot * kNumChannels;
         for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
-            frame[ch] = inputs[ch][f];
+            frame[ch] = inputs[ch] ? inputs[ch][f] : 0.0f;
         }
     }
-    write_idx_.store(w + 1, std::memory_order_release);
+    write_frame_.store(w + nframes, std::memory_order_release);
     return true;
 }
 
@@ -237,37 +352,59 @@ void* Rf64Recorder::writer_entry(void* arg) noexcept {
 }
 
 void Rf64Recorder::writer_loop() noexcept {
-    constexpr size_t kBlockBytes = static_cast<size_t>(kBlockFrames) * kNumChannels * sizeof(float);
+    constexpr size_t kFrameBytes = static_cast<size_t>(kNumChannels) * sizeof(float);
     uint64_t last_sync_ns = rt::monotonic_ns();
     uint64_t last_fadv_offset = 0;
-    const uint64_t sync_interval_ns = 3000000000ULL; // 3 s ds64 checkpoint
 
     for (;;) {
-        const uint64_t r = read_idx_.load(std::memory_order_relaxed);
-        const uint64_t w = write_idx_.load(std::memory_order_acquire);
-        if (r < w) {
-            const size_t slot = static_cast<size_t>(r % kRingBlocks);
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(
-                ring_.data() + slot * kBlockFrames * kNumChannels);
-            if (io_buf_pos_ + kBlockBytes > kChunkBytes) {
+        const uint64_t r = read_frame_.load(std::memory_order_relaxed);
+        const uint64_t w = write_frame_.load(std::memory_order_acquire);
+        const uint64_t avail = (w > r) ? (w - r) : 0;
+
+        if (avail > 0) {
+            const uint64_t max_copy_frames = (kChunkBytes - io_buf_pos_) / kFrameBytes;
+            if (max_copy_frames == 0) {
+                flush_chunk(fd_);
+                continue;
+            }
+            const uint64_t batch = (avail < max_copy_frames) ? avail : max_copy_frames;
+            const size_t start_slot = static_cast<size_t>(r % kRingFrames);
+            const size_t first_part = std::min<size_t>(static_cast<size_t>(batch), kRingFrames - start_slot);
+            const size_t first_bytes = first_part * kFrameBytes;
+
+            std::memcpy(io_buf_.data() + io_buf_pos_,
+                        ring_.data() + start_slot * kNumChannels,
+                        first_bytes);
+            io_buf_pos_ += first_bytes;
+
+            const size_t second_part = static_cast<size_t>(batch) - first_part;
+            if (second_part > 0) {
+                const size_t second_bytes = second_part * kFrameBytes;
+                std::memcpy(io_buf_.data() + io_buf_pos_, ring_.data(), second_bytes);
+                io_buf_pos_ += second_bytes;
+            }
+            read_frame_.store(r + batch, std::memory_order_release);
+
+            if (io_buf_pos_ + kFrameBytes > kChunkBytes) {
                 flush_chunk(fd_);
             }
-            std::memcpy(io_buf_.data() + io_buf_pos_, src, kBlockBytes);
-            io_buf_pos_ += kBlockBytes;
-            read_idx_.store(r + 1, std::memory_order_release);
 
             const uint64_t now_ns = rt::monotonic_ns();
-            if (now_ns - last_sync_ns >= sync_interval_ns) {
+            const uint64_t sync_ns =
+                static_cast<uint64_t>(checkpoint_interval_ms_.load(std::memory_order_relaxed)) * 1000000ULL;
+            if (now_ns - last_sync_ns >= sync_ns) {
                 flush_chunk(fd_);
                 write_header(fd_, data_bytes_written_);
-                ::fdatasync(fd_);
+                (void)::fdatasync(fd_);
                 const uint64_t cur_end = kHeaderSize + data_bytes_written_;
                 if (cur_end > last_fadv_offset) {
-                    ::posix_fadvise(fd_, static_cast<off_t>(last_fadv_offset),
-                                    static_cast<off_t>(cur_end - last_fadv_offset),
-                                    POSIX_FADV_DONTNEED);
+                    (void)::posix_fadvise(fd_, static_cast<off_t>(last_fadv_offset),
+                                          static_cast<off_t>(cur_end - last_fadv_offset),
+                                          POSIX_FADV_DONTNEED);
                     last_fadv_offset = cur_end;
                 }
+                frames_written_.store(data_bytes_written_ / kFrameBytes, std::memory_order_release);
+                checkpoints_.fetch_add(1, std::memory_order_relaxed);
                 last_sync_ns = now_ns;
             }
         } else {
@@ -281,10 +418,8 @@ void Rf64Recorder::writer_loop() noexcept {
     flush_chunk(fd_);
     write_header(fd_, data_bytes_written_);
     (void)::ftruncate(fd_, static_cast<off_t>(kHeaderSize + data_bytes_written_));
-    ::fdatasync(fd_);
-    frames_written_.store(
-        data_bytes_written_ / (static_cast<uint64_t>(kNumChannels) * sizeof(float)),
-        std::memory_order_release);
+    (void)::fdatasync(fd_);
+    frames_written_.store(data_bytes_written_ / kFrameBytes, std::memory_order_release);
 }
 
 } // namespace olms::recorder

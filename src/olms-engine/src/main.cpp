@@ -26,62 +26,97 @@
 #include <cstring>
 #include <string>
 
+#include <sched.h>
+
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<uint64_t> g_stop_ts_ns{0};
 
 void handle_signal(int) noexcept {
-    g_stop.store(true, std::memory_order_release);
+    if (!g_stop.exchange(true, std::memory_order_release)) {
+        g_stop_ts_ns.store(olms::rt::monotonic_ns(), std::memory_order_release);
+    }
 }
 
-void print_usage(const char* prog) {
+void print_usage(const char* argv0) {
     std::fprintf(stderr,
-                 "Usage: %s [--dummy|--jack] [--blocks N] [--duration SEC] "
-                 "[--dual-core|--single-thread] [--record PATH] [--passthrough-ch0] "
-                 "[--no-mlock] [--server NAME]\n",
-                 prog);
+                 "Usage: %s [options]\n"
+                 "  --jack | --dummy        Select backend (default: --dummy)\n"
+                 "  --server <name>         JACK server name (default: olms)\n"
+                 "  --dual-core             Enable Core 3 SYS_futex worker (default)\n"
+                 "  --single-thread         Disable worker thread (Core 2 only)\n"
+                 "  --duration <sec>        JACK run duration in seconds (default: 10, 0=until SIGTERM)\n"
+                 "  --blocks <n>            Dummy run block count (default: 5000, 0=until SIGTERM)\n"
+                 "  --record <path.rf64>    Enable concurrent Core 0 48ch RF64 recording\n"
+                 "  --vsc <path.rf64>       Open 48ch RF64 Virtual Soundcheck playback\n"
+                 "  --mode <show|config>    Initial structural lock mode (default: show)\n"
+                 "  --scene-churn           Commit periodic test scenes during JACK run\n"
+                 "  --passthrough-ch0       Pass input ch_01 directly to master_L (RTL test)\n"
+                 "  --worker-core <id>      Pin RT worker to CPU core (default: 3)\n"
+                 "  --worker-prio <prio>    RT worker SCHED_FIFO priority (default: 70)\n"
+                 "  --io-core <id>          Pin RF64 I/O thread to CPU core (default: 0)\n"
+                 "  --no-mlock              Skip mlockall (for unprivileged CI)\n",
+                 argv0);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     bool use_jack = false;
-    uint64_t num_blocks = 10000;
-    uint32_t duration_sec = 60;
-    bool dual_core = true;
-    bool mlock_enabled = true;
-    bool passthrough_ch0 = false;
-    std::string record_path;
     std::string server_name = "olms";
+    bool dual_core = true;
+    uint32_t duration_sec = 10;
+    uint32_t num_blocks = 5000;
+    std::string record_path;
+    std::string vsc_path;
+    bool passthrough_ch0 = false;
+    bool scene_churn = false;
+    bool mlock_enabled = true;
+    int worker_core = 3;
+    int worker_prio = 70;
+    int io_core = 0;
+    olms::control::EngineMode init_mode = olms::control::EngineMode::SHOW;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--dummy") == 0) {
-            use_jack = false;
-        } else if (std::strcmp(argv[i], "--jack") == 0) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--jack") == 0) {
             use_jack = true;
-        } else if (std::strcmp(argv[i], "--dual-core") == 0) {
-            dual_core = true;
-        } else if (std::strcmp(argv[i], "--single-thread") == 0) {
-            dual_core = false;
-        } else if (std::strcmp(argv[i], "--passthrough-ch0") == 0) {
-            passthrough_ch0 = true;
-        } else if (std::strcmp(argv[i], "--no-mlock") == 0) {
-            mlock_enabled = false;
-        } else if (std::strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) {
-            num_blocks = std::strtoull(argv[++i], nullptr, 10);
-        } else if (std::strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
-            duration_sec = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--record") == 0 && i + 1 < argc) {
-            record_path = argv[++i];
-        } else if (std::strcmp(argv[i], "--server") == 0 && i + 1 < argc) {
+        } else if (std::strcmp(a, "--dummy") == 0) {
+            use_jack = false;
+        } else if (std::strcmp(a, "--server") == 0 && i + 1 < argc) {
             server_name = argv[++i];
-        } else if (std::strcmp(argv[i], "--help") == 0) {
-            print_usage(argv[0]);
-            return 0;
+        } else if (std::strcmp(a, "--dual-core") == 0) {
+            dual_core = true;
+        } else if (std::strcmp(a, "--single-thread") == 0) {
+            dual_core = false;
+        } else if (std::strcmp(a, "--duration") == 0 && i + 1 < argc) {
+            duration_sec = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(a, "--blocks") == 0 && i + 1 < argc) {
+            num_blocks = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(a, "--record") == 0 && i + 1 < argc) {
+            record_path = argv[++i];
+        } else if (std::strcmp(a, "--vsc") == 0 && i + 1 < argc) {
+            vsc_path = argv[++i];
+        } else if (std::strcmp(a, "--mode") == 0 && i + 1 < argc) {
+            const char* m = argv[++i];
+            if (std::strcmp(m, "config") == 0) init_mode = olms::control::EngineMode::CONFIG;
+            else init_mode = olms::control::EngineMode::SHOW;
+        } else if (std::strcmp(a, "--scene-churn") == 0) {
+            scene_churn = true;
+        } else if (std::strcmp(a, "--passthrough-ch0") == 0) {
+            passthrough_ch0 = true;
+        } else if (std::strcmp(a, "--worker-core") == 0 && i + 1 < argc) {
+            worker_core = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--worker-prio") == 0 && i + 1 < argc) {
+            worker_prio = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--io-core") == 0 && i + 1 < argc) {
+            io_core = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--no-mlock") == 0) {
+            mlock_enabled = false;
         } else {
-            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage(argv[0]);
-            return 2;
+            return 1;
         }
     }
 
@@ -92,16 +127,15 @@ int main(int argc, char** argv) {
     cfg.sample_rate = 48000;
     cfg.max_block = 64;
     cfg.dual_core = dual_core;
-    cfg.worker_core = use_jack ? 3 : -1;
-    cfg.worker_fifo_prio = use_jack ? 70 : 0;
-    cfg.io_core = 0;
+    cfg.worker_core = worker_core;
+    cfg.worker_fifo_prio = worker_prio;
+    cfg.io_core = io_core;
     cfg.passthrough_ch0 = passthrough_ch0;
+    cfg.buses_active_default = true;
+    cfg.initial_mode = init_mode;
 
-    if (use_jack) {
-        // Keep main() and libjack non-RT message threads on Core 0 (never Core 1 IRQs or Core 2-3 RT).
-        // JackBackend::process_cb explicitly pins the RT callback thread to Core 2;
-        // FutexWorker pins itself to Core 3.
-        olms::rt::pin_thread_to_core(0);
+    if (use_jack && !olms::rt::pin_thread_to_core(io_core)) {
+        std::fprintf(stderr, "WARN: could not pin main thread to core %d\n", io_core);
     }
 
     olms::graph::MixerEngine engine;
@@ -122,7 +156,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Lock pages AFTER engine.init() + ring pre-faulting and BEFORE jack_activate()
+    if (!vsc_path.empty()) {
+        if (!engine.open_vsc(vsc_path, true)) {
+            std::fprintf(stderr, "ERROR: failed to open VSC RF64 file at %s\n", vsc_path.c_str());
+            return 1;
+        }
+        engine.play_vsc();
+        engine.set_vsc_all(true);
+    }
+
     if (mlock_enabled && !olms::rt::lock_and_prefault_memory(true)) {
         std::fprintf(stderr, "WARN: mlockall failed (running without memory lock)\n");
     }
@@ -130,25 +172,27 @@ int main(int argc, char** argv) {
     olms::backend::BackendStats stats{};
     bool ok = false;
     if (use_jack) {
-        olms::backend::JackBackend jack(server_name, duration_sec);
+        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn);
         ok = jack.run(engine, g_stop, stats);
     } else {
         olms::backend::DummyBackend dummy(cfg.sample_rate, cfg.max_block, num_blocks);
         ok = dummy.run(engine, g_stop, stats);
     }
 
-    if (!record_path.empty()) {
-        engine.stop_recording();
-    }
+    const uint64_t td0 = g_stop_ts_ns.load(std::memory_order_acquire);
+    const uint64_t teardown_start = (td0 > 0) ? td0 : olms::rt::monotonic_ns();
+    if (!vsc_path.empty()) engine.close_vsc();
+    if (!record_path.empty()) engine.stop_recording();
     engine.stop_workers();
+    const double teardown_ms = static_cast<double>(olms::rt::monotonic_ns() - teardown_start) / 1e6;
 
     const auto wi = engine.worker_info();
     const char* cb_pol = (stats.cb_policy == SCHED_FIFO) ? "FF" : (stats.cb_policy == SCHED_RR ? "RR" : "TS");
     const char* wk_pol = (wi.policy == SCHED_FIFO) ? "FF" : (wi.policy == SCHED_RR ? "RR" : "TS");
 
     std::fprintf(stdout,
-                 "\n=== OLMS-ENGINE GATE 1 SUMMARY ===\n"
-                 "mode:                   %s (%s)\n"
+                 "\n=== OLMS-ENGINE GATE 2 SUMMARY ===\n"
+                 "mode:                   %s (%s, %s)\n"
                  "threads:                main=cpu%d jack_cb=cpu%d(%s:%d) worker=cpu%d(%s:%d) rf64_io=cpu%d\n"
                  "routing_logical_sends:  %zu\n"
                  "routing_matrix_entries: %zu\n"
@@ -162,9 +206,13 @@ int main(int argc, char** argv) {
                  "rss_mb:                 %.2f MB\n"
                  "rf64_frames_written:    %llu\n"
                  "rf64_dropped_blocks:    %llu\n"
+                 "vsc_underrun_blocks:    %llu\n"
+                 "scene_generation:       %llu\n"
+                 "teardown_ms:            %.2f ms\n"
                  "status:                 %s\n",
                  use_jack ? "jack" : "dummy",
                  dual_core ? "dual-core" : "single-thread",
+                 engine.mode() == olms::control::EngineMode::SHOW ? "SHOW" : "CONFIG",
                  sched_getcpu(),
                  stats.cb_core, cb_pol, stats.cb_prio,
                  wi.core, wk_pol, wi.prio,
@@ -187,20 +235,9 @@ int main(int argc, char** argv) {
                  stats.rss_mb,
                  static_cast<unsigned long long>(engine.recorder_frames_written()),
                  static_cast<unsigned long long>(engine.recorder_dropped_blocks()),
+                 static_cast<unsigned long long>(engine.vsc_underrun_blocks()),
+                 static_cast<unsigned long long>(engine.committed_scene_generation()),
+                 teardown_ms,
                  ok ? "OK" : "FAIL");
-
-    if (stats.spike_count > 0) {
-        std::fprintf(stdout, "--- Spikes > 500 us (first %u) ---\n", stats.spike_count);
-        for (uint32_t i = 0; i < stats.spike_count; ++i) {
-            const auto& sp = stats.spikes[i];
-            const long long d_blk = (i > 0) ? static_cast<long long>(sp.block_idx - stats.spikes[i - 1].block_idx) : 0;
-            const double d_ms = (i > 0) ? (static_cast<double>(sp.ts_ns - stats.spikes[i - 1].ts_ns) / 1e6) : 0.0;
-            std::fprintf(stdout, "  [%2u] blk=%llu dt=%.2f us (d_blk=%lld d_ms=%.2f)\n",
-                         i,
-                         static_cast<unsigned long long>(sp.block_idx),
-                         static_cast<double>(sp.dt_ns) / 1000.0,
-                         d_blk, d_ms);
-        }
-    }
     return ok ? 0 : 1;
 }

@@ -24,7 +24,9 @@
 
 namespace olms::backend {
 
-DummyBackend::DummyBackend(uint32_t sample_rate, uint32_t block_size, uint64_t num_blocks) noexcept
+DummyBackend::DummyBackend(uint32_t sample_rate,
+                           uint32_t block_size,
+                           uint64_t num_blocks) noexcept
     : sample_rate_(sample_rate), block_size_(block_size), num_blocks_(num_blocks) {}
 
 bool DummyBackend::run(graph::MixerEngine& engine,
@@ -34,31 +36,41 @@ bool DummyBackend::run(graph::MixerEngine& engine,
     constexpr float kTwoPi = 6.28318530717958647692f;
 
     std::vector<std::vector<float>> inputs(kCh, std::vector<float>(block_size_, 0.0f));
-    std::vector<const float*> in_ptrs(kCh, nullptr);
-    std::vector<float> out_l(block_size_, 0.0f);
-    std::vector<float> out_r(block_size_, 0.0f);
-    for (uint32_t ch = 0; ch < kCh; ++ch) {
-        in_ptrs[ch] = inputs[ch].data();
-    }
+    std::vector<float> media_a_l(block_size_, 0.0f);
+    std::vector<float> media_a_r(block_size_, 0.0f);
+    std::vector<float> media_b_l(block_size_, 0.0f);
+    std::vector<float> media_b_r(block_size_, 0.0f);
+    std::vector<float> tb_in(block_size_, 0.0f);
 
-    // Warm-up (populate caches & branch predictors)
-    for (uint32_t b = 0; b < 64; ++b) {
-        engine.process_block(in_ptrs.data(), out_l.data(), out_r.data(), block_size_);
-    }
+    std::vector<float> master_l(block_size_, 0.0f);
+    std::vector<float> master_r(block_size_, 0.0f);
+    std::vector<float> mon_l(block_size_, 0.0f);
+    std::vector<float> mon_r(block_size_, 0.0f);
+    std::vector<std::vector<float>> aux_out(16, std::vector<float>(block_size_, 0.0f));
+    std::vector<std::vector<float>> mtx_out(16, std::vector<float>(block_size_, 0.0f));
+
+    ProcessBuffers bufs{};
+    for (uint32_t ch = 0; ch < kCh; ++ch) bufs.ch_in[ch] = inputs[ch].data();
+    bufs.media_a_in[0] = media_a_l.data();
+    bufs.media_a_in[1] = media_a_r.data();
+    bufs.media_b_in[0] = media_b_l.data();
+    bufs.media_b_in[1] = media_b_r.data();
+    bufs.talkback_in = tb_in.data();
+    bufs.master_out[0] = master_l.data();
+    bufs.master_out[1] = master_r.data();
+    bufs.monitor_out[0] = mon_l.data();
+    bufs.monitor_out[1] = mon_r.data();
+    for (uint32_t a = 0; a < 16; ++a) bufs.aux_out[a] = aux_out[a].data();
+    for (uint32_t m = 0; m < 16; ++m) bufs.matrix_out[m] = mtx_out[m].data();
 
     std::vector<double> times_us;
-    times_us.reserve(static_cast<size_t>(num_blocks_));
-
+    if (num_blocks_ > 0) times_us.reserve(num_blocks_);
     double sum_us = 0.0;
-    double min_us = 1e12;
+    double min_us = 1e18;
     double max_us = 0.0;
     uint64_t done = 0;
 
-    for (uint64_t b = 0; b < num_blocks_; ++b) {
-        if (stop_flag.load(std::memory_order_relaxed)) {
-            break;
-        }
-        // Feed non-trivial harmonic audio across all 48 channels to prevent zero-skipping shortcuts
+    for (uint64_t b = 0; (num_blocks_ == 0 || b < num_blocks_) && !stop_flag.load(std::memory_order_relaxed); ++b) {
         for (uint32_t ch = 0; ch < kCh; ++ch) {
             const float freq = 110.0f + static_cast<float>(ch) * 37.5f;
             const float inc = kTwoPi * freq / static_cast<float>(sample_rate_);
@@ -69,15 +81,27 @@ bool DummyBackend::run(graph::MixerEngine& engine,
         }
 
         const uint64_t t0 = rt::monotonic_ns();
-        engine.process_block(in_ptrs.data(), out_l.data(), out_r.data(), block_size_);
+        engine.process_block(bufs, block_size_);
         const uint64_t t1 = rt::monotonic_ns();
 
         const double dt_us = static_cast<double>(t1 - t0) / 1000.0;
-        times_us.push_back(dt_us);
+        if (num_blocks_ > 0) times_us.push_back(dt_us);
         sum_us += dt_us;
         if (dt_us < min_us) min_us = dt_us;
         if (dt_us > max_us) max_us = dt_us;
         ++done;
+
+        // Pace indefinite dummy runs (used for SIGTERM teardown tests)
+        if (num_blocks_ == 0) {
+            ::usleep(1333);
+        }
+    }
+
+    if (stop_flag.load(std::memory_order_relaxed)) {
+        engine.request_graceful_mute();
+        for (int k = 0; k < 10; ++k) {
+            engine.process_block(bufs, block_size_);
+        }
     }
 
     out_stats.blocks_processed = done;

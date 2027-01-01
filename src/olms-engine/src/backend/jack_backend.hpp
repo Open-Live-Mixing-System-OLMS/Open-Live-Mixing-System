@@ -19,18 +19,22 @@
 
 #include "backend/audio_backend.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <string>
+
 #include <jack/jack.h>
 #include <sys/resource.h>
 
 namespace olms::backend {
 
-// Primary JACK2 AudioBackend.
-// Client name ("olms-engine") MUST differ from JACK server name ("olms"),
-// and always opens with JackNoStartServer.
+// Primary JACK2 AudioBackend exposing full canonical OLMS 48ch/48bus + Media A/B
+// + TalkBack + Monitor/Solo ports. Client name is always "olms-engine" (distinct
+// from JACK server name "olms") with JackNoStartServer.
 class JackBackend final : public AudioBackend {
 public:
-    JackBackend(std::string server_name, uint32_t duration_sec) noexcept;
+    JackBackend(std::string server_name, uint32_t duration_sec,
+                bool scene_churn = false) noexcept;
     ~JackBackend() override;
 
     bool run(graph::MixerEngine& engine,
@@ -43,24 +47,34 @@ private:
     static void shutdown_cb(void* arg) noexcept;
 
     std::string server_name_;
-    uint32_t duration_sec_;
+    uint32_t duration_sec_{60};
+    bool scene_churn_{false};
+
     jack_client_t* client_{nullptr};
     graph::MixerEngine* engine_{nullptr};
+
+    // Input ports: 48ch + Media A L/R + Media B L/R + TalkBack
     jack_port_t* in_ports_[48]{};
-    jack_port_t* out_l_{nullptr};
-    jack_port_t* out_r_{nullptr};
+    jack_port_t* media_a_in_[2]{};
+    jack_port_t* media_b_in_[2]{};
+    jack_port_t* talkback_in_{nullptr};
+
+    // Output ports: Master L/R + Monitor L/R + Aux 1..16 + Matrix 1..8 L/R
+    jack_port_t* master_out_[2]{};
+    jack_port_t* monitor_out_[2]{};
+    jack_port_t* aux_out_[16]{};
+    jack_port_t* matrix_out_[16]{};
 
     alignas(64) std::atomic<uint64_t> blocks_{0};
     alignas(64) std::atomic<uint64_t> xruns_{0};
-    alignas(64) std::atomic<bool> server_gone_{false};
     alignas(64) std::atomic<uint64_t> sum_ns_{0};
     alignas(64) std::atomic<uint64_t> min_ns_{UINT64_MAX};
     alignas(64) std::atomic<uint64_t> max_ns_{0};
-    alignas(64) std::atomic<uint64_t> hist_[7]{};
+    std::atomic<uint64_t> hist_[7]{};
     SpikeSample spikes_[16]{};
-    alignas(64) std::atomic<uint32_t> spike_count_{0};
+    std::atomic<uint32_t> spike_count_{0};
 
-    // One-shot lifecycle state (getrusage called strictly twice: warm-up end + final block)
+    alignas(64) std::atomic<bool> server_gone_{false};
     alignas(64) std::atomic<bool> first_rt_init_{false};
     alignas(64) std::atomic<bool> armed_{false};
     alignas(64) std::atomic<bool> capture_start_ru_{false};

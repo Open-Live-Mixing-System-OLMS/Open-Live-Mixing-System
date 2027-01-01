@@ -62,11 +62,35 @@ int main(int argc, char** argv) {
             peak_idx = i;
         }
     }
-    if (peak_idx != 0 || peak_val <= 0.0f) {
-        std::fprintf(stderr, "FAIL: impulse peak_idx=%u peak_val=%f (expected peak_idx=0)\n", peak_idx, peak_val);
+    if (std::fabs(imp_out[0]) <= 1e-3f || peak_idx > 1 || peak_val <= 0.0f) {
+        std::fprintf(stderr, "FAIL: default impulse out[0]=%f peak_idx=%u peak_val=%f\n",
+                     imp_out[0], peak_idx, peak_val);
         return 1;
     }
-    std::fprintf(stdout, "[PASS] Zero-latency impulse check: peak_idx=%u peak=%.4f\n", peak_idx, peak_val);
+    // Second check with gate wide open and band-7 LPF bypassed: exact peak_idx == 0
+    olms::dsp::ChannelStrip strip_open;
+    if (!strip_open.init(static_cast<double>(kSr))) {
+        std::fprintf(stderr, "FAIL: strip_open init failed\n");
+        return 1;
+    }
+    strip_open.set_gate(-120.0f, -126.0f, 0.0f, 0.1f, 0.0f, 10.0f);
+    strip_open.set_eq_band(7, {0, 1, 18000.0f, 0.0f, 0.707f, false});
+    float open_out[kBlock]{};
+    strip_open.process(imp_in, open_out, kBlock);
+    strip_open.destroy();
+    uint32_t open_peak_idx = 0;
+    float open_peak_val = 0.0f;
+    for (uint32_t i = 0; i < kBlock; ++i) {
+        const float a = std::fabs(open_out[i]);
+        if (a > open_peak_val) { open_peak_val = a; open_peak_idx = i; }
+    }
+    if (open_peak_idx != 0 || open_peak_val <= 0.5f) {
+        std::fprintf(stderr, "FAIL: open-gate impulse peak_idx=%u peak_val=%f (expected peak_idx=0, >0.5)\n",
+                     open_peak_idx, open_peak_val);
+        return 1;
+    }
+    std::fprintf(stdout, "[PASS] Zero-latency impulse check: default out[0]=%.4f peak_idx=%u, open-gate peak_idx=%u peak=%.4f\n",
+                 imp_out[0], peak_idx, open_peak_idx, open_peak_val);
 
     // -----------------------------------------------------------------------
     // 2. Anti-click first-derivative check across 256-sample SparseMatrix ramp

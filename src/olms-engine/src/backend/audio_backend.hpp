@@ -26,6 +26,18 @@ class MixerEngine;
 
 namespace olms::backend {
 
+struct ProcessBuffers {
+    const float* ch_in[48]{};
+    const float* media_a_in[2]{};
+    const float* media_b_in[2]{};
+    const float* talkback_in{nullptr};
+
+    float* master_out[2]{};
+    float* monitor_out[2]{};
+    float* aux_out[16]{};
+    float* matrix_out[16]{}; // 8 stereo L/R pairs: [2*m], [2*m+1]
+};
+
 struct SpikeSample {
     uint64_t block_idx{0};
     uint64_t dt_ns{0};
@@ -62,7 +74,7 @@ struct BackendStats {
     long rt_nivcsw{0};
 };
 
-// Abstract AudioBackend interface (JACK2 primary in Gate 1; DummyBackend for CI).
+// Abstract AudioBackend interface (JACK2 primary; DummyBackend for CI).
 class AudioBackend {
 public:
     virtual ~AudioBackend() = default;

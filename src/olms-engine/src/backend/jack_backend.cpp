@@ -40,8 +40,11 @@ inline size_t hist_bucket(uint64_t dt_ns) noexcept {
 
 } // namespace
 
-JackBackend::JackBackend(std::string server_name, uint32_t duration_sec) noexcept
-    : server_name_(std::move(server_name)), duration_sec_(duration_sec) {}
+JackBackend::JackBackend(std::string server_name, uint32_t duration_sec,
+                         bool scene_churn) noexcept
+    : server_name_(std::move(server_name)),
+      duration_sec_(duration_sec),
+      scene_churn_(scene_churn) {}
 
 JackBackend::~JackBackend() {
     if (client_) {
@@ -50,81 +53,9 @@ JackBackend::~JackBackend() {
     }
 }
 
-int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
-    auto* self = static_cast<JackBackend*>(arg);
-    if (!self->first_rt_init_.load(std::memory_order_relaxed)) {
-        // Explicitly pin JACK RT callback thread to Core 2 (shielded from Core 0 I/O and Core 1 IRQs)
-        rt::pin_thread_to_core(2);
-        rt::enable_ftz_daz();
-        rt::prefault_stack_64kb();
-
-        int policy = 0;
-        sched_param sp{};
-        pthread_getschedparam(pthread_self(), &policy, &sp);
-        self->cb_core_.store(sched_getcpu(), std::memory_order_release);
-        self->cb_policy_.store(policy, std::memory_order_release);
-        self->cb_prio_.store(sp.sched_priority, std::memory_order_release);
-        self->first_rt_init_.store(true, std::memory_order_release);
-    }
-
-    // One-shot start snapshot after 250 ms warm-up (zero syscalls in steady-state)
-    if (self->capture_start_ru_.load(std::memory_order_acquire)) {
-        getrusage(RUSAGE_THREAD, &self->ru_start_);
-        self->capture_start_ru_.store(false, std::memory_order_release);
-        self->armed_.store(true, std::memory_order_release);
-    }
-
-    const float* in_ptrs[48]{};
-    for (uint32_t ch = 0; ch < 48; ++ch) {
-        in_ptrs[ch] = static_cast<const float*>(jack_port_get_buffer(self->in_ports_[ch], nframes));
-    }
-    auto* out_l = static_cast<float*>(jack_port_get_buffer(self->out_l_, nframes));
-    auto* out_r = static_cast<float*>(jack_port_get_buffer(self->out_r_, nframes));
-
-    const uint64_t t0 = rt::monotonic_ns();
-    self->engine_->process_block(in_ptrs, out_l, out_r, nframes);
-    const uint64_t dt = rt::monotonic_ns() - t0;
-
-    if (self->armed_.load(std::memory_order_relaxed) &&
-        !self->end_ru_done_.load(std::memory_order_relaxed)) {
-        const uint64_t blk_num = self->blocks_.fetch_add(1, std::memory_order_relaxed);
-        self->sum_ns_.fetch_add(dt, std::memory_order_relaxed);
-        self->hist_[hist_bucket(dt)].fetch_add(1, std::memory_order_relaxed);
-
-        if (dt > 500000ULL) {
-            const uint32_t idx = self->spike_count_.load(std::memory_order_relaxed);
-            if (idx < 16u) {
-                const uint32_t slot = self->spike_count_.fetch_add(1, std::memory_order_relaxed);
-                if (slot < 16u) {
-                    self->spikes_[slot] = {blk_num, dt, t0};
-                }
-            }
-        }
-
-        uint64_t cur_min = self->min_ns_.load(std::memory_order_relaxed);
-        if (dt < cur_min) {
-            self->min_ns_.store(dt, std::memory_order_relaxed);
-        }
-        uint64_t cur_max = self->max_ns_.load(std::memory_order_relaxed);
-        if (dt > cur_max) {
-            self->max_ns_.store(dt, std::memory_order_relaxed);
-        }
-    }
-
-    // One-shot final snapshot right before jack_deactivate
-    if (self->capture_end_ru_.load(std::memory_order_acquire) &&
-        !self->end_ru_done_.load(std::memory_order_relaxed)) {
-        getrusage(RUSAGE_THREAD, &self->ru_end_);
-        self->end_ru_done_.store(true, std::memory_order_release);
-    }
-
-    return 0;
-}
-
 int JackBackend::xrun_cb(void* arg) noexcept {
     auto* self = static_cast<JackBackend*>(arg);
-    if (self->armed_.load(std::memory_order_relaxed) &&
-        !self->end_ru_done_.load(std::memory_order_relaxed)) {
+    if (self->armed_.load(std::memory_order_relaxed)) {
         self->xruns_.fetch_add(1, std::memory_order_relaxed);
     }
     return 0;
@@ -135,12 +66,85 @@ void JackBackend::shutdown_cb(void* arg) noexcept {
     self->server_gone_.store(true, std::memory_order_release);
 }
 
+int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
+    auto* self = static_cast<JackBackend*>(arg);
+    if (!self->first_rt_init_.load(std::memory_order_relaxed)) {
+        rt::enable_ftz_daz();
+        rt::prefault_stack_64kb();
+        self->cb_core_.store(sched_getcpu(), std::memory_order_relaxed);
+        int policy = 0;
+        sched_param sp{};
+        if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) {
+            self->cb_policy_.store(policy, std::memory_order_relaxed);
+            self->cb_prio_.store(sp.sched_priority, std::memory_order_relaxed);
+        }
+        self->first_rt_init_.store(true, std::memory_order_release);
+    }
+
+    if (self->capture_start_ru_.exchange(false, std::memory_order_acq_rel)) {
+        getrusage(RUSAGE_THREAD, &self->ru_start_);
+        self->armed_.store(true, std::memory_order_release);
+    }
+
+    ProcessBuffers bufs{};
+    for (uint32_t ch = 0; ch < 48; ++ch) {
+        bufs.ch_in[ch] = static_cast<const float*>(jack_port_get_buffer(self->in_ports_[ch], nframes));
+    }
+    bufs.media_a_in[0] = static_cast<const float*>(jack_port_get_buffer(self->media_a_in_[0], nframes));
+    bufs.media_a_in[1] = static_cast<const float*>(jack_port_get_buffer(self->media_a_in_[1], nframes));
+    bufs.media_b_in[0] = static_cast<const float*>(jack_port_get_buffer(self->media_b_in_[0], nframes));
+    bufs.media_b_in[1] = static_cast<const float*>(jack_port_get_buffer(self->media_b_in_[1], nframes));
+    bufs.talkback_in   = static_cast<const float*>(jack_port_get_buffer(self->talkback_in_, nframes));
+
+    bufs.master_out[0]  = static_cast<float*>(jack_port_get_buffer(self->master_out_[0], nframes));
+    bufs.master_out[1]  = static_cast<float*>(jack_port_get_buffer(self->master_out_[1], nframes));
+    bufs.monitor_out[0] = static_cast<float*>(jack_port_get_buffer(self->monitor_out_[0], nframes));
+    bufs.monitor_out[1] = static_cast<float*>(jack_port_get_buffer(self->monitor_out_[1], nframes));
+    for (uint32_t a = 0; a < 16; ++a) {
+        bufs.aux_out[a] = static_cast<float*>(jack_port_get_buffer(self->aux_out_[a], nframes));
+    }
+    for (uint32_t m = 0; m < 16; ++m) {
+        bufs.matrix_out[m] = static_cast<float*>(jack_port_get_buffer(self->matrix_out_[m], nframes));
+    }
+
+    const uint64_t t0 = rt::monotonic_ns();
+    self->engine_->process_block(bufs, nframes);
+    const uint64_t t1 = rt::monotonic_ns();
+
+    if (self->armed_.load(std::memory_order_relaxed)) {
+        const uint64_t dt = t1 - t0;
+        const uint64_t idx = self->blocks_.fetch_add(1, std::memory_order_relaxed);
+        self->sum_ns_.fetch_add(dt, std::memory_order_relaxed);
+        uint64_t cur_min = self->min_ns_.load(std::memory_order_relaxed);
+        while (dt < cur_min && !self->min_ns_.compare_exchange_weak(cur_min, dt, std::memory_order_relaxed)) {}
+        uint64_t cur_max = self->max_ns_.load(std::memory_order_relaxed);
+        while (dt > cur_max && !self->max_ns_.compare_exchange_weak(cur_max, dt, std::memory_order_relaxed)) {}
+        self->hist_[hist_bucket(dt)].fetch_add(1, std::memory_order_relaxed);
+
+        if (dt >= 500000ULL) {
+            const uint32_t si = self->spike_count_.fetch_add(1, std::memory_order_relaxed);
+            if (si < 16u) {
+                self->spikes_[si] = {idx, dt, t1};
+            }
+        }
+    }
+
+    if (self->capture_end_ru_.exchange(false, std::memory_order_acq_rel)) {
+        getrusage(RUSAGE_THREAD, &self->ru_end_);
+        self->armed_.store(false, std::memory_order_release);
+        self->end_ru_done_.store(true, std::memory_order_release);
+    }
+    return 0;
+}
+
 bool JackBackend::run(graph::MixerEngine& engine,
                       const std::atomic<bool>& stop_flag,
                       BackendStats& out_stats) noexcept {
     engine_ = &engine;
+    server_gone_.store(false, std::memory_order_relaxed);
+
     jack_status_t status = static_cast<jack_status_t>(0);
-    const auto opts = static_cast<jack_options_t>(JackServerName | JackNoStartServer);
+    const jack_options_t opts = static_cast<jack_options_t>(JackNoStartServer | JackServerName);
     client_ = jack_client_open("olms-engine", opts, &status, server_name_.c_str());
     if (!client_) {
         std::fprintf(stderr, "ERROR: jack_client_open('olms-engine', server='%s') failed (status=0x%x)\n",
@@ -154,20 +158,50 @@ bool JackBackend::run(graph::MixerEngine& engine,
     std::fprintf(stdout, "JACK connected: server=%s sr=%u buffer=%u client_rt_prio=%d\n",
                  server_name_.c_str(), sr, bs, jack_rt_prio);
 
+    auto reg = [&](const char* name, unsigned long flags) noexcept -> jack_port_t* {
+        jack_port_t* p = jack_port_register(client_, name, JACK_DEFAULT_AUDIO_TYPE, flags, 0);
+        if (!p) {
+            std::fprintf(stderr, "ERROR: failed registering JACK port %s\n", name);
+        }
+        return p;
+    };
+
     for (uint32_t ch = 0; ch < 48; ++ch) {
         char name[16];
         std::snprintf(name, sizeof(name), "ch_%02u", ch + 1);
-        in_ports_[ch] = jack_port_register(client_, name, JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
-        if (!in_ports_[ch]) {
-            std::fprintf(stderr, "ERROR: failed registering JACK input port %s\n", name);
-            return false;
-        }
+        in_ports_[ch] = reg(name, JackPortIsInput);
+        if (!in_ports_[ch]) return false;
     }
-    out_l_ = jack_port_register(client_, "master_L", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
-    out_r_ = jack_port_register(client_, "master_R", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
-    if (!out_l_ || !out_r_) {
-        std::fprintf(stderr, "ERROR: failed registering JACK output ports\n");
+    media_a_in_[0] = reg("media_a_in_L", JackPortIsInput);
+    media_a_in_[1] = reg("media_a_in_R", JackPortIsInput);
+    media_b_in_[0] = reg("media_b_in_L", JackPortIsInput);
+    media_b_in_[1] = reg("media_b_in_R", JackPortIsInput);
+    talkback_in_   = reg("talkback_in",  JackPortIsInput);
+    if (!media_a_in_[0] || !media_a_in_[1] || !media_b_in_[0] || !media_b_in_[1] || !talkback_in_) {
         return false;
+    }
+
+    master_out_[0]  = reg("master_L",  JackPortIsOutput);
+    master_out_[1]  = reg("master_R",  JackPortIsOutput);
+    monitor_out_[0] = reg("monitor_L", JackPortIsOutput);
+    monitor_out_[1] = reg("monitor_R", JackPortIsOutput);
+    if (!master_out_[0] || !master_out_[1] || !monitor_out_[0] || !monitor_out_[1]) {
+        return false;
+    }
+    for (uint32_t a = 0; a < 16; ++a) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "aux_%02u", a + 1);
+        aux_out_[a] = reg(name, JackPortIsOutput);
+        if (!aux_out_[a]) return false;
+    }
+    for (uint32_t m = 0; m < 8; ++m) {
+        char name_l[20];
+        char name_r[20];
+        std::snprintf(name_l, sizeof(name_l), "matrix_%02u_L", m + 1);
+        std::snprintf(name_r, sizeof(name_r), "matrix_%02u_R", m + 1);
+        matrix_out_[m * 2] = reg(name_l, JackPortIsOutput);
+        matrix_out_[m * 2 + 1] = reg(name_r, JackPortIsOutput);
+        if (!matrix_out_[m * 2] || !matrix_out_[m * 2 + 1]) return false;
     }
 
     jack_set_process_callback(client_, &JackBackend::process_cb, this);
@@ -186,9 +220,7 @@ bool JackBackend::run(graph::MixerEngine& engine,
     sum_ns_.store(0, std::memory_order_relaxed);
     min_ns_.store(UINT64_MAX, std::memory_order_relaxed);
     max_ns_.store(0, std::memory_order_relaxed);
-    for (int i = 0; i < 7; ++i) {
-        hist_[i].store(0, std::memory_order_relaxed);
-    }
+    for (int i = 0; i < 7; ++i) hist_[i].store(0, std::memory_order_relaxed);
     spike_count_.store(0, std::memory_order_relaxed);
     capture_start_ru_.store(true, std::memory_order_release);
 
@@ -196,24 +228,47 @@ bool JackBackend::run(graph::MixerEngine& engine,
     double cpu_sum = 0.0;
     double cpu_max = 0.0;
     uint64_t cpu_samples = 0;
+    uint64_t last_cpu_ns = rt::monotonic_ns();
+    uint64_t last_churn_ns = last_cpu_ns;
+    bool churn_toggle = false;
 
+    // 20 ms poll interval guarantees prompt SIGTERM response (< 50 ms)
     while (!stop_flag.load(std::memory_order_relaxed) &&
            !server_gone_.load(std::memory_order_acquire) &&
            (duration_sec_ == 0 || rt::monotonic_ns() < end_ns)) {
-        ::usleep(500000);
-        if (armed_.load(std::memory_order_acquire)) {
+        ::usleep(20000);
+        const uint64_t now_ns = rt::monotonic_ns();
+        if (armed_.load(std::memory_order_acquire) && now_ns - last_cpu_ns >= 500000000ULL) {
             const double cpu = static_cast<double>(jack_cpu_load(client_));
             cpu_sum += cpu;
             if (cpu > cpu_max) cpu_max = cpu;
             ++cpu_samples;
+            last_cpu_ns = now_ns;
+        }
+        if (scene_churn_ && now_ns - last_churn_ns >= 2000000000ULL) {
+            auto& sc = engine.stage_scene();
+            churn_toggle = !churn_toggle;
+            sc.vca[0].gain = churn_toggle ? 0.8f : 1.0f;
+            sc.active_mute_groups = churn_toggle ? 0x0001u : 0x0000u;
+            sc.ch[0].vca_mask = 0x0001u;
+            sc.ch[1].mg_mask = 0x0001u;
+            sc.ramp_samples = 320;
+            engine.commit_scene(true);
+            last_churn_ns = now_ns;
         }
     }
 
-    // Trigger final one-shot rusage capture inside RT thread (wait up to 100 ms)
+    // Trigger final one-shot rusage capture inside RT thread before graceful mute
     capture_end_ru_.store(true, std::memory_order_release);
     for (int tries = 0; tries < 50 && !end_ru_done_.load(std::memory_order_acquire); ++tries) {
         if (server_gone_.load(std::memory_order_acquire)) break;
         ::usleep(2000);
+    }
+
+    // Graceful click-free 5 ms fade to exact digital silence before JACK deactivate
+    if (!server_gone_.load(std::memory_order_acquire)) {
+        engine.request_graceful_mute();
+        ::usleep(18000); // > 13.3 ms (10+ blocks @ 64 frames / 48 kHz)
     }
 
     jack_deactivate(client_);
@@ -231,14 +286,11 @@ bool JackBackend::run(graph::MixerEngine& engine,
     out_stats.jack_cpu_load_max = cpu_max;
     out_stats.rss_mb = rt::read_rss_mb();
 
-    for (int i = 0; i < 7; ++i) {
-        out_stats.hist[i] = hist_[i].load(std::memory_order_relaxed);
-    }
+    for (int i = 0; i < 7; ++i) out_stats.hist[i] = hist_[i].load(std::memory_order_relaxed);
     const uint32_t sc = spike_count_.load(std::memory_order_relaxed);
     out_stats.spike_count = (sc < 16u) ? sc : 16u;
-    for (uint32_t i = 0; i < out_stats.spike_count; ++i) {
-        out_stats.spikes[i] = spikes_[i];
-    }
+    for (uint32_t i = 0; i < out_stats.spike_count; ++i) out_stats.spikes[i] = spikes_[i];
+
     out_stats.cb_core = cb_core_.load(std::memory_order_acquire);
     out_stats.cb_policy = cb_policy_.load(std::memory_order_acquire);
     out_stats.cb_prio = cb_prio_.load(std::memory_order_acquire);

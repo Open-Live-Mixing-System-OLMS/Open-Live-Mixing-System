@@ -23,12 +23,53 @@
 
 namespace olms::matrix {
 
+// Canonical 48ch/48bus source index layout (151 sources):
+//   [0..47]    : Ch 1..48 post-fader mono
+//   [48..95]   : Ch 1..48 pre-fader mono
+//   [96..97]   : Media A L/R (post-strip)
+//   [98..99]   : Media B L/R (post-strip)
+//   [100]      : TalkBack mono (post-strip)
+//   [101..132] : Group 1..16 L/R (post-bus)
+//   [133..148] : FX 1..8 L/R return
+//   [149..150] : Main Mix L/R (post-bus)
+//
+// Canonical destination index layout (82 destinations):
+//   [0..15]    : Aux 1..16 mono (Stage 2)
+//   [16..47]   : Group 1..16 L/R (Stage 2)
+//   [48..63]   : FX 1..8 L/R send (Stage 2)
+//   [64..79]   : Matrix 1..8 L/R (Stage 3, after Main Mix!)
+//   [80..81]   : Main Mix L/R (Stage 3)
+namespace layout {
+constexpr uint32_t kSrcChPostBase   = 0;    // 48
+constexpr uint32_t kSrcChPreBase    = 48;   // 48
+constexpr uint32_t kSrcMediaAL      = 96;
+constexpr uint32_t kSrcMediaAR      = 97;
+constexpr uint32_t kSrcMediaBL      = 98;
+constexpr uint32_t kSrcMediaBR      = 99;
+constexpr uint32_t kSrcTalkback     = 100;
+constexpr uint32_t kSrcGroupBase    = 101;  // 32
+constexpr uint32_t kSrcFxBase       = 133;  // 16
+constexpr uint32_t kSrcMainL        = 149;
+constexpr uint32_t kSrcMainR        = 150;
+constexpr uint32_t kNumSrc          = 151;
+
+constexpr uint32_t kDstAuxBase      = 0;    // 16
+constexpr uint32_t kDstGroupBase    = 16;   // 32
+constexpr uint32_t kDstFxBase       = 48;   // 16
+constexpr uint32_t kDstMatrixBase   = 64;   // 16
+constexpr uint32_t kDstMainL        = 80;
+constexpr uint32_t kDstMainR        = 81;
+constexpr uint32_t kNumDst          = 82;
+} // namespace layout
+
 // Output-pull sparse ramped summing matrix powered by Google Highway runtime SIMD dispatch.
 // Entries are stored in CSR order grouped by destination buffer (zero write contention
-// across worker threads).
+// across worker threads). Structural isolation invariants (TalkBack/Media/Aux/Matrix)
+// are enforced strictly inside is_route_allowed() and init().
 class SparseMatrix {
 public:
-    static constexpr uint32_t kDefaultRampSamples = 256;
+    static constexpr uint32_t kDefaultRampSamples = 240; // 5 ms @ 48 kHz
+    static constexpr uint32_t kInvalidIndex = 0xFFFFFFFFu;
 
     struct SendSpec {
         uint32_t src_idx;
@@ -36,8 +77,16 @@ public:
         float gain;
     };
 
+    // Enforces hard-coded console isolation rules:
+    //   - TalkBack may ONLY feed Aux and Matrix (never Group, FX, Main Mix)
+    //   - Media A/B may ONLY feed Aux, Matrix, Main Mix (never Group or FX)
+    //   - Aux & Matrix are absent from sources (never feed Main Mix or Master)
+    static bool is_route_allowed(uint32_t src_idx, uint32_t dst_idx) noexcept;
+
     // Initializes CSR storage and pre-faults all arrays (strictly off-RT).
-    void init(uint32_t num_dst, const std::vector<SendSpec>& specs) noexcept;
+    // Forbidden routes are silently dropped to guarantee structural isolation.
+    void init(uint32_t num_dst, const std::vector<SendSpec>& specs,
+              bool enforce_isolation = true) noexcept;
 
     // Pulls active sends into destination buffers [dst_begin, dst_end).
     // Strictly zero-allocation RT path.
@@ -47,24 +96,28 @@ public:
                     uint32_t dst_end,
                     uint32_t nframes) noexcept;
 
-    // Arms a click-free linear gain ramp for a single send index.
+    // Arms a click-free linear gain ramp for a single CSR send index (RT-safe).
     void set_send_target(size_t send_idx, float target_gain, uint32_t ramp_samples) noexcept;
+
+    // Off-RT convenience: finds CSR index for (src, dst) or kInvalidIndex if absent.
+    uint32_t find_send_index(uint32_t src_idx, uint32_t dst_idx) const noexcept;
+
+    // Arms a send target by (src, dst) if present and allowed.
+    bool set_send_target_by_route(uint32_t src_idx, uint32_t dst_idx,
+                                  float target_gain, uint32_t ramp_samples) noexcept;
+
+    // Copies current gains into out_buf (size >= send_count()).
+    void export_target_gains(float* out_buf, size_t max_count) const noexcept;
+
+    // Applies an entire target gain table atomically at block boundary (RT-safe).
+    void apply_target_gains(const float* gains, size_t count, uint32_t ramp_samples) noexcept;
 
     size_t send_count() const noexcept { return src_idx_.size(); }
     uint32_t dst_count() const noexcept { return num_dst_; }
+    uint32_t dst_offset(uint32_t d) const noexcept { return (d <= num_dst_) ? dst_offsets_[d] : 0; }
 
-    // Canonical 48ch/48bus routing (1,312 logical sends / >= 2,016 float ops per sample).
-    // Layout of dst indices:
-    //   [0..15]  : Aux 1..16 (mono)
-    //   [16..47] : Group 1..16 (stereo L/R pairs: 16 + 2*g, 16 + 2*g + 1)
-    //   [48..63] : FX 1..8 (stereo L/R pairs: 48 + 2*f, 48 + 2*f + 1)
-    //   [64..79] : Matrix 1..8 (stereo L/R pairs: 64 + 2*m, 64 + 2*m + 1)
-    //   [80..81] : Main Mix L/R
-    // Layout of src indices:
-    //   [0..47]  : Post-strip mono channels 1..48
-    //   [48..79] : Post-bus Group 1..16 L/R (not used in Stage 1->2 pull for Ch)
-    //   [80..95] : Post-FX 1..8 L/R
-    //   [96..97] : Main Mix L/R
+    // Canonical 48ch/48bus + Media A/B + TalkBack + Main Mix -> Matrix routing.
+    // Guarantees all 1,312 canonical logical sends + zero forbidden routes.
     static std::vector<SendSpec> build_canonical_48x48_routing(size_t* out_logical_sends = nullptr);
 
 private:

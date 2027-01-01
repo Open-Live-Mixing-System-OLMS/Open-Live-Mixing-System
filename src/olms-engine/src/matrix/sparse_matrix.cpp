@@ -16,7 +16,6 @@
 
 #include "matrix/sparse_matrix.hpp"
 
-#include <algorithm>
 #include <cstring>
 
 #undef HWY_TARGET_INCLUDE
@@ -56,14 +55,70 @@ namespace olms::matrix {
 
 HWY_EXPORT(MacConstKernel);
 
-void SparseMatrix::init(uint32_t num_dst, const std::vector<SendSpec>& specs) noexcept {
+bool SparseMatrix::is_route_allowed(uint32_t src_idx, uint32_t dst_idx) noexcept {
+    using namespace layout;
+    if (src_idx >= kNumSrc || dst_idx >= kNumDst) {
+        return false;
+    }
+
+    const bool dst_is_aux = (dst_idx >= kDstAuxBase && dst_idx < kDstGroupBase);
+    const bool dst_is_grp = (dst_idx >= kDstGroupBase && dst_idx < kDstFxBase);
+    const bool dst_is_fx  = (dst_idx >= kDstFxBase && dst_idx < kDstMatrixBase);
+    const bool dst_is_mtx = (dst_idx >= kDstMatrixBase && dst_idx < kDstMainL);
+    const bool dst_is_main = (dst_idx == kDstMainL || dst_idx == kDstMainR);
+
+    // TalkBack: ONLY Aux and Matrix (hard isolation from Main Mix, Group, FX)
+    if (src_idx == kSrcTalkback) {
+        return dst_is_aux || dst_is_mtx;
+    }
+
+    // Media A/B: ONLY Aux, Matrix, Main Mix (strictly excluded from FX and Group)
+    if (src_idx >= kSrcMediaAL && src_idx <= kSrcMediaBR) {
+        return dst_is_aux || dst_is_mtx || dst_is_main;
+    }
+
+    // Pre-fader channel taps: Aux only (avoid duplicate paths into Grp/FX/Main)
+    if (src_idx >= kSrcChPreBase && src_idx < kSrcMediaAL) {
+        return dst_is_aux;
+    }
+
+    // Main Mix feeds Matrix only (zero feedback loop)
+    if (src_idx == kSrcMainL || src_idx == kSrcMainR) {
+        return dst_is_mtx;
+    }
+
+    // FX returns feed Main Mix and Matrix only (no FX->FX feedback)
+    if (src_idx >= kSrcFxBase && src_idx < kSrcMainL) {
+        return dst_is_main || dst_is_mtx;
+    }
+
+    // Groups feed Main Mix and Matrix only
+    if (src_idx >= kSrcGroupBase && src_idx < kSrcFxBase) {
+        return dst_is_main || dst_is_mtx;
+    }
+
+    // Post-fader channels may feed Aux, Group, FX, Main Mix (not Matrix directly)
+    if (src_idx < kSrcChPreBase) {
+        return dst_is_aux || dst_is_grp || dst_is_fx || dst_is_main;
+    }
+
+    return false;
+}
+
+void SparseMatrix::init(uint32_t num_dst,
+                        const std::vector<SendSpec>& specs,
+                        bool enforce_isolation) noexcept {
     num_dst_ = num_dst;
     dst_offsets_.assign(num_dst + 1, 0);
 
     for (const auto& s : specs) {
-        if (s.dst_idx < num_dst) {
-            dst_offsets_[s.dst_idx + 1]++;
+        if (s.dst_idx >= num_dst) {
+            continue;
         }
+        if (enforce_isolation && !is_route_allowed(s.src_idx, s.dst_idx)) {
+            continue;
+        }
+        dst_offsets_[s.dst_idx + 1]++;
     }
     for (uint32_t d = 0; d < num_dst; ++d) {
         dst_offsets_[d + 1] += dst_offsets_[d];
@@ -79,6 +134,9 @@ void SparseMatrix::init(uint32_t num_dst, const std::vector<SendSpec>& specs) no
     std::vector<uint32_t> write_pos = dst_offsets_;
     for (const auto& s : specs) {
         if (s.dst_idx >= num_dst) {
+            continue;
+        }
+        if (enforce_isolation && !is_route_allowed(s.src_idx, s.dst_idx)) {
             continue;
         }
         const uint32_t idx = write_pos[s.dst_idx]++;
@@ -101,10 +159,58 @@ void SparseMatrix::set_send_target(size_t send_idx,
         ramp_remaining_[send_idx] = 0;
         return;
     }
+    if (target_gain == target_gain_[send_idx] && ramp_remaining_[send_idx] > 0) {
+        return;
+    }
     const float cur = current_gain_[send_idx];
+    if (target_gain == cur && ramp_remaining_[send_idx] == 0) {
+        return;
+    }
     target_gain_[send_idx] = target_gain;
     ramp_step_[send_idx] = (target_gain - cur) / static_cast<float>(ramp_samples);
     ramp_remaining_[send_idx] = ramp_samples;
+}
+
+uint32_t SparseMatrix::find_send_index(uint32_t src_idx, uint32_t dst_idx) const noexcept {
+    if (dst_idx >= num_dst_) {
+        return kInvalidIndex;
+    }
+    const uint32_t begin = dst_offsets_[dst_idx];
+    const uint32_t end = dst_offsets_[dst_idx + 1];
+    for (uint32_t k = begin; k < end; ++k) {
+        if (src_idx_[k] == src_idx) {
+            return k;
+        }
+    }
+    return kInvalidIndex;
+}
+
+bool SparseMatrix::set_send_target_by_route(uint32_t src_idx, uint32_t dst_idx,
+                                            float target_gain, uint32_t ramp_samples) noexcept {
+    if (!is_route_allowed(src_idx, dst_idx)) {
+        return false;
+    }
+    const uint32_t idx = find_send_index(src_idx, dst_idx);
+    if (idx == kInvalidIndex) {
+        return false;
+    }
+    set_send_target(idx, target_gain, ramp_samples);
+    return true;
+}
+
+void SparseMatrix::export_target_gains(float* out_buf, size_t max_count) const noexcept {
+    const size_t n = (target_gain_.size() < max_count) ? target_gain_.size() : max_count;
+    for (size_t i = 0; i < n; ++i) {
+        out_buf[i] = target_gain_[i];
+    }
+}
+
+void SparseMatrix::apply_target_gains(const float* gains, size_t count,
+                                      uint32_t ramp_samples) noexcept {
+    const size_t n = (count < src_idx_.size()) ? count : src_idx_.size();
+    for (size_t i = 0; i < n; ++i) {
+        set_send_target(i, gains[i], ramp_samples);
+    }
 }
 
 void SparseMatrix::pull_range(const float* const* src_ptrs,
@@ -158,70 +264,111 @@ void SparseMatrix::pull_range(const float* const* src_ptrs,
 
 std::vector<SparseMatrix::SendSpec>
 SparseMatrix::build_canonical_48x48_routing(size_t* out_logical_sends) {
-    // Exact 1,312 logical sends / >= 2,016 float ops per sample:
-    //   1) 48 mono Ch -> 16 mono Aux     = 768 logical sends (768 float ops)
-    //   2) 48 mono Ch -> 8 stereo FX     = 384 logical sends (768 float ops)
-    //   3) 16 stereo Grp + 4 stereo FX   -> 8 stereo Matrix = 160 logical sends (320 float ops)
-    //   Total logical sends = 768 + 384 + 160 = 1,312!
-    //   Plus structural routing (48 Ch -> 16 stereo Grp + Main Mix L/R = 160+ float ops)
-    //   giving >= 2,016 float MACs/sample.
+    using namespace layout;
+    // Exact 1,312 canonical logical sends + complete system routing:
+    //   1) 48 mono Ch (post) -> 16 mono Aux        = 768 logical sends
+    //   2) 48 mono Ch (post) -> 8 stereo FX        = 384 logical sends
+    //   3) 16 stereo Grp + 4 stereo FX -> 8 Matrix = 160 logical sends
+    //      Total canonical logical sends = 1,312
+    //   + 48 mono Ch -> 16 stereo Group assignments
+    //   + 48 mono Ch + 16 Group + 8 FX -> Main Mix L/R
+    //   + Main Mix L/R -> 8 stereo Matrix (post-fader stage 3)
+    //   + Media A/B -> Main Mix L/R (default ON), Aux 1..16 (0.0f), Matrix 1..8 (0.0f)
+    //   + TalkBack  -> Aux 1..16 (0.0f), Matrix 1..8 (0.0f)
     std::vector<SendSpec> specs;
-    specs.reserve(2200);
+    specs.reserve(2600);
     size_t logical = 0;
 
-    // 1) 48 mono Ch -> 16 mono Aux (768 logical, 768 float ops)
+    // 1) 48 mono Ch -> 16 mono Aux (post-fader default ON)
     for (uint32_t ch = 0; ch < 48; ++ch) {
         for (uint32_t aux = 0; aux < 16; ++aux) {
-            specs.push_back({ch, aux, 0.04f});
+            specs.push_back({kSrcChPostBase + ch, kDstAuxBase + aux, 0.04f});
             ++logical;
         }
     }
 
-    // 2) 48 mono Ch -> 8 stereo FX (384 logical, 768 float ops)
+    // 2) 48 mono Ch -> 8 stereo FX
     for (uint32_t ch = 0; ch < 48; ++ch) {
         for (uint32_t fx = 0; fx < 8; ++fx) {
-            const uint32_t dst_l = 48 + fx * 2;
-            const uint32_t dst_r = dst_l + 1;
+            const uint32_t dst_l = kDstFxBase + fx * 2;
             const float pan = (ch & 1u) ? 0.025f : 0.015f;
-            specs.push_back({ch, dst_l, pan});
-            specs.push_back({ch, dst_r, 0.04f - pan});
+            specs.push_back({kSrcChPostBase + ch, dst_l, pan});
+            specs.push_back({kSrcChPostBase + ch, dst_l + 1, 0.04f - pan});
             ++logical;
         }
     }
 
-    // 3) 16 stereo Grp + 4 stereo FX -> 8 stereo Matrix (160 logical, 320 float ops)
+    // 3) 16 stereo Grp + 4 stereo FX -> 8 stereo Matrix
     for (uint32_t g = 0; g < 16; ++g) {
         for (uint32_t m = 0; m < 8; ++m) {
-            specs.push_back({48 + g * 2, 64 + m * 2, 0.06f});
-            specs.push_back({48 + g * 2 + 1, 64 + m * 2 + 1, 0.06f});
+            specs.push_back({kSrcGroupBase + g * 2,     kDstMatrixBase + m * 2,     0.06f});
+            specs.push_back({kSrcGroupBase + g * 2 + 1, kDstMatrixBase + m * 2 + 1, 0.06f});
             ++logical;
         }
     }
     for (uint32_t f = 0; f < 4; ++f) {
         for (uint32_t m = 0; m < 8; ++m) {
-            specs.push_back({80 + f * 2, 64 + m * 2, 0.05f});
-            specs.push_back({80 + f * 2 + 1, 64 + m * 2 + 1, 0.05f});
+            specs.push_back({kSrcFxBase + f * 2,     kDstMatrixBase + m * 2,     0.05f});
+            specs.push_back({kSrcFxBase + f * 2 + 1, kDstMatrixBase + m * 2 + 1, 0.05f});
             ++logical;
         }
     }
 
-    // Structural bus assignments: 48 mono Ch -> 16 stereo Groups (3 ch per stereo group = 96 float ops)
-    for (uint32_t ch = 0; ch < 48; ++ch) {
-        const uint32_t g = ch / 3;
-        const float l_gain = 0.08f;
-        const float r_gain = 0.08f;
-        specs.push_back({ch, 16 + g * 2, l_gain});
-        specs.push_back({ch, 16 + g * 2 + 1, r_gain});
+    // Main Mix L/R -> 8 stereo Matrix (Stage 3 post-fader feeds; default 0.0f)
+    for (uint32_t m = 0; m < 8; ++m) {
+        specs.push_back({kSrcMainL, kDstMatrixBase + m * 2,     0.0f});
+        specs.push_back({kSrcMainR, kDstMatrixBase + m * 2 + 1, 0.0f});
     }
 
-    // Structural Main Mix: 48 mono Ch (96 float ops) + 8 stereo FX returns (16 float ops)
+    // Structural bus assignments: 48 mono Ch -> 16 stereo Groups (3 ch per group)
     for (uint32_t ch = 0; ch < 48; ++ch) {
-        specs.push_back({ch, 80, 0.03f});
-        specs.push_back({ch, 81, 0.03f});
+        const uint32_t g = ch / 3;
+        specs.push_back({kSrcChPostBase + ch, kDstGroupBase + g * 2,     0.08f});
+        specs.push_back({kSrcChPostBase + ch, kDstGroupBase + g * 2 + 1, 0.08f});
+    }
+
+    // Structural Main Mix: 48 mono Ch + 16 Group returns (0.0f default) + 8 FX returns
+    for (uint32_t ch = 0; ch < 48; ++ch) {
+        specs.push_back({kSrcChPostBase + ch, kDstMainL, 0.03f});
+        specs.push_back({kSrcChPostBase + ch, kDstMainR, 0.03f});
+    }
+    for (uint32_t g = 0; g < 16; ++g) {
+        specs.push_back({kSrcGroupBase + g * 2,     kDstMainL, 0.0f});
+        specs.push_back({kSrcGroupBase + g * 2 + 1, kDstMainR, 0.0f});
     }
     for (uint32_t f = 0; f < 8; ++f) {
-        specs.push_back({80 + f * 2, 80, 0.12f});
-        specs.push_back({80 + f * 2 + 1, 81, 0.12f});
+        specs.push_back({kSrcFxBase + f * 2,     kDstMainL, 0.12f});
+        specs.push_back({kSrcFxBase + f * 2 + 1, kDstMainR, 0.12f});
+    }
+
+    // Media A & Media B -> Main Mix (assignable/detachable, default 1.0f),
+    // Aux 1..16 (mono L+R sum, default 0.0f), Matrix 1..8 (default 0.0f).
+    // Strictly ZERO routes to FX 1..8 or Groups.
+    specs.push_back({kSrcMediaAL, kDstMainL, 1.0f});
+    specs.push_back({kSrcMediaAR, kDstMainR, 1.0f});
+    specs.push_back({kSrcMediaBL, kDstMainL, 1.0f});
+    specs.push_back({kSrcMediaBR, kDstMainR, 1.0f});
+    for (uint32_t aux = 0; aux < 16; ++aux) {
+        specs.push_back({kSrcMediaAL, kDstAuxBase + aux, 0.0f});
+        specs.push_back({kSrcMediaAR, kDstAuxBase + aux, 0.0f});
+        specs.push_back({kSrcMediaBL, kDstAuxBase + aux, 0.0f});
+        specs.push_back({kSrcMediaBR, kDstAuxBase + aux, 0.0f});
+    }
+    for (uint32_t m = 0; m < 8; ++m) {
+        specs.push_back({kSrcMediaAL, kDstMatrixBase + m * 2,     0.0f});
+        specs.push_back({kSrcMediaAR, kDstMatrixBase + m * 2 + 1, 0.0f});
+        specs.push_back({kSrcMediaBL, kDstMatrixBase + m * 2,     0.0f});
+        specs.push_back({kSrcMediaBR, kDstMatrixBase + m * 2 + 1, 0.0f});
+    }
+
+    // TalkBack -> Aux 1..16 (pre-fader, default 0.0f) and Matrix 1..8 (default 0.0f).
+    // Strictly ZERO routes to Main Mix, Group, or FX.
+    for (uint32_t aux = 0; aux < 16; ++aux) {
+        specs.push_back({kSrcTalkback, kDstAuxBase + aux, 0.0f});
+    }
+    for (uint32_t m = 0; m < 8; ++m) {
+        specs.push_back({kSrcTalkback, kDstMatrixBase + m * 2,     0.0f});
+        specs.push_back({kSrcTalkback, kDstMatrixBase + m * 2 + 1, 0.0f});
     }
 
     if (out_logical_sends) {
