@@ -44,6 +44,13 @@ EXTRA_ARGS=()
 if [[ -n "${SANDBOX_BIN}" ]]; then
     EXTRA_ARGS+=(--sandbox-bin "${SANDBOX_BIN}")
 fi
+RACK_IO_CONF="${OLMS_RACK_IO_CONF:-/etc/olms/rack-io.json}"
+if [[ -f "${SCRIPT_DIR}/rack-io.py" ]]; then
+    python3 "${SCRIPT_DIR}/rack-io.py" resolve >/dev/null 2>&1 || true
+fi
+if [[ -f "${RACK_IO_CONF}" ]]; then
+    EXTRA_ARGS+=(--rack-io-conf "${RACK_IO_CONF}")
+fi
 
 export JACK_DEFAULT_SERVER="olms"
 export JACK_PROMISCUOUS_SERVER="audio"

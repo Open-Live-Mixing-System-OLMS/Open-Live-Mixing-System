@@ -109,6 +109,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/network.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/network.conf.example" "${DESTDIR}/etc/olms/network.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/rack-io.json" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/rack-io.json.example" "${DESTDIR}/etc/olms/rack-io.json"
+fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
 for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json hid-more-me-example.json hid-footswitch-example.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
@@ -182,6 +185,7 @@ LIB_EXEC_FILES=(
     "aoip-mirror.py"
     "plugin-rack-start.sh"
     "clock-select.py"
+    "rack-io.py"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "host_role": "plugin-rack",
+  "host_io_mode": "aoip_only",
+  "local_card_role": "none",
+  "clock_owner": "aoip",
+  "sample_rate_policy": "auto_follow",
+  "fixed_sample_rate": 48000,
+  "buffer_frames": 64,
+  "buffer_periods": 3,
+  "aoip_transport": "netjack2",
+  "aoip_saved_config_ref": "/etc/olms/network.conf",
+  "local_devices": [],
+  "slots": [],
+  "saved_profiles": {}
+}

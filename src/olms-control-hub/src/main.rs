@@ -18,6 +18,7 @@
 
 mod auth;
 mod clock;
+mod rack_io;
 mod diagnostics;
 mod ipc_client;
 mod nmos;
@@ -418,6 +419,7 @@ async fn main() {
 
     let diagnostics = DiagnosticsState::from_env();
     let clock = clock::ClockState::from_env();
+    let rack_io = rack_io::RackIoState::from_env();
     let app_state = AppState {
         ipc,
         auth,
@@ -428,6 +430,7 @@ async fn main() {
         tempo,
         nmos,
         clock,
+        rack_io,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,

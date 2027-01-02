@@ -120,6 +120,15 @@ if (( IS_REAL_PROC )); then
     olms_load_network_conf
 fi
 AOIP_ACTIVE_EFF="${OLMS_AOIP_ACTIVE:-${OLMS_NET_AOIP_ACTIVE:-0}}"
+RACK_IO_CONF="${OLMS_RACK_IO_CONF:-/etc/olms/rack-io.json}"
+HYBRID_DUAL_IRQ=0
+if [[ -f "${RACK_IO_CONF}" ]] && command -v python3 >/dev/null 2>&1; then
+    RACK_IO_MODE="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('host_io_mode',''))" "${RACK_IO_CONF}" 2>/dev/null || true)"
+    if [[ "${RACK_IO_MODE}" == "hybrid_aoip_primary" || "${RACK_IO_MODE}" == "hybrid_local_primary" ]]; then
+        AOIP_ACTIVE_EFF="1"
+        HYBRID_DUAL_IRQ=1
+    fi
+fi
 if [[ "${AOIP_ACTIVE_EFF}" == "1" ]]; then
     AUDIO_NIC="${OLMS_NET_AUDIO_NIC:-}"
     if [[ -z "${AUDIO_NIC}" && -n "${OLMS_NET_AUDIO_MAC:-}" ]] && (( IS_REAL_PROC )); then
@@ -138,4 +147,4 @@ if [[ "${AOIP_ACTIVE_EFF}" == "1" ]]; then
     fi
 fi
 
-log_info "IRQ pinning complete (USB=${USB_PINNED}, PCIe=${PCIE_PINNED}, FW=${FW_PINNED}, NIC=${NIC_PINNED}, total=${PINNED} lines pinned to Core ${OLMS_IRQ_CPU})."
+log_info "IRQ pinning complete (USB=${USB_PINNED}, PCIe=${PCIE_PINNED}, FW=${FW_PINNED}, NIC=${NIC_PINNED}, dual_irq=${HYBRID_DUAL_IRQ}, total=${PINNED} lines pinned to Core ${OLMS_IRQ_CPU})."

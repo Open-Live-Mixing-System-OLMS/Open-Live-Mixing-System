@@ -500,6 +500,8 @@ class StandbyMirror:
         self.primary_alive = False
         self.takeover_triggered = False
         self.lock = threading.Lock()
+        self.demoted_from: str = ""
+        self.demotion_reason: str = ""
         self.tcp_connected = False
 
     def _status(self, hb_age_ms: float) -> None:
@@ -710,6 +712,26 @@ class StandbyMirror:
         return 0
 
 
+def _rack_io_has_active_local_card(role: str) -> bool:
+    """Return True if ADR-016 slave-host rack-io activates a local physical soundcard."""
+    if role not in HOT_ROLES:
+        return False
+    local_modes = ("local_only", "hybrid_aoip_primary", "hybrid_local_primary")
+    for env_key, default_p, field in (
+        ("OLMS_RACK_IO_STATUS", "/run/olms/rack-io.json", "active_mode"),
+        ("OLMS_RACK_IO_CONF", "/etc/olms/rack-io.json", "host_io_mode"),
+    ):
+        p = Path(os.environ.get(env_key, default_p))
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if str(data.get(field, "")) in local_modes:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
@@ -742,7 +764,23 @@ def main() -> int:
                 "error": "Hot-Standby automatic audio takeover is restricted strictly to USB-less dsp-node/plugin-rack roles.",
             })
             return 2
-        audio_failover = True
+        if _rack_io_has_active_local_card(role):
+            demoted_from = mode
+            mode = "state-primary" if mode == "primary" else "state-standby"
+            audio_failover = False
+            print(f"[aoip-mirror] ADR-016: local physical soundcard active on {role}; demoting '{demoted_from}' -> '{mode}' (audio_failover=false).", flush=True)
+            write_status(status_file, {
+                "node_id": node_id,
+                "role": role,
+                "redundancy_mode": mode,
+                "demoted_from": demoted_from,
+                "demotion_reason": "local_physical_soundcard_active_no_auto_failover",
+                "audio_failover": False,
+                "state": "demoted_warm_standby",
+                "standby_ready": False,
+            })
+        else:
+            audio_failover = True
     elif mode in WARM_MODES:
         if role not in WARM_ROLES:
             print(f"[aoip-mirror] ERROR: Warm-Standby mode '{mode}' is allowed only on {WARM_ROLES} (got '{role}').", file=sys.stderr, flush=True)

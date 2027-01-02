@@ -102,6 +102,7 @@ Networking (AoIP / DSP Farm):
   nmos [status|--json]    Show Core 0 NMOS IS-04/IS-05 status (NOT LAB-CERTIFIED)
   clock [status|--json|list] Show active Master Clock status or candidate sources
   set-clock <source> [args]  Configure Master Clock source (--apply CONFIG MODE only)
+  rack-io <action> [args]    Slave-host analog insert & hybrid I/O (ADR-016)
 
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
@@ -486,6 +487,13 @@ EOF_EC
 
 cmd_dsp_node() {
     olms_load_network_conf
+    if [[ -f "${OLMS_LIB_DIR}/rack-io.py" ]]; then
+        local resolved_line=""
+        resolved_line="$(python3 "${OLMS_LIB_DIR}/rack-io.py" resolve 2>/dev/null || true)"
+        if [[ "${resolved_line}" =~ MODE=local_only ]]; then
+            log_warn "AoIP uncabled — ADR-016 auto-selected local soundcard (local_only)."
+        fi
+    fi
     if [[ "${OLMS_NET_AOIP_ACTIVE}" != "1" ]]; then
         log_err "AoIP is disabled in ${OLMS_NETWORK_CONF}. Run: olms net-setup --topology B --role dsp-node --audio-nic <nic> --aoip on --apply"
         exit 1
@@ -509,7 +517,7 @@ cmd_slave() {
 }
 
 cmd_plugin_rack() {
-    local backend="alsa" sr="" slots=""
+    local backend="" sr="" slots=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --backend) backend="$2"; shift 2 ;;
@@ -518,6 +526,19 @@ cmd_plugin_rack() {
             *) log_err "Usage: olms plugin-rack [--backend alsa|dummy|net] [--sr 44100|48000|88200|96000] [--slots 1..32]"; exit 1 ;;
         esac
     done
+    if [[ -z "${backend}" ]]; then
+        backend="alsa"
+        if [[ -f "${OLMS_LIB_DIR}/rack-io.py" ]]; then
+            local resolved_line=""
+            resolved_line="$(python3 "${OLMS_LIB_DIR}/rack-io.py" resolve 2>/dev/null || true)"
+            if [[ "${resolved_line}" =~ BACKEND=(alsa|net) ]]; then
+                backend="${BASH_REMATCH[1]}"
+            fi
+            if [[ -z "${sr}" && "${resolved_line}" =~ SR=([0-9]+) ]]; then
+                sr="${BASH_REMATCH[1]}"
+            fi
+        fi
+    fi
     case "${backend}" in alsa|dummy|net) ;; *) log_err "Invalid --backend '${backend}'"; exit 1 ;; esac
     if [[ -n "${sr}" ]]; then
         case "${sr}" in 44100|48000|88200|96000) ;; *) log_err "Invalid --sr '${sr}'"; exit 1 ;; esac
@@ -614,6 +635,43 @@ print(f"  receivers   : {d.get('receivers_active',0)}/{d.get('receivers_total',0
 print(f"  lan_writes  : {d.get('allow_lan_writes', False)} | show_takeover: {d.get('allow_show_takeover', False)}")
 print(f"  activations : {d.get('activations_count', 0)} (last_tai={d.get('last_activation_tai')})")
 EOF_NMOS
+}
+
+cmd_rack_io() {
+    local sub="${1:-status}"
+    local do_apply=0
+    local -a pass_args=()
+    shift || true
+    for a in "$@"; do
+        if [[ "$a" == "--apply" ]]; then
+            do_apply=1
+        else
+            pass_args+=("$a")
+        fi
+    done
+    case "${sub}" in
+        status|probe|resolve|mode|slot|calibrate-slot|revert-aoip)
+            python3 "${OLMS_LIB_DIR}/rack-io.py" "${sub}" "${pass_args[@]}" || return $?
+            if (( do_apply )) && [[ "${sub}" == "mode" || "${sub}" == "revert-aoip" ]]; then
+                if [[ "$(olms_get_status_field op_state show)" == "show" ]]; then
+                    log_err "LOCKED_IN_SHOW_MODE: --apply is permitted in CONFIG MODE only."
+                    return 2
+                fi
+                local rline backend="alsa"
+                rline="$(python3 "${OLMS_LIB_DIR}/rack-io.py" resolve 2>/dev/null || true)"
+                [[ "${rline}" =~ BACKEND=(alsa|net) ]] && backend="${BASH_REMATCH[1]}"
+                run_ctl restart "olms-jack@${backend}.service" || true
+                run_ctl try-restart olms-plugin-rack.service olms-dsp-node.service olms-aoip-mirror.service olms-aoip-bridge.service || true
+            fi
+            ;;
+        -h|--help)
+            echo "Usage: olms rack-io <status|probe|resolve|mode|slot|calibrate-slot|revert-aoip> [args] [--apply]"
+            ;;
+        *)
+            log_err "Unknown rack-io subcommand '${sub}'."
+            exit 1
+            ;;
+    esac
 }
 
 cmd_clock() {
@@ -750,6 +808,7 @@ case "${1:-}" in
     nodes)        shift; cmd_nodes "$@" ;;
     nmos)         shift; cmd_nmos "$@" ;;
     clock)        shift; cmd_clock "$@" ;;
+    rack-io)      shift; cmd_rack_io "$@" ;;
     set-clock)    shift; cmd_set_clock "$@" ;;
     engine)       shift; cmd_engine "$@" ;;
     prod)         shift; cmd_prod "$@" ;;

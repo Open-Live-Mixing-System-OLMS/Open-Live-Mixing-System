@@ -612,14 +612,27 @@ class AoipBridgeDaemon:
                 continue
 
     def _manage_usb_secondary(self) -> List[Dict[str, object]]:
-        """Confine zita-ajbridge (-Q 48) strictly to local secondary USB cards (never --dsp-node)."""
+        """Confine zita-ajbridge (-Q 48) to secondary USB cards or ADR-016 hybrid_aoip_primary slave local cards."""
         results: List[Dict[str, object]] = []
-        if self.role == "dsp-node":
+        cards: List[str] = []
+        if self.role != "dsp-node":
+            raw_cards = self.cfg.get("OLMS_NET_USB_SECONDARY_CARDS", "").strip()
+            cards.extend([c.strip() for c in raw_cards.split(",") if c.strip()])
+        if self.role in ("dsp-node", "plugin-rack"):
+            rio_path = Path(os.environ.get("OLMS_RACK_IO_CONF", "/etc/olms/rack-io.json"))
+            if rio_path.is_file():
+                try:
+                    rio = json.loads(rio_path.read_text(encoding="utf-8"))
+                    if rio.get("host_io_mode") == "hybrid_aoip_primary":
+                        for d in rio.get("local_devices", []):
+                            if isinstance(d, dict) and not d.get("hw_clock_synced", False):
+                                dev = str(d.get("alsa_device", "")).strip()
+                                if dev and dev not in cards:
+                                    cards.append(dev)
+                except Exception:
+                    pass
+        if not cards:
             return results
-        raw_cards = self.cfg.get("OLMS_NET_USB_SECONDARY_CARDS", "").strip()
-        if not raw_cards:
-            return results
-        cards = [c.strip() for c in raw_cards.split(",") if c.strip()]
         for dev in cards:
             safe = re.sub(r"[^a-zA-Z0-9]+", "_", dev).strip("_")
             present = alsa_card_present(dev)

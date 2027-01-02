@@ -23,6 +23,7 @@
 #include <cstdio>
 
 #include "dsp/rack_headroom.hpp"
+#include "dsp/rack_slot_io.hpp"
 #include "graph/mixer_engine.hpp"
 
 namespace {
@@ -109,6 +110,57 @@ int main() {
     for (size_t i = 0; i < 100; ++i) hist[i] = (i + 1) * 1000ULL;
     hist[99] = 500000ULL;
     check(approx(dsp::compute_p99_us_ns(hist, 100), 500.0, 0.1), "p99_us computes 99th percentile");
+
+
+    // 4. ADR-016 SlotIoDsp trim, clamping, polarity inversion, ramp & Linked-Group PDC
+    {
+        dsp::SlotIoDsp io;
+        io.prepare(48000);
+        float l[256], r[256];
+        for (int i = 0; i < 256; ++i) { l[i] = 0.5f; r[i] = -0.25f; }
+        io.process_input(l, r, 256);
+        io.process_output_and_pdc(l, r, 256);
+        check(approx(l[255], 0.5, 1e-4) && approx(r[255], -0.25, 1e-4), "SlotIoDsp 0 dB unity transparent");
+
+        io.set_in_trim_db(40.0f);
+        io.set_out_trim_db(-40.0f);
+        check(approx(io.in_trim_db(), 24.0, 1e-3) && approx(io.out_trim_db(), -24.0, 1e-3),
+              "SlotIoDsp clamps trim to [-24, +24] dB");
+
+        io.set_in_trim_db(6.0206f);
+        io.set_out_trim_db(-6.0206f);
+        io.prepare(48000);
+        for (int i = 0; i < 256; ++i) { l[i] = 0.25f; r[i] = 0.25f; }
+        io.process_input(l, r, 256);
+        check(approx(l[0], 0.5, 0.01), "SlotIoDsp +6 dB input trim doubles amplitude");
+        io.process_output_and_pdc(l, r, 256);
+        check(approx(l[0], 0.25, 0.01), "SlotIoDsp -6 dB output trim restores unity");
+
+        // Polarity flip smooth ramp (no instant discontinuity)
+        io.set_in_trim_db(0.0f);
+        io.set_out_trim_db(0.0f);
+        io.prepare(48000);
+        io.set_polarity_invert(true);
+        for (int i = 0; i < 256; ++i) { l[i] = 1.0f; r[i] = 1.0f; }
+        io.process_output_and_pdc(l, r, 256);
+        check(l[0] > 0.9f && l[255] < -0.99f, "SlotIoDsp polarity flip ramps smoothly +1 -> -1");
+
+        // Linked-Group PDC exact 128-sample delay alignment
+        io.set_polarity_invert(false);
+        io.prepare(48000);
+        io.set_pdc_delay_samples(128);
+        for (int i = 0; i < 256; ++i) { l[i] = (i == 10) ? 1.0f : 0.0f; r[i] = l[i]; }
+        io.process_output_and_pdc(l, r, 256);
+        check(approx(l[10], 0.0, 1e-6) && approx(l[138], 1.0, 1e-6) && approx(r[138], 1.0, 1e-6),
+              "SlotIoDsp PDC aligns impulse by exact 128 samples");
+
+        const uint32_t lats[4] = {128, 32, 0, 200};
+        const uint8_t gids[4] = {1, 1, 0, 2};
+        uint32_t delays[4]{};
+        dsp::compute_linked_group_pdc(lats, gids, 4, delays);
+        check(delays[0] == 0 && delays[1] == 96 && delays[2] == 0 && delays[3] == 0,
+              "compute_linked_group_pdc computes exact group offsets");
+    }
 
     std::printf("test_p3_plugin_rack: %s (%d failures)\n", g_fails == 0 ? "PASS" : "FAIL", g_fails);
     return g_fails == 0 ? 0 : 1;

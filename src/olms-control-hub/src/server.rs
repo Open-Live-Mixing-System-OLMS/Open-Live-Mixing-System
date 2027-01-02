@@ -37,6 +37,12 @@ use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
 use crate::auth::{ActiveDesk, AuthError, AuthManager, Role, Session};
 use crate::clock::{validate_alsa_device, validate_clock_source, validate_fallback, ClockState, SetClockRequest};
+use crate::rack_io::{
+    validate_ident, validate_insert_role, validate_io_mode, validate_nominal_level,
+    validate_sample_rate, validate_slave_role, validate_slot_id, validate_transport,
+    validate_trim_db, CalibrateSlotRequest, RackIoState, SetRackIoModeRequest,
+    UpdateRackSlotRequest,
+};
 use crate::diagnostics::{ClientErrorInput, DiagnosticsState};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
 use crate::nmos::{NmosError, NmosState, PatchStagedRequest, CONTROL_SR_V1_1, IS04_VERSION, IS05_VERSION, TRANSPORT_RTP_MCAST};
@@ -172,6 +178,7 @@ pub struct AppState {
     pub tempo: TempoManager,
     pub nmos: NmosState,
     pub clock: ClockState,
+    pub rack_io: RackIoState,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -220,6 +227,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/nmos/status", get(http_nmos_status))
         .route("/api/v1/clock/status", get(http_clock_status))
         .route("/api/v1/clock/source", post(http_clock_source))
+        .route("/api/v1/rack-io/status", get(http_rack_io_status))
+        .route("/api/v1/rack-io/mode", post(http_rack_io_mode))
+        .route("/api/v1/rack-io/slot/{id}", post(http_rack_io_slot))
+        .route("/api/v1/rack-io/calibrate/{id}", post(http_rack_io_calibrate))
         .route("/x-nmos", get(http_nmos_root).options(http_nmos_options))
         .route("/x-nmos/", get(http_nmos_root).options(http_nmos_options))
         .route("/x-nmos/node", get(http_nmos_node_versions).options(http_nmos_options))
@@ -2057,6 +2068,279 @@ async fn http_clock_source(
     }
 }
 
+async fn http_rack_io_status(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if auth_http(&state, &headers, addr.ip()).is_err() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    let rack = state.rack_io.clone();
+    let status = tokio::task::spawn_blocking(move || rack.read_status())
+        .await
+        .unwrap_or_else(|_| state.rack_io.read_status());
+    let config_mode = is_config_mode_allowed(&state).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "config_mode": config_mode,
+            "status": status,
+        })),
+    )
+        .into_response()
+}
+
+async fn http_rack_io_mode(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<SetRackIoModeRequest>,
+) -> axum::response::Response {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    if !is_config_mode_allowed(&state).await {
+        return (
+            StatusCode::LOCKED,
+            Json(json!({
+                "error": "locked_in_show_mode",
+                "message": "Rack I/O mode changes are permitted in CONFIG MODE only."
+            })),
+        )
+            .into_response();
+    }
+
+    let mut args: Vec<String> = vec!["rack-io".to_string()];
+    if body.revert_aoip {
+        args.push("revert-aoip".to_string());
+    } else {
+        let mode = match validate_io_mode(&body.mode) {
+            Ok(m) => m,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        };
+        args.push("mode".to_string());
+        args.push(mode.to_string());
+        if let Some(ref r) = body.role {
+            let rr = match validate_slave_role(r) {
+                Ok(v) => v,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+            };
+            args.push("--role".to_string());
+            args.push(rr.to_string());
+        }
+        if let Some(ref dev) = body.device {
+            let d = dev.trim();
+            if !d.is_empty() {
+                if let Err(e) = validate_alsa_device(d) {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+                }
+                args.push("--device".to_string());
+                args.push(d.to_string());
+            }
+        }
+        if let Some(sr) = body.sample_rate {
+            if let Err(e) = validate_sample_rate(sr) {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+            args.push("--sr".to_string());
+            args.push(sr.to_string());
+        }
+        if body.replace {
+            args.push("--replace".to_string());
+        }
+        if body.integrate {
+            args.push("--integrate".to_string());
+        }
+        if body.hw_clock_synced {
+            args.push("--hw-clock-synced".to_string());
+        }
+        if let Some(ref pn) = body.profile_name {
+            let pn_t = pn.trim();
+            if !pn_t.is_empty() {
+                if let Err(e) = validate_ident(pn_t) {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+                }
+                args.push("--profile-name".to_string());
+                args.push(pn_t.to_string());
+            }
+        }
+    }
+    if body.apply {
+        args.push("--apply".to_string());
+    }
+
+    let rack = state.rack_io.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let out = rack.apply_mode_sync(&args)?;
+        Ok::<(String, serde_json::Value), String>((out, rack.read_status()))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((msg, status))) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": msg, "status": status })),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "rack_io_mode_failed", "detail": err })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "rack_io_task_panicked" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn http_rack_io_slot(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<u32>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateRackSlotRequest>,
+) -> axum::response::Response {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    if let Err(e) = validate_slot_id(id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    if body.has_structural_fields() && !is_config_mode_allowed(&state).await {
+        return (
+            StatusCode::LOCKED,
+            Json(json!({
+                "error": "locked_in_show_mode",
+                "message": "Structural slot routing edits are permitted in CONFIG MODE only."
+            })),
+        )
+            .into_response();
+    }
+
+    let mut args: Vec<String> = vec!["rack-io".to_string(), "slot".to_string(), id.to_string()];
+    if let Some(v) = body.in_trim_db {
+        if let Err(e) = validate_trim_db(v) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+        args.push("--in-trim".to_string());
+        args.push(format!("{v:.2}"));
+    }
+    if let Some(v) = body.out_trim_db {
+        if let Err(e) = validate_trim_db(v) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+        args.push("--out-trim".to_string());
+        args.push(format!("{v:.2}"));
+    }
+    if let Some(pol) = body.polarity_invert {
+        args.push("--polarity".to_string());
+        args.push(if pol { "on" } else { "off" }.to_string());
+    }
+    if let Some(byp) = body.bypass {
+        args.push("--bypass".to_string());
+        args.push(if byp { "on" } else { "off" }.to_string());
+    }
+    if let Some(ref tr) = body.transport {
+        let t = match validate_transport(tr) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        };
+        args.push("--transport".to_string());
+        args.push(t.to_string());
+    }
+    if let Some(ref ir) = body.insert_role {
+        let r = match validate_insert_role(ir) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        };
+        args.push("--insert-role".to_string());
+        args.push(r.to_string());
+    }
+    if let Some(ref nl) = body.nominal_level {
+        let n = match validate_nominal_level(nl) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        };
+        args.push("--nominal".to_string());
+        args.push(n.to_string());
+    }
+    if let Some(g) = body.pdc_group {
+        args.push("--pdc-group".to_string());
+        args.push(if g == 0 { "none".to_string() } else { g.to_string() });
+    }
+
+    let rack = state.rack_io.clone();
+    let res = tokio::task::spawn_blocking(move || rack.update_slot_sync(&args)).await;
+    match res {
+        Ok(Ok(msg)) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "rack_io_slot_failed", "detail": err })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "rack_io_task_panicked" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn http_rack_io_calibrate(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<u32>,
+    headers: HeaderMap,
+    Json(body): Json<CalibrateSlotRequest>,
+) -> axum::response::Response {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    if let Err(e) = validate_slot_id(id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    if !is_config_mode_allowed(&state).await {
+        return (
+            StatusCode::LOCKED,
+            Json(json!({
+                "error": "locked_in_show_mode",
+                "message": "Loopback calibration is permitted in CONFIG MODE only."
+            })),
+        )
+            .into_response();
+    }
+
+    let rack = state.rack_io.clone();
+    let apply_unity = body.apply_unity;
+    let res = tokio::task::spawn_blocking(move || rack.calibrate_slot_sync(id, apply_unity)).await;
+    match res {
+        Ok(Ok(msg)) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "rack_io_calibrate_failed", "detail": err })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "rack_io_task_panicked" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn http_nmos_status(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -2409,6 +2693,10 @@ mod tests {
                 clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
                 runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
+            rack_io: RackIoState {
+                status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
+                runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             diagnostics: DiagnosticsState::from_env(),
             local_mode: false,
             default_meter_hz: 60,
@@ -2512,6 +2800,10 @@ mod tests {
                 status_path: std::env::temp_dir().join("olms_unused_clock.json"),
                 clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
                 runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
+            rack_io: RackIoState {
+                status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
+                runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
             local_mode: false,
             default_meter_hz: 30,
@@ -2632,6 +2924,10 @@ Connection: close
                 clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
                 runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
+            rack_io: RackIoState {
+                status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
+                runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2734,6 +3030,10 @@ Connection: close
                 status_path: std::env::temp_dir().join("olms_unused_clock.json"),
                 clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
                 runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
+            rack_io: RackIoState {
+                status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
+                runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
             local_mode: false,
             default_meter_hz: 30,
@@ -2891,6 +3191,10 @@ Connection: close
                 clock_select_bin: base.join("missing-clock-select.py"),
                 runner: crate::clock::ClockRunner::CustomBin(runner_path),
             },
+            rack_io: RackIoState {
+                status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
+                runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2967,6 +3271,130 @@ Connection: close
         assert!(b_set.contains("NOT LAB-CERTIFIED"), "{b_set}");
         let argv = std::fs::read_to_string(&args_log).unwrap();
         assert_eq!(argv.lines().collect::<Vec<_>>(), vec!["set-clock", "ptp-aes67", "--device", "hw:RAVENNA", "--fallback", "local", "--apply"]);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rack_io_http_endpoints_enforce_rbac_and_show_mode_locks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        let base = std::env::temp_dir().join(format!("olms_rackio_http_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let status_json = base.join("status.json");
+        std::fs::write(&status_json, r#"{"op_state":"show"}"#).unwrap();
+        let rack_json = base.join("rack-io.json");
+        std::fs::write(&rack_json, r#"{"active_mode":"hybrid_local_primary","gate":"GREEN"}"#).unwrap();
+
+        let args_log = base.join("args.log");
+        let runner_path = base.join("mock_runner.sh");
+        std::fs::write(
+            &runner_path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho ok\n", args_log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&runner_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&runner_path, perms).unwrap();
+        }
+
+        let auth_file = base.join("auth.json");
+        std::fs::write(
+            &auth_file,
+            r#"{"users":{"admin":{"label":"Master","passcode":"0000","role":"master","enabled":true,"token":"t_master"},"u1":{"label":"Drums","passcode":"1111","role":"musician","enabled":true,"aux_sends":[1],"token":"t_mus"}}}"#,
+        )
+        .unwrap();
+        let auth = AuthManager::new(&auth_file);
+        let ipc = EngineIpcClient::new(&base.join("no.sock"));
+        let (_mtx, mrx) = watch::channel(None);
+        let (etx, _) = tokio::sync::broadcast::channel(16);
+
+        let state = AppState {
+            ipc,
+            auth,
+            scenes: SceneStore::new(&base.join("scenes")),
+            nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            slave_mirror: SlaveMirror::bind_default().await,
+            diagnostics: DiagnosticsState {
+                client_errors: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+                crash_state_path: base.join("crash-state.json"),
+                status_json_path: status_json.clone(),
+                bug_report_bin: std::path::PathBuf::from("/bin/false"),
+                crash_recorder_bin: base.join("no-recorder.sh"),
+            },
+            tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: base.join("no-clock.json"),
+                clock_select_bin: base.join("no-clock-select.py"),
+                runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
+            rack_io: RackIoState {
+                status_path: rack_json,
+                runner: crate::rack_io::RackIoRunner::CustomBin(runner_path),
+            },
+            local_mode: false,
+            default_meter_hz: 30,
+            meter_rx: mrx,
+            events_tx: etx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            start_time: Instant::now(),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        async fn req(port: u16, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let auth_hdr = if token.is_empty() { String::new() } else { format!("Authorization: Bearer {token}\r\n") };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let code = resp.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            let out = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (code, out)
+        }
+
+        // GET /status: 401 unauth, 200 auth
+        assert_eq!(req(port, "GET", "/api/v1/rack-io/status", "", "").await.0, 401);
+        let (c_ok, b_ok) = req(port, "GET", "/api/v1/rack-io/status", "t_mus", "").await;
+        assert_eq!(c_ok, 200);
+        assert!(b_ok.contains("hybrid_local_primary"), "{b_ok}");
+
+        // SHOW MODE locks: /mode, /calibrate, structural /slot -> 423; non-master -> 403
+        assert_eq!(req(port, "POST", "/api/v1/rack-io/mode", "t_mus", r#"{"mode":"local-only"}"#).await.0, 403);
+        assert_eq!(req(port, "POST", "/api/v1/rack-io/mode", "t_master", r#"{"mode":"local-only"}"#).await.0, 423);
+        assert_eq!(req(port, "POST", "/api/v1/rack-io/calibrate/1", "t_master", r#"{"apply_unity":true}"#).await.0, 423);
+        assert_eq!(req(port, "POST", "/api/v1/rack-io/slot/1", "t_master", r#"{"transport":"local"}"#).await.0, 423);
+
+        // Live-safe trim/polarity/bypass allowed even in SHOW MODE -> 200
+        let (c_live, _) = req(port, "POST", "/api/v1/rack-io/slot/1", "t_master", r#"{"in_trim_db":3.5,"polarity_invert":true,"bypass":false}"#).await;
+        assert_eq!(c_live, 200);
+
+        // CONFIG MODE allows /mode & /calibrate
+        std::fs::write(&status_json, r#"{"op_state":"config"}"#).unwrap();
+        let (c_bad, _) = req(port, "POST", "/api/v1/rack-io/mode", "t_master", r#"{"mode":"local-only","role":"master"}"#).await;
+        assert_eq!(c_bad, 400);
+        let (c_m, _) = req(port, "POST", "/api/v1/rack-io/mode", "t_master", r#"{"mode":"hybrid-local","role":"dsp-node","device":"hw:1,0","sample_rate":96000,"integrate":true}"#).await;
+        assert_eq!(c_m, 200);
+        let (c_cal, _) = req(port, "POST", "/api/v1/rack-io/calibrate/1", "t_master", r#"{"apply_unity":true}"#).await;
+        assert_eq!(c_cal, 200);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&base);

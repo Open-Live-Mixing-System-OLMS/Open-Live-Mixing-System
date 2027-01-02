@@ -53,6 +53,13 @@ fi
 if [[ -n "${OLMS_RACK_HEARTBEAT_TARGET:-}" ]]; then
     EXTRA_ARGS+=(--heartbeat-target "${OLMS_RACK_HEARTBEAT_TARGET}")
 fi
+RACK_IO_CONF="${OLMS_RACK_IO_CONF:-/etc/olms/rack-io.json}"
+if [[ -f "${SCRIPT_DIR}/rack-io.py" ]]; then
+    python3 "${SCRIPT_DIR}/rack-io.py" resolve >/dev/null 2>&1 || true
+fi
+if [[ -f "${RACK_IO_CONF}" ]]; then
+    EXTRA_ARGS+=(--rack-io-conf "${RACK_IO_CONF}")
+fi
 
 export JACK_DEFAULT_SERVER="olms"
 export JACK_NO_AUDIO_RESERVATION="1"

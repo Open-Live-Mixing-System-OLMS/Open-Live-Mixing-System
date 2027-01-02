@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include "dsp/rack_headroom.hpp"
+#include "dsp/rack_slot_io.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/lv2_host.hpp"
 #include "rt/crash_handler.hpp"
@@ -90,6 +91,8 @@ struct SlotState {
     std::atomic<uint64_t> last_ns{0};
     std::atomic<uint64_t> max_ns{0};
     std::atomic<uint32_t> latency_samples{0};
+    olms::dsp::SlotIoDsp io_dsp{};
+    uint8_t pdc_group{0};
     std::string target;
     olms::sandbox::SandboxMode sbx_mode{olms::sandbox::SandboxMode::ZeroBlockSync};
 };
@@ -192,6 +195,7 @@ int process_cb(jack_nframes_t nframes, void* arg) noexcept {
         }
 
         const uint64_t s0 = olms::rt::monotonic_ns();
+        st.io_dsp.process_input(out_l, out_r, nframes);
         switch (st.kind) {
             case SlotKind::ClapInProcess:
                 if (st.clap && st.clap->is_loaded()) {
@@ -212,6 +216,7 @@ int process_cb(jack_nframes_t nframes, void* arg) noexcept {
             default:
                 break;
         }
+        st.io_dsp.process_output_and_pdc(out_l, out_r, nframes);
         const uint64_t sdt = olms::rt::monotonic_ns() - s0;
         st.last_ns.store(sdt, std::memory_order_relaxed);
         uint64_t smax = st.max_ns.load(std::memory_order_relaxed);
@@ -502,6 +507,112 @@ int osc_midi_pc_cb(const char*, const char*, lo_arg** argv, int, lo_message, voi
     return 0;
 }
 
+int osc_trim_cb(const char*, const char*, lo_arg** argv, int, lo_message, void* user_data) {
+    auto* app = static_cast<DspNodeApp*>(user_data);
+    const int slot1 = argv[0]->i;
+    if (slot1 >= 1 && static_cast<uint32_t>(slot1) <= app->num_slots) {
+        app->slots[slot1 - 1].io_dsp.set_in_trim_db(argv[1]->f);
+        app->slots[slot1 - 1].io_dsp.set_out_trim_db(argv[2]->f);
+    }
+    return 0;
+}
+
+int osc_polarity_cb(const char*, const char*, lo_arg** argv, int, lo_message, void* user_data) {
+    auto* app = static_cast<DspNodeApp*>(user_data);
+    const int slot1 = argv[0]->i;
+    if (slot1 >= 1 && static_cast<uint32_t>(slot1) <= app->num_slots) {
+        app->slots[slot1 - 1].io_dsp.set_polarity_invert(argv[1]->i != 0);
+    }
+    return 0;
+}
+
+int osc_pdc_delay_cb(const char*, const char*, lo_arg** argv, int, lo_message, void* user_data) {
+    auto* app = static_cast<DspNodeApp*>(user_data);
+    const int slot1 = argv[0]->i;
+    const int delay = argv[1]->i;
+    if (slot1 >= 1 && static_cast<uint32_t>(slot1) <= app->num_slots && delay >= 0) {
+        app->slots[slot1 - 1].io_dsp.set_pdc_delay_samples(static_cast<uint32_t>(delay));
+    }
+    return 0;
+}
+
+void recompute_group_pdc(DspNodeApp& app) noexcept {
+    uint32_t lats[kMaxSlots]{};
+    uint8_t gids[kMaxSlots]{};
+    uint32_t delays[kMaxSlots]{};
+    for (uint32_t s = 0; s < app.num_slots; ++s) {
+        lats[s] = app.slots[s].latency_samples.load(std::memory_order_relaxed);
+        gids[s] = app.slots[s].pdc_group;
+    }
+    olms::dsp::compute_linked_group_pdc(lats, gids, app.num_slots, delays);
+    for (uint32_t s = 0; s < app.num_slots; ++s) {
+        app.slots[s].io_dsp.set_pdc_delay_samples(delays[s]);
+    }
+}
+
+static bool json_extract_num(const std::string& obj, const char* key, double& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = obj.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = obj.find(':', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
+    char* end = nullptr;
+    const double v = std::strtod(obj.c_str() + pos, &end);
+    if (end == obj.c_str() + pos) return false;
+    out = v;
+    return true;
+}
+
+static bool json_extract_bool(const std::string& obj, const char* key, bool& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = obj.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = obj.find(':', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
+    if (obj.compare(pos, 4, "true") == 0) { out = true; return true; }
+    if (obj.compare(pos, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+void load_rack_io_conf(DspNodeApp& app, const std::string& path) {
+    if (path.empty()) return;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string body = oss.str();
+    size_t arr = body.find("\"slots\"");
+    if (arr == std::string::npos) return;
+    arr = body.find('[', arr);
+    if (arr == std::string::npos) return;
+    size_t pos = arr + 1;
+    while (pos < body.size()) {
+        const size_t ob = body.find('{', pos);
+        const size_t cb_end = body.find(']', pos);
+        if (ob == std::string::npos || (cb_end != std::string::npos && ob > cb_end)) break;
+        const size_t oe = body.find('}', ob + 1);
+        if (oe == std::string::npos) break;
+        const std::string obj = body.substr(ob, oe - ob + 1);
+        pos = oe + 1;
+        double sid_d = 0.0;
+        if (!json_extract_num(obj, "slot_id", sid_d)) continue;
+        const int sid = static_cast<int>(sid_d);
+        if (sid < 1 || static_cast<uint32_t>(sid) > app.num_slots) continue;
+        SlotState& st = app.slots[sid - 1];
+        double v = 0.0;
+        if (json_extract_num(obj, "in_trim_db", v)) st.io_dsp.set_in_trim_db(static_cast<float>(v));
+        if (json_extract_num(obj, "out_trim_db", v)) st.io_dsp.set_out_trim_db(static_cast<float>(v));
+        bool b = false;
+        if (json_extract_bool(obj, "polarity_invert", b)) st.io_dsp.set_polarity_invert(b);
+        if (json_extract_bool(obj, "bypass", b)) st.bypass.store(b, std::memory_order_relaxed);
+        if (json_extract_num(obj, "pdc_group", v) && v >= 0.0 && v <= 255.0) st.pdc_group = static_cast<uint8_t>(v);
+    }
+}
+
 void write_json_escaped(FILE* f, const std::string& s) noexcept {
     std::fputc('"', f);
     for (char c : s) {
@@ -605,8 +716,12 @@ void write_status_json(const std::string& path,
         std::fprintf(f, "    {\"slot\": %u, \"kind\": \"%s\", \"target\": ", s + 1, slot_kind_str(st.kind));
         write_json_escaped(f, st.target);
         std::fprintf(f,
-                     ", \"bypass\": %s, \"max_us\": %.2f, \"cpu_pct\": %.2f, \"latency_samples\": %u, \"latency_ms\": %.3f, \"air_meters\": %.3f}%s\n",
+                     ", \"bypass\": %s, \"in_trim_db\": %.2f, \"out_trim_db\": %.2f, \"polarity_invert\": %s, \"pdc_delay_samples\": %u, \"max_us\": %.2f, \"cpu_pct\": %.2f, \"latency_samples\": %u, \"latency_ms\": %.3f, \"air_meters\": %.3f}%s\n",
                      st.bypass.load(std::memory_order_relaxed) ? "true" : "false",
+                     st.io_dsp.in_trim_db(),
+                     st.io_dsp.out_trim_db(),
+                     st.io_dsp.polarity_invert() ? "true" : "false",
+                     st.io_dsp.pdc_delay_samples(),
                      smax_us,
                      spct,
                      lat_fr,
@@ -625,6 +740,7 @@ void reload_plugins_for_rate(DspNodeApp& app, uint32_t new_sr, uint32_t new_bs) 
     ::usleep(10000); // let any in-flight RT callback finish cleanly in bypass
     for (uint32_t s = 0; s < app.num_slots; ++s) {
         SlotState& st = app.slots[s];
+        st.io_dsp.prepare(new_sr);
         if (st.kind == SlotKind::Bypass || st.target.empty()) continue;
         const SlotKind k = st.kind;
         const std::string tgt = st.target;
@@ -639,6 +755,7 @@ void reload_plugins_for_rate(DspNodeApp& app, uint32_t new_sr, uint32_t new_bs) 
     app.max_cb_ns.store(0, std::memory_order_relaxed);
     app.hist_count.store(0, std::memory_order_relaxed);
     app.hist_idx.store(0, std::memory_order_relaxed);
+    recompute_group_pdc(app);
     app.sr_changes.fetch_add(1, std::memory_order_relaxed);
     app.reloading.store(false, std::memory_order_release);
 }
@@ -654,6 +771,7 @@ void print_usage(const char* argv0) {
                  "  --io-core <id>                   Pin Core 0 housekeeping/OSC thread (default: 0)\n"
                  "  --cpu-ceiling <60..80>           DSP headroom safety ceiling %% (default: 70)\n"
                  "  --state-dir <path>               Rack state/scenes directory (default: /var/lib/olms/rack)\n"
+                 "  --rack-io-conf <path>            Optional ADR-016 rack-io.json for slot trim/polarity/PDC\n"
                  "  --osc-port <port>                Optional Core 0 OSC listener port (0 = off)\n"
                  "  --heartbeat-target <host:port>   Optional outbound OSC /olms/rack/heartbeat\n"
                  "  --status-file <path>             Write 1 Hz JSON telemetry\n"
@@ -680,6 +798,7 @@ int main(int argc, char** argv) {
     int io_core = 0;
     double cpu_ceiling = 70.0;
     std::string state_dir = "/var/lib/olms/rack";
+    std::string rack_io_conf{};
     int osc_port = 0;
     std::string hb_target{};
     std::string status_file = "/run/olms/dsp-node.json";
@@ -721,6 +840,8 @@ int main(int argc, char** argv) {
             cpu_ceiling = std::atof(argv[++i]);
         } else if (std::strcmp(a, "--state-dir") == 0 && i + 1 < argc) {
             state_dir = argv[++i];
+        } else if (std::strcmp(a, "--rack-io-conf") == 0 && i + 1 < argc) {
+            rack_io_conf = argv[++i];
         } else if (std::strcmp(a, "--osc-port") == 0 && i + 1 < argc) {
             osc_port = std::atoi(argv[++i]);
         } else if (std::strcmp(a, "--heartbeat-target") == 0 && i + 1 < argc) {
@@ -806,7 +927,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "WARN: --dsp-node canonical sample rate is 48000 Hz (JACK reports %u Hz)\n", sr);
     }
 
+    load_rack_io_conf(app, rack_io_conf);
     for (uint32_t s = 0; s < num_slots; ++s) {
+        app.slots[s].io_dsp.prepare(sr);
         char n[32];
         std::snprintf(n, sizeof(n), "slot_%u_in_L", s + 1);
         app.slots[s].in_l = jack_port_register(client, n, JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
@@ -835,6 +958,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    recompute_group_pdc(app);
     if (mlock_enabled && !olms::rt::lock_and_prefault_memory(true)) {
         std::fprintf(stderr, "WARN: mlockall failed (continuing without memory lock)\n");
     }
@@ -887,6 +1011,9 @@ int main(int argc, char** argv) {
             lo_server_add_method(osc_srv, "/olms/rack/bypass", "ii", &osc_bypass_cb, &app);
             lo_server_add_method(osc_srv, "/olms/rack/scene", "s", &osc_scene_cb, &app);
             lo_server_add_method(osc_srv, "/olms/rack/midi_pc", "i", &osc_midi_pc_cb, &app);
+            lo_server_add_method(osc_srv, "/olms/rack/trim", "iff", &osc_trim_cb, &app);
+            lo_server_add_method(osc_srv, "/olms/rack/polarity", "ii", &osc_polarity_cb, &app);
+            lo_server_add_method(osc_srv, "/olms/rack/pdc_delay", "ii", &osc_pdc_delay_cb, &app);
             std::fprintf(stdout, "[rack] OSC listener ready on UDP :%d\n", osc_port);
         } else {
             std::fprintf(stderr, "WARN: failed opening OSC listener on UDP :%d\n", osc_port);
