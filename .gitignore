@@ -1,30 +1,18 @@
 PROJECT_SPECS.md
 x-console_specs.md
 .clinerules
-~/Desktop/OLMS-Startup.desktop
-scripts/ardour_launcher_final.sh
+AppuntiFra.MD
 
-# Ardour session files (generated automatically, machine-specific)
+# Generated Ardour session files (machine-specific)
 *.ardour
 *.ardour.bak
 instant.xml
 
-# Ardour session template directory (exclude all files in this directory)
-!engine/session-template/OLMS-POC/OLMS-POC.ardour
-engine/session-template/OLMS-POC/*.ardour.bak
-engine/session-template/OLMS-POC/instant.xml
-
-# To get the base Ardour session template, use the file at:
-# engine/session-template/OLMS-POC/OLMS-POC.ardour
-
-# Appunti personali
-AppuntiFra.MD
-
-# Compiled binaries (OLMS DIY builds from source; X-OLMS ships pre-compiled)
+# Compiled binaries (built locally from source)
 src/media-gateway/olms-media-gateway
 src/media-gateway/*.o
 
-# olms-engine & Phase B olms-control-hub (source-only in OLMS-Core; binaries built in X-OLMS)
+# Native audio engine & control hub build artifacts
 src/olms-engine/build/
 src/olms-engine/build-*/
 src/olms-engine/olms-engine
@@ -33,12 +21,12 @@ src/olms-engine/olms-dsp-node
 src/olms-engine/test_*
 src/olms-engine/*.o
 src/olms-engine/*.a
-src/olms-control-hub/target/
 src/olms-engine/*.clap
+src/olms-control-hub/target/
 src/olms-control-hub/vendor/
 src/olms-control-hub/.cargo/config.toml
 
-# Core 0 Stereo Media Player (source-only in OLMS-Core; binaries built in X-OLMS)
+# Core 0 stereo media player build artifacts
 src/media-player/olms-player
 src/media-player/*.o
 src/media-player/test_*
