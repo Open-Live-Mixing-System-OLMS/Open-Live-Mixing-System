@@ -1154,9 +1154,21 @@ module.exports = {
                         sendFn("/olms/ext/master/fader", [fArg(masterState.fader)]);
                         sendFn("/olms/ext/master/mute", [iArg(masterState.mute)]);
                     } else if (Array.isArray(prof.aux_sends)) {
+                        const vis = Array.isArray(prof.visible_channels) && prof.visible_channels.length > 0
+                            ? prof.visible_channels
+                            : null;
                         for (const auxId of prof.aux_sends) {
                             const ast = ssidOf(auxName(auxId)) != null ? ensureStripState(ssidOf(auxName(auxId))) : null;
                             if (ast) sendFn(`/olms/ext/aux/${auxId}/fader`, [fArg(ast.fader)]);
+                            for (let ch = 1; ch <= tierSpec.inputs; ch++) {
+                                if (vis && !vis.includes(ch)) continue;
+                                const chSsid = ssidOf(chName(ch));
+                                const sendIdx = chSsid != null ? findSendIdxByTarget(chSsid, auxName(auxId)) : null;
+                                const sObj = sendIdx != null ? sendsBySsid[chSsid][sendIdx] : null;
+                                if (sObj) {
+                                    sendFn(`/olms/ext/aux/${auxId}/ch/${ch}/fader`, [fArg(sObj.fader)]);
+                                }
+                            }
                         }
                     }
                 },

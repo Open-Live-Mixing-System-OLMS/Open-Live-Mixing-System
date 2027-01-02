@@ -1,0 +1,23 @@
+{
+  "id": "hid-more-me-aux1",
+  "name": "USB HID More Me Personal Monitor Controller (Example - Opt-In)",
+  "protocol": "hid_more_me",
+  "enabled": false,
+  "role": "musician",
+  "aux_id": 1,
+  "aux_sends": [1],
+  "device_by_path": "pci-0000:00:14.0-usb-0:8.4:1.0-event-mouse",
+  "me_channels": [1],
+  "band_channels": [2, 3, 4, 5, 6, 7, 8],
+  "default_fader": 0.75,
+  "step": 0.05,
+  "invert_wheel": false,
+  "me_max_fader": 0.90,
+  "band_max_fader": 0.85,
+  "min_fader": 0.0,
+  "middle_click_reset": true,
+  "enable_left_button": false,
+  "enable_right_button": false,
+  "osc_target": "webui",
+  "notes": "Disabled by default so maintenance mice are never grabbed. Run `olms probe-hid --listen 8` to find your exact by-path port, plug it into a separate USB host controller from the audio interface, then copy/edit and set enabled=true. Use osc_target=\"engine\" for headless Slave nodes without olms-webui."
+}

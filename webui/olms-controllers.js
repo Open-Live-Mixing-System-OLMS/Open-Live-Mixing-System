@@ -160,6 +160,14 @@ function createControllerHub(deps) {
             try {
                 const obj = JSON.parse(fs.readFileSync(path.join(ctrlDir, f), "utf8"));
                 if (obj && obj.id && obj.enabled !== false) {
+                    if (obj.protocol === "hid_more_me" && obj.enabled !== true) continue;
+                    if (obj.protocol === "hid_more_me") {
+                        if (!obj.role) obj.role = "musician";
+                        if (obj.aux_id != null && (!Array.isArray(obj.aux_sends) || obj.aux_sends.length === 0)) {
+                            const aid = Math.trunc(Number(obj.aux_id));
+                            if (aid >= 1 && aid <= 16) obj.aux_sends = [aid];
+                        }
+                    }
                     next.set(String(obj.id), obj);
                 }
             } catch (err) {

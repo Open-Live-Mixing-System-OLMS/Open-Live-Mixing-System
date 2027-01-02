@@ -86,6 +86,7 @@ fi
 # 2. Ensure audio & realtime groups exist before sysusers/usermod
 getent group audio >/dev/null 2>&1 || groupadd -r audio
 getent group realtime >/dev/null 2>&1 || groupadd -r realtime
+getent group input >/dev/null 2>&1 || groupadd -r input
 
 # 3. Install OLMS Core v2.0 files (copy mode so system user 'olms' can execute
 # them even when the repo lives inside a 0700 home directory)
@@ -100,7 +101,7 @@ if [[ "${OLMS_CUR_HOME}" != "/var/lib/olms" || "${OLMS_CUR_SHELL}" != "/usr/bin/
     usermod -d /var/lib/olms -s /usr/bin/nologin olms
     echo "[OLMS] Updated 'olms' home=${OLMS_CUR_HOME}->/var/lib/olms shell=${OLMS_CUR_SHELL}->/usr/bin/nologin"
 fi
-usermod -aG audio,realtime olms
+usermod -aG audio,realtime,input olms
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/olms.conf
 mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control /var/lib/olms/sponsor-pack /var/lib/olms/scenes /var/lib/olms/media /var/lib/olms/playlists /var/lib/olms/multitrack-markers /mnt/olms-rec/media
 if [[ -d /usr/share/olms/assets/founding-angels && -x /usr/share/olms/tools/olms-sponsor-pack.py ]]; then

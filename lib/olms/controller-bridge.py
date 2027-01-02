@@ -15,13 +15,16 @@
 #
 # Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
-"""Hot-plug safe ALSA Sequencer MIDI/MCU <-> OLMS External OSC bridge (Core 0).
+"""Hot-plug safe ALSA Sequencer MIDI/MCU & USB HID "More Me" bridge (Core 0).
 
-Zero third-party Python packages required: uses ctypes against libasound.so.2.
-Translates profiles loaded from /etc/olms/controllers/*.json (MCU & Generic MIDI)
-bidirectionally against the OLMS external OSC hub (127.0.0.1:8001).
+Zero third-party Python packages required: uses ctypes against libasound.so.2
+and stdlib struct/fcntl/select for opt-in /dev/input/by-path HID controllers.
+Translates profiles loaded from /etc/olms/controllers/*.json (MCU, Generic MIDI,
+and HID "More Me") bidirectionally against the OLMS external OSC hub (:8001) or
+direct Slave olms-engine (:3819) for headless HID nodes.
 """
 
+import argparse
 import ctypes
 import json
 import os
@@ -29,10 +32,15 @@ import re
 import select
 import signal
 import socket
-import struct
 import sys
 import time
 from pathlib import Path
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from hid_more_me import HidMoreMeManager, osc_decode, osc_encode, probe_hid
 
 # ALSA sequencer constants (linux/sound/asequencer.h)
 SND_SEQ_OPEN_DUPLEX = 3
@@ -96,63 +104,6 @@ class SndSeqEvent(ctypes.Structure):
     ]
 
 
-def _osc_pad(data: bytes) -> bytes:
-    rem = len(data) % 4
-    return data if rem == 0 else data + (b"\x00" * (4 - rem))
-
-
-def osc_encode(address: str, *args) -> bytes:
-    out = _osc_pad(address.encode("utf-8") + b"\x00")
-    tags = ","
-    body = bytearray()
-    for a in args:
-        if isinstance(a, bool):
-            tags += "i"
-            body += struct.pack(">i", 1 if a else 0)
-        elif isinstance(a, int):
-            tags += "i"
-            body += struct.pack(">i", a)
-        elif isinstance(a, float):
-            tags += "f"
-            body += struct.pack(">f", a)
-        else:
-            tags += "s"
-            body += _osc_pad(str(a).encode("utf-8") + b"\x00")
-    return out + _osc_pad(tags.encode("utf-8") + b"\x00") + bytes(body)
-
-
-def _read_cstr(buf: bytes, off: int):
-    end = buf.find(b"\x00", off)
-    if end == -1:
-        end = len(buf)
-    s = buf[off:end].decode("utf-8", errors="ignore")
-    nxt = end + 1
-    nxt += (4 - (nxt % 4)) % 4
-    return s, nxt
-
-
-def osc_decode(buf: bytes):
-    if len(buf) < 4 or buf[0:1] != b"/":
-        return None
-    addr, off = _read_cstr(buf, 0)
-    if off >= len(buf):
-        return addr, []
-    tags, off = _read_cstr(buf, off)
-    if not tags.startswith(","):
-        return addr, []
-    args = []
-    for t in tags[1:]:
-        if t == "i" and off + 4 <= len(buf):
-            args.append(struct.unpack(">i", buf[off:off + 4])[0])
-            off += 4
-        elif t == "f" and off + 4 <= len(buf):
-            args.append(struct.unpack(">f", buf[off:off + 4])[0])
-            off += 4
-        elif t == "s":
-            s, off = _read_cstr(buf, off)
-            args.append(s)
-    return addr, args
-
 
 class AlsaMidiBridge:
     def __init__(self, ctrl_dir: Path, osc_host: str, osc_port: int):
@@ -189,7 +140,13 @@ class AlsaMidiBridge:
         if self.port_id < 0:
             raise RuntimeError(f"snd_seq_create_simple_port failed: {self.port_id}")
 
+        self.status_file = Path(os.environ.get("OLMS_CONTROLLERS_STATUS_FILE", "/run/olms/controllers.json"))
+        self.last_status_sig = ""
+        self.last_status_ts = 0.0
+        self.hid = HidMoreMeManager(ctrl_dir)
+
         self.load_profiles()
+        self.hid.load_profiles(force=True)
 
     def _bind_alsa(self):
         a = self.alsa
@@ -474,18 +431,56 @@ class AlsaMidiBridge:
                     ccv = int(round(max(0.0, min(1.0, float(v0))) * 127.0))
                     self.send_midi_event(SND_SEQ_EVENT_CONTROLLER, int(prof.get("midi_channel", 0)), int(prof.get("master_cc", 9)), ccv)
 
+    def write_status(self, force: bool = False, running: bool = True):
+        now = time.monotonic()
+        if not force and (now - self.last_status_ts) < 0.5:
+            return
+        hid_status = self.hid.get_status()
+        sig = json.dumps({
+            "running": running,
+            "midi": sorted(v["name"] for v in self.connected.values()),
+            "hid": hid_status,
+        }, sort_keys=True)
+        if not force and sig == self.last_status_sig and (now - self.last_status_ts) < 5.0:
+            return
+        payload = {
+            "updated_at": time.time(),
+            "running": running,
+            "osc_hub": f"{self.osc_target[0]}:{self.osc_target[1]}",
+            "midi_connected": [
+                {"name": v["name"], "profile": v["profile"].get("id", "")}
+                for v in self.connected.values()
+            ],
+            "hid": hid_status,
+        }
+        try:
+            self.status_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.status_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.status_file)
+            self.last_status_sig = sig
+            self.last_status_ts = now
+        except OSError:
+            pass
+
     def run(self):
         print(f"[OLMS CTRL BRIDGE] Started ALSA seq {self.client_id}:{self.port_id} -> OSC {self.osc_target[0]}:{self.osc_target[1]}", flush=True)
         self.register_osc("mcu-8ch")
+        self.hid.scan_hotplug()
+        self.write_status(force=True, running=True)
         ev_ptr = ctypes.POINTER(SndSeqEvent)()
         while self.running:
             now = time.monotonic()
             if now - self.last_scan >= 0.8:
                 self.last_scan = now
                 self.scan_hotplug()
+                self.hid.load_profiles()
+                self.hid.scan_hotplug()
+                self.write_status(force=False, running=True)
             if now - self.last_reg >= 30.0:
                 self.last_reg = now
                 self.register_osc("mcu-8ch")
+                self.hid.refresh_registrations()
 
             # Drain ALSA MIDI events (non-blocking)
             while True:
@@ -497,19 +492,33 @@ class AlsaMidiBridge:
                 except Exception as exc:
                     print(f"[OLMS CTRL BRIDGE] MIDI handle error: {exc}", flush=True)
 
-            # Drain OSC feedback packets
-            rlist, _, _ = select.select([self.sock], [], [], 0.02)
-            if rlist:
-                while True:
-                    try:
-                        pkt, _ = self.sock.recvfrom(4096)
-                        self.handle_osc_feedback(pkt)
-                    except BlockingIOError:
-                        break
-                    except OSError:
-                        break
+            # Drain OSC feedback packets and opt-in HID events
+            sock_fd = self.sock.fileno()
+            watch_fds = [sock_fd] + self.hid.select_fds()
+            try:
+                rlist, _, _ = select.select(watch_fds, [], [], 0.02)
+            except (OSError, ValueError):
+                rlist = []
+            hid_activity = False
+            for rfd in rlist:
+                if rfd == sock_fd:
+                    while True:
+                        try:
+                            pkt, _ = self.sock.recvfrom(4096)
+                            self.handle_osc_feedback(pkt)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                else:
+                    self.hid.handle_readable(rfd)
+                    hid_activity = True
+            if hid_activity:
+                self.write_status(force=False, running=True)
 
         try:
+            self.hid.close_all()
+            self.write_status(force=True, running=False)
             self.send_osc("/olms/ext/unregister", 1)
             self.sock.close()
             self.alsa.snd_seq_close(self.seq)
@@ -519,6 +528,14 @@ class AlsaMidiBridge:
 
 
 def main():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--probe-hid", action="store_true", help="List /dev/input/by-path HID devices")
+    parser.add_argument("--listen", type=float, default=0.0, help="Listen N seconds for scroll wheel events")
+    parser.add_argument("--json", action="store_true", help="Output JSON for --probe-hid")
+    args = parser.parse_args()
+    if args.probe_hid:
+        sys.exit(probe_hid(listen_secs=max(0.0, args.listen), as_json=args.json))
+
     ctrl_dir = Path(os.environ.get("OLMS_CONTROLLERS_DIR", "/etc/olms/controllers"))
     osc_port = int(os.environ.get("OLMS_CTRL_OSC_PORT", "8001"))
     bridge = AlsaMidiBridge(ctrl_dir, "127.0.0.1", osc_port)

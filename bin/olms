@@ -79,6 +79,7 @@ Operation & Profiles:
   set-profile [args]      Generate & cache active tier session (8..48ch)
   probe-audio [args]      Inspect USB/PCIe/FireWire audio interface(s) & FW status
   probe-usb [args]        Inspect USB audio interface(s) (+ optional --test-jack)
+  probe-hid [args]        List/listen USB HID input devices (by-path) for More Me
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
   tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
   media-gateway <action>  Control Core 0 WebRTC gateway (start|stop|status)
@@ -599,6 +600,7 @@ case "${1:-}" in
         ;;
     probe-audio)  shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-audio "$@" ;;
     probe-usb)    shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-usb "$@" ;;
+    probe-hid)    shift; exec python3 "${OLMS_LIB_DIR}/controller-bridge.py" --probe-hid "$@" ;;
     auth-validate) shift; exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" "$@" ;;
     tls-init)      shift; exec "${OLMS_TOOLS_DIR}/olms-tls-init.sh" "$@" ;;
     media-gateway) shift; cmd_media_gateway "$@" ;;

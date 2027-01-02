@@ -15,13 +15,14 @@
 # Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
 [Unit]
-Description=OLMS External MIDI/MCU Control Surface Bridge (Core 0, hot-plug safe)
+Description=OLMS External MIDI/MCU & USB HID More-Me Control Bridge (Core 0, hot-plug safe)
 After=olms-webui.service
 
 [Service]
 Type=simple
 User=olms
 Group=audio
+SupplementaryGroups=input
 Slice=system.slice
 AllowedCPUs=0
 ExecStart=/usr/lib/olms/controller-bridge.py

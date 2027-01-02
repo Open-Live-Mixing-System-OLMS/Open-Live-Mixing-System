@@ -107,7 +107,7 @@ if [[ ! -e "${DESTDIR}/etc/olms/network.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/network.conf.example" "${DESTDIR}/etc/olms/network.conf"
 fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
-for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json README.md; do
+for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json hid-more-me-example.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
         install -m 0644 "${REPO_ROOT}/config/controllers/${cf}" "${DESTDIR}/etc/olms/controllers/${cf}"
     fi
@@ -160,6 +160,7 @@ LIB_EXEC_FILES=(
     "webui-start.sh"
     "control-hub-start.sh"
     "controller-bridge.py"
+    "hid_more_me.py"
     "media-gateway-start.sh"
     "player-start.sh"
     "net-setup.sh"
