@@ -224,10 +224,23 @@ def test_2_rust_control_hub_osc_proxy():
         else:
             raise AssertionError("olms-control-hub did not become ready")
 
+        def recv_expected(sock, expected_addr):
+            end = time.time() + 2.0
+            while time.time() < end:
+                sock.settimeout(max(0.05, end - time.time()))
+                data, _ = sock.recvfrom(1024)
+                a, args = decode_osc(data)
+                if a == expected_addr:
+                    return a, args
+                if a.startswith("/olms/ch/"):
+                    # Background SlaveMirror initial DSP sync on stagebox discovery
+                    continue
+                raise AssertionError(f"unexpected OSC {a} {args} (wanted {expected_addr})")
+            raise AssertionError(f"timed out waiting for {expected_addr}")
+
         # Valid proxy forward over UDP
         cli.sendto(encode_osc("/olms/node/stage-1/strip/fader", [1, 0.75]), ("127.0.0.1", osc_port))
-        pkt, _ = rx_sock.recvfrom(1024)
-        addr, args = decode_osc(pkt)
+        addr, args = recv_expected(rx_sock, "/strip/fader")
         assert addr == "/strip/fader" and args == [1, 0.75], (addr, args)
         ack, _ = cli.recvfrom(1024)
         a_addr, a_args = decode_osc(ack)
@@ -237,8 +250,7 @@ def test_2_rust_control_hub_osc_proxy():
         time.sleep(0.05)
         write_nodes(slave_port2)
         cli.sendto(encode_osc("/olms/node/stage-1/strip/mute", [2, 1]), ("127.0.0.1", osc_port))
-        pkt2, _ = rx_sock2.recvfrom(1024)
-        addr2, args2 = decode_osc(pkt2)
+        addr2, args2 = recv_expected(rx_sock2, "/strip/mute")
         assert addr2 == "/strip/mute" and args2 == [2, 1], (addr2, args2)
         ack2, _ = cli.recvfrom(1024)
         assert decode_osc(ack2)[0] == "/olms/osc/proxy_ack"
@@ -282,8 +294,7 @@ def test_2_rust_control_hub_osc_proxy():
         with urllib.request.urlopen(req_ok, timeout=1.0) as r:
             res_ok = json.loads(r.read().decode("utf-8"))
         assert res_ok["ok"] is True
-        pkt3, _ = rx_sock2.recvfrom(1024)
-        assert decode_osc(pkt3) == ("/strip/send/fader", [2, 1, 0.5])
+        assert recv_expected(rx_sock2, "/strip/send/fader") == ("/strip/send/fader", [2, 1, 0.5])
 
         req_forb = urllib.request.Request(
             f"http://127.0.0.1:{http_port}/api/v1/nodes/stage-1/osc",

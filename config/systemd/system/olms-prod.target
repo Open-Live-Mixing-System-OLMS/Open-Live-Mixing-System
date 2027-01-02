@@ -16,7 +16,7 @@
 
 [Unit]
 Description=OLMS Production Headless Mixer Target
-Wants=olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service olms-player.service olms-aoip-bridge.service olms-aoip-mirror.service
+Wants=olms-usb-auth-reset.service olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service olms-player.service olms-aoip-bridge.service olms-aoip-mirror.service
 After=multi-user.target sound.target
 
 [Install]

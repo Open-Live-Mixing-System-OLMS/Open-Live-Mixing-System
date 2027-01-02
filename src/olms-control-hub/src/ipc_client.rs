@@ -503,11 +503,73 @@ impl EngineIpcClient {
     }
 
     pub async fn refresh_summary(&self) -> Result<StateSummaryPayload, IpcError> {
+        let prev_gen = self.snapshot.read().await.summary.scene_generation;
         let reply = self.rpc(CtrlOpcode::GetStateSummary, &[]).await?;
         let summary: StateSummaryPayload = read_struct(&reply)
             .ok_or_else(|| IpcError::Protocol("short StateSummaryPayload".to_string()))?;
+
+        // Sync out-of-band engine updates (e.g., direct UDP OSC on :3819) whenever
+        // scene_generation advances, keeping all RPC awaits outside write locks.
+        let (new_global, new_aux_mask, new_channels) = if summary.scene_generation != prev_gen {
+            let gl_req = GetSceneChunkReq {
+                kind: SceneChunkKind::Global as u32,
+                start_idx: 0,
+                count: 1,
+            };
+            let global = match self.rpc(CtrlOpcode::GetSceneChunk, as_bytes(&gl_req)).await {
+                Ok(bytes) => decode_chunk_items::<GlobalSceneState>(&bytes)
+                    .ok()
+                    .and_then(|v| v.into_iter().next()),
+                Err(_) => None,
+            };
+
+            let dd_req = GetSceneChunkReq {
+                kind: SceneChunkKind::DualDeskAux as u32,
+                start_idx: 0,
+                count: 1,
+            };
+            let aux_mask = match self.rpc(CtrlOpcode::GetSceneChunk, as_bytes(&dd_req)).await {
+                Ok(bytes) => decode_chunk_items::<crate::protocol::DualDeskAuxState>(&bytes)
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .map(|d| d.aux_mon_mask),
+                Err(_) => None,
+            };
+
+            let ch_req = GetSceneChunkReq {
+                kind: SceneChunkKind::Channels as u32,
+                start_idx: 0,
+                count: NUM_CHANNELS as u32,
+            };
+            let channels = match self.rpc(CtrlOpcode::GetSceneChunk, as_bytes(&ch_req)).await {
+                Ok(bytes) => decode_chunk_items::<ChannelStateItem>(&bytes).ok(),
+                Err(_) => None,
+            };
+            (global, aux_mask, channels)
+        } else {
+            (None, None, None)
+        };
+
         let mut sguard = self.snapshot.write().await;
         sguard.summary = summary;
+        if let Some(gl) = new_global {
+            sguard.global = gl;
+        }
+        if let Some(mask) = new_aux_mask {
+            sguard.aux_mon_mask = mask;
+        }
+        if let Some(chs) = new_channels {
+            if chs.len() == NUM_CHANNELS {
+                for (i, c) in chs.iter().enumerate() {
+                    if let Some(dsp) = sguard.foh_dsp.get_mut(i) {
+                        dsp.trim_gain = c.trim_gain;
+                        dsp.polarity = (c.flags & SCENE_FLAG_CH_POLARITY) != 0;
+                        dsp.order = c.order;
+                    }
+                }
+                sguard.channels = chs;
+            }
+        }
         Ok(summary)
     }
 
@@ -807,4 +869,130 @@ fn decode_chunk_items<T: Copy>(bytes: &[u8]) -> Result<Vec<T>, IpcError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use tokio::net::UnixListener;
+
+    fn pack_chunk<T: Copy>(kind: u32, start_idx: u32, total: u32, gen: u64, items: &[T]) -> Vec<u8> {
+        let hdr = GetSceneChunkReplyHeader {
+            kind,
+            start_idx,
+            count: items.len() as u32,
+            total,
+            scene_generation: gen,
+        };
+        let mut out = Vec::with_capacity(
+            std::mem::size_of::<GetSceneChunkReplyHeader>() + items.len() * std::mem::size_of::<T>(),
+        );
+        out.extend_from_slice(as_bytes(&hdr));
+        for it in items {
+            out.extend_from_slice(as_bytes(it));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn refresh_summary_resyncs_console_mode_on_scene_gen_change() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "olms_ipc_sync_test_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let gen = Arc::new(AtomicU64::new(1));
+        let console_mode = Arc::new(AtomicU32::new(0));
+        let gen_srv = gen.clone();
+        let mode_srv = console_mode.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            loop {
+                let mut hbuf = [0u8; std::mem::size_of::<CtrlHeader>()];
+                if stream.read_exact(&mut hbuf).await.is_err() {
+                    break;
+                }
+                let h: CtrlHeader = read_struct(&hbuf).unwrap();
+                let mut req_body = vec![0u8; h.payload_len as usize];
+                if !req_body.is_empty() && stream.read_exact(&mut req_body).await.is_err() {
+                    break;
+                }
+                let g = gen_srv.load(Ordering::Acquire);
+                let cm = mode_srv.load(Ordering::Acquire) as u8;
+                let reply_body = if h.opcode == CtrlOpcode::Hello as u16 {
+                    Vec::new()
+                } else if h.opcode == CtrlOpcode::GetStateSummary as u16 {
+                    let mut sum = StateSummaryPayload::default();
+                    sum.scene_generation = g;
+                    as_bytes(&sum).to_vec()
+                } else if h.opcode == CtrlOpcode::GetSceneChunk as u16 {
+                    let req: GetSceneChunkReq = read_struct(&req_body).unwrap();
+                    if req.kind == SceneChunkKind::Channels as u32 {
+                        let items = vec![ChannelStateItem::default(); NUM_CHANNELS];
+                        pack_chunk(req.kind, 0, NUM_CHANNELS as u32, g, &items)
+                    } else if req.kind == SceneChunkKind::Buses as u32 {
+                        let items = vec![BusStateItem::default(); TOTAL_BUSES];
+                        pack_chunk(req.kind, 0, TOTAL_BUSES as u32, g, &items)
+                    } else if req.kind == SceneChunkKind::Global as u32 {
+                        let mut gs = GlobalSceneState::default();
+                        gs.console_mode = cm;
+                        pack_chunk(req.kind, 0, 1, g, &[gs])
+                    } else if req.kind == SceneChunkKind::ChAuxSends as u32 {
+                        let count = req.count.min((TOTAL_CH_AUX_SENDS as u32).saturating_sub(req.start_idx));
+                        let items = vec![0.0f32; count as usize];
+                        pack_chunk(req.kind, req.start_idx, TOTAL_CH_AUX_SENDS as u32, g, &items)
+                    } else if req.kind == SceneChunkKind::DualDeskAux as u32 {
+                        let mut dd = crate::protocol::DualDeskAuxState::default();
+                        dd.console_mode = cm;
+                        dd.aux_mon_mask = 0x00FF;
+                        pack_chunk(req.kind, 0, 1, g, &[dd])
+                    } else if req.kind == SceneChunkKind::MonChannels as u32 {
+                        let items = vec![MonChannelStateItem::default(); NUM_CHANNELS];
+                        pack_chunk(req.kind, 0, NUM_CHANNELS as u32, g, &items)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let rh = CtrlHeader {
+                    magic: CTRL_MAGIC,
+                    version: CTRL_VERSION,
+                    opcode: CtrlOpcode::ReplyOk as u16,
+                    seq: h.seq,
+                    payload_len: reply_body.len() as u32,
+                };
+                if stream.write_all(as_bytes(&rh)).await.is_err() {
+                    break;
+                }
+                if !reply_body.is_empty() && stream.write_all(&reply_body).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ipc = EngineIpcClient::new(sock_path.clone());
+        ipc.connect_and_hydrate().await.unwrap();
+        assert!(!ipc.snapshot.read().await.is_dual_engineer());
+
+        // Simulate out-of-band engine update (e.g., raw UDP OSC /olms/console/mode 1)
+        console_mode.store(1, Ordering::Release);
+        gen.store(2, Ordering::Release);
+        ipc.refresh_summary().await.unwrap();
+        assert!(ipc.snapshot.read().await.is_dual_engineer());
+        assert_eq!(ipc.snapshot.read().await.aux_mon_mask, 0x00FF);
+
+        // Simulate reverting back to Single Engineer
+        console_mode.store(0, Ordering::Release);
+        gen.store(3, Ordering::Release);
+        ipc.refresh_summary().await.unwrap();
+        assert!(!ipc.snapshot.read().await.is_dual_engineer());
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }

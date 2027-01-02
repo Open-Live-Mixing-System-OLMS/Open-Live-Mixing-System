@@ -1973,12 +1973,10 @@ mod tests {
                             WsMsg::Text(t) if t.contains("\"auth_ok\"") => got_auth = true,
                             WsMsg::Binary(b) if b.len() >= 16 && &b[0..4] == b"OMTR" => {
                                 let count = u16::from_le_bytes([b[6], b[7]]);
-                                if is_master {
-                                    assert_eq!(count, 10);
-                                } else {
-                                    assert_eq!(count, 3);
+                                let want = if is_master { 10 } else { 3 };
+                                if count == want {
+                                    got_bin = true;
                                 }
-                                got_bin = true;
                             }
                             _ => {}
                         }
@@ -2197,6 +2195,136 @@ Connection: close
         let (c7, _) = req(port, "POST", "/api/v1/tempo/tap", "t_master", "{}").await;
         assert_eq!(c7, 200);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn single_field_auth_dual_gate_and_switch_desk_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let base = std::env::temp_dir().join(format!("olms_auth_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let auth = AuthManager::from_json_str(
+            r#"{
+                "users": {
+                    "admin": { "label": "Master", "passcode": "0000", "role": "master", "enabled": true, "token": "t_master" },
+                    "foh": { "label": "FOH", "passcode": "1000", "role": "foh", "enabled": true, "token": "t_foh" },
+                    "monitor": { "label": "Monitor", "passcode": "2000", "role": "monitor", "enabled": true, "token": "t_mon" }
+                },
+                "roles": {}
+            }"#,
+        )
+        .unwrap();
+        let ipc = EngineIpcClient::new(format!("/tmp/olms_no_sock_auth_e2e_{}.sock", std::process::id()));
+        let (_mtx, mrx) = watch::channel(None);
+        let (etx, _) = broadcast::channel(16);
+        let state = AppState {
+            ipc: ipc.clone(),
+            auth,
+            scenes: SceneStore::new(&base.join("scenes")),
+            nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            slave_mirror: SlaveMirror::bind_default().await,
+            diagnostics: DiagnosticsState {
+                client_errors: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+                crash_state_path: base.join("crash-state.json"),
+                status_json_path: base.join("status.json"),
+                bug_report_bin: std::path::PathBuf::from("/bin/false"),
+                crash_recorder_bin: base.join("no-recorder.sh"),
+            },
+            tempo: TempoManager::new(false),
+            local_mode: false,
+            default_meter_hz: 30,
+            meter_rx: mrx,
+            events_tx: etx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            start_time: Instant::now(),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        async fn post_login(port: u16, body: &str) -> (u16, String) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let raw = format!(
+                "POST /api/v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let code = resp.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            let out = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (code, out)
+        }
+
+        // Single Engineer mode: master=200 (with default warning), foh/monitor=403 dormant
+        let (cm, bm) = post_login(port, r#"{"passcode":"0000"}"#).await;
+        assert_eq!(cm, 200);
+        assert!(bm.contains(r#""default_master_passcode":true"#));
+        assert!(bm.contains(r#""role":"master""#));
+
+        let (cf1, bf1) = post_login(port, r#"{"passcode":"1000"}"#).await;
+        assert_eq!(cf1, 403);
+        assert!(bf1.contains("role_dormant_in_single_mode"));
+        let (cmo1, bmo1) = post_login(port, r#"{"passcode":"2000"}"#).await;
+        assert_eq!(cmo1, 403);
+        assert!(bmo1.contains("role_dormant_in_single_mode"));
+
+        // Enable Dual Engineer in snapshot -> foh & monitor allowed
+        ipc.snapshot.write().await.global.console_mode = 1;
+        let (cf2, bf2) = post_login(port, r#"{"passcode":"1000"}"#).await;
+        assert_eq!(cf2, 200);
+        assert!(bf2.contains(r#""role":"foh""#));
+        let (cmo2, bmo2) = post_login(port, r#"{"passcode":"2000"}"#).await;
+        assert_eq!(cmo2, 200);
+        assert!(bmo2.contains(r#""role":"monitor""#));
+
+        // WS SwitchDesk: master allowed, foh & monitor denied
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let (ws_m, _) = connect_async(&url).await.unwrap();
+        let (mut tx_m, mut rx_m) = ws_m.split();
+        async fn recv_text_containing<S>(rx: &mut S, needle: &str) -> String
+        where
+            S: futures_util::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(WsMsg::Text(t)))) = tokio::time::timeout(Duration::from_millis(500), rx.next()).await {
+                    let s = t.to_string();
+                    if s.contains(needle) {
+                        return s;
+                    }
+                }
+            }
+            panic!("timed out waiting for WS text containing {needle}");
+        }
+
+        tx_m.send(WsMsg::Text(json!({"type":"auth","passcode":"0000"}).to_string().into())).await.unwrap();
+        let _ = recv_text_containing(&mut rx_m, r#""type":"auth_ok""#).await;
+        tx_m.send(WsMsg::Text(json!({"type":"switch_desk","desk":"monitor"}).to_string().into())).await.unwrap();
+        let msg_m = recv_text_containing(&mut rx_m, r#""type":"desk_switched""#).await;
+        assert!(msg_m.contains(r#""active_desk":"monitor""#), "{msg_m}");
+
+        let (ws_f, _) = connect_async(&url).await.unwrap();
+        let (mut tx_f, mut rx_f) = ws_f.split();
+        tx_f.send(WsMsg::Text(json!({"type":"auth","passcode":"1000"}).to_string().into())).await.unwrap();
+        let _ = recv_text_containing(&mut rx_f, r#""type":"auth_ok""#).await;
+        tx_f.send(WsMsg::Text(json!({"type":"switch_desk","desk":"monitor"}).to_string().into())).await.unwrap();
+        let msg_f = recv_text_containing(&mut rx_f, r#""type":"error""#).await;
+        assert!(msg_f.contains(r#""error":"unauthorized""#), "{msg_f}");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

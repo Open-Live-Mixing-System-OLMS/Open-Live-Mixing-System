@@ -77,6 +77,7 @@ install_item "${REPO_ROOT}/config/tmpfiles.d/olms.conf"                  "/usr/l
 install_item "${REPO_ROOT}/config/realtime/99-olms-realtime.conf"        "/etc/security/limits.d/99-olms-realtime.conf"   0644
 install_item "${REPO_ROOT}/config/sysctl.d/99-olms-rt.conf"              "/etc/sysctl.d/99-olms-rt.conf"                  0644
 install_item "${REPO_ROOT}/config/udev/99-olms-audio.rules"              "/etc/udev/rules.d/99-olms-audio.rules"          0644
+install_item "${REPO_ROOT}/config/udev/99-olms-usb-auth-reset.rules"     "/etc/udev/rules.d/99-olms-usb-auth-reset.rules" 0644
 install_item "${REPO_ROOT}/config/systemd/user.conf.d/10-olms-realtime.conf" "/etc/systemd/user.conf.d/10-olms-realtime.conf" 0644
 install_item "${REPO_ROOT}/config/systemd/journald.conf.d/10-olms-cap.conf"  "/etc/systemd/journald.conf.d/10-olms-cap.conf"  0644
 install_item "${REPO_ROOT}/config/systemd/coredump.conf.d/10-olms-coredump.conf" "/etc/systemd/coredump.conf.d/10-olms-coredump.conf" 0644
@@ -124,6 +125,8 @@ SYSTEMD_UNITS=(
     "olms-dma-latency.service"
     "olms-irq-pinning.service"
     "olms-health-guard.service"
+    "olms-usb-auth-reset.service"
+    "olms-usb-auth-reset@.service"
     "olms-crash-notify@.service"
     "olms-audio-prep.service"
     "olms-jack@.service"
@@ -163,6 +166,7 @@ LIB_EXEC_FILES=(
     "health-guard.sh"
     "flight_recorder.py"
     "crash-recorder.sh"
+    "usb-auth-reset.py"
     "webui-start.sh"
     "control-hub-start.sh"
     "controller-bridge.py"
