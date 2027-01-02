@@ -23,6 +23,7 @@ mod diagnostics;
 mod ipc_client;
 mod nmos;
 mod nodes;
+mod plugin_gui;
 mod osc_bridge;
 mod protocol;
 mod scenes;
@@ -76,6 +77,9 @@ struct Config {
     nmos_receivers: u16,
     nmos_status_file: PathBuf,
     nmos_aes67_api: Option<String>,
+    plugin_gui_addr: String,
+    plugin_gui_status_file: PathBuf,
+    plugin_gui_wrapper: PathBuf,
 }
 
 fn parse_args() -> Config {
@@ -101,6 +105,9 @@ fn parse_args() -> Config {
         nmos_receivers: 4,
         nmos_status_file: PathBuf::from("/run/olms/nmos.json"),
         nmos_aes67_api: None,
+        plugin_gui_addr: "127.0.0.1:8094".to_string(),
+        plugin_gui_status_file: PathBuf::from("/run/olms/plugin-gui.json"),
+        plugin_gui_wrapper: PathBuf::from("/usr/share/olms/webui/plugin-gui-wrapper.html"),
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -130,6 +137,9 @@ fn parse_args() -> Config {
             ("--nmos-receivers", Some(v)) => { if let Ok(n) = v.parse() { cfg.nmos_receivers = n; } i += 1; }
             ("--nmos-status-file", Some(v)) => { cfg.nmos_status_file = PathBuf::from(v); i += 1; }
             ("--nmos-aes67-api", Some(v)) => { if !v.is_empty() { cfg.nmos_aes67_api = Some(v.to_string()); } i += 1; }
+            ("--plugin-gui-addr", Some(v)) => { cfg.plugin_gui_addr = v.to_string(); i += 1; }
+            ("--plugin-gui-status-file", Some(v)) => { cfg.plugin_gui_status_file = PathBuf::from(v); i += 1; }
+            ("--plugin-gui-wrapper", Some(v)) => { cfg.plugin_gui_wrapper = PathBuf::from(v); i += 1; }
             ("--help", _) | ("-h", _) => {
                 eprintln!("Usage: olms-control-hub [--bind IP] [--port 8090] [--osc-port 8091|0] [--control-sock PATH] [--meter-shm /olms-meters] [--auth-file PATH] [--nodes-file PATH] [--scenes-dir PATH] [--status-file PATH] [--meter-hz 60] [--core 0] [--local-mode]");
                 std::process::exit(0);
@@ -420,6 +430,15 @@ async fn main() {
     let diagnostics = DiagnosticsState::from_env();
     let clock = clock::ClockState::from_env();
     let rack_io = rack_io::RackIoState::from_env();
+    let plugin_gui_addr: SocketAddr = cfg
+        .plugin_gui_addr
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], plugin_gui::DEFAULT_PLUGIN_GUI_PORT)));
+    let plugin_gui = plugin_gui::PluginGuiState::new(
+        plugin_gui_addr,
+        cfg.plugin_gui_status_file.clone(),
+        cfg.plugin_gui_wrapper.clone(),
+    );
     let app_state = AppState {
         ipc,
         auth,
@@ -431,6 +450,7 @@ async fn main() {
         nmos,
         clock,
         rack_io,
+        plugin_gui,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,

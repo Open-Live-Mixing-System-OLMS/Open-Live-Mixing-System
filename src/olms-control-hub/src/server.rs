@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -47,6 +47,11 @@ use crate::diagnostics::{ClientErrorInput, DiagnosticsState};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
 use crate::nmos::{NmosError, NmosState, PatchStagedRequest, CONTROL_SR_V1_1, IS04_VERSION, IS05_VERSION, TRANSPORT_RTP_MCAST};
 use crate::nodes::NodesRegistry;
+use crate::plugin_gui::{
+    authorize_plugin_gui, forward_http, forward_http_with_etag, proxy_ws_to_upstream, sanitize_proxy_subpath,
+    validate_display_name, validate_ident as validate_pg_ident, validate_path_or_uri, validate_plugin_format,
+    validate_x11_window_id, PluginGuiState,
+};
 use crate::slave_mirror::SlaveMirror;
 use crate::osc_bridge;
 use crate::protocol::{
@@ -179,6 +184,7 @@ pub struct AppState {
     pub nmos: NmosState,
     pub clock: ClockState,
     pub rack_io: RackIoState,
+    pub plugin_gui: PluginGuiState,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -231,6 +237,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/rack-io/mode", post(http_rack_io_mode))
         .route("/api/v1/rack-io/slot/{id}", post(http_rack_io_slot))
         .route("/api/v1/rack-io/calibrate/{id}", post(http_rack_io_calibrate))
+        .route("/api/v1/plugin-gui/status", get(http_plugin_gui_status))
+        .route("/api/v1/plugin-gui/open", post(http_plugin_gui_open))
+        .route("/api/v1/plugin-gui/sessions/{session_id}/heartbeat", post(http_plugin_gui_heartbeat))
+        .route("/api/v1/plugin-gui/sessions/{session_id}/input", post(http_plugin_gui_input))
+        .route("/api/v1/plugin-gui/sessions/{session_id}", delete(http_plugin_gui_close))
+        .route("/api/v1/plugin-gui/sessions/{session_id}/http/{*path}", get(http_plugin_gui_http_proxy))
+        .route("/api/v1/plugin-gui/sessions/{session_id}/stream", get(http_plugin_gui_ws_proxy))
+        .route("/api/v1/plugin-gui/bridges", get(http_plugin_gui_bridges_list))
+        .route("/api/v1/plugin-gui/bridges/register", post(http_plugin_gui_bridge_register))
+        .route("/api/v1/plugin-gui/bridges/{bridge_id}", delete(http_plugin_gui_bridge_delete))
+        .route("/plugin-gui/viewer/{session_id}", get(http_plugin_gui_viewer))
         .route("/x-nmos", get(http_nmos_root).options(http_nmos_options))
         .route("/x-nmos/", get(http_nmos_root).options(http_nmos_options))
         .route("/x-nmos/node", get(http_nmos_node_versions).options(http_nmos_options))
@@ -2068,6 +2085,408 @@ async fn http_clock_source(
     }
 }
 
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginGuiQuery {
+    token: Option<String>,
+    node_id: Option<String>,
+}
+
+fn auth_plugin_gui_http(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: std::net::IpAddr,
+    query_token: Option<&str>,
+) -> Result<Session, (StatusCode, &'static str)> {
+    let session = if extract_bearer(headers).is_some() {
+        auth_http(state, headers, peer_ip).map_err(|s| (s, "unauthorized"))?
+    } else if let Some(tok) = query_token.filter(|t| !t.is_empty()) {
+        let dual_active = state
+            .ipc
+            .snapshot
+            .try_read()
+            .map(|g| g.is_dual_engineer())
+            .unwrap_or(false);
+        state
+            .auth
+            .authenticate_token(tok, dual_active)
+            .map_err(|e| match e {
+                AuthError::RoleDormantInSingleMode | AuthError::AccountDisabled => (StatusCode::FORBIDDEN, "forbidden"),
+                _ => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            })?
+    } else if state.local_mode && AuthManager::is_loopback(peer_ip) {
+        Session::local_master()
+    } else {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    authorize_plugin_gui(&session.role).map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    Ok(session)
+}
+
+async fn http_plugin_gui_status(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<PluginGuiQuery>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let (target, host_node) = if let Some(nid) = q.node_id.as_deref().filter(|s| !s.is_empty()) {
+        match state.nodes.resolve_plugin_gui_target(nid) {
+            Ok((ip, port)) => (SocketAddr::new(ip, port), nid.to_string()),
+            Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.as_str() }))).into_response(),
+        }
+    } else {
+        (state.plugin_gui.daemon_addr, "Master".to_string())
+    };
+    match forward_http(target, "GET", "/status", None).await {
+        Ok(up) => {
+            if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&up.body) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("host_node".to_string(), json!(host_node));
+                }
+                return (StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK), Json(v)).into_response();
+            }
+            (StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK), up.body).into_response()
+        }
+        Err(_) if host_node == "Master" => {
+            (StatusCode::OK, Json(state.plugin_gui.read_local_status_fallback())).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_open(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(mut payload): Json<serde_json::Value>,
+) -> axum::response::Response {
+    let session = match auth_plugin_gui_http(&state, &headers, addr.ip(), None) {
+        Ok(s) => s,
+        Err((code, msg)) => return (code, Json(json!({ "error": msg }))).into_response(),
+    };
+    if let Some(fmt) = payload.get("format").and_then(|v| v.as_str()) {
+        if let Err(e) = validate_plugin_format(fmt) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    }
+    if let Some(p) = payload.get("path_or_uri").and_then(|v| v.as_str()) {
+        if !p.is_empty() && payload.get("format").and_then(|v| v.as_str()) != Some("bridge") {
+            if let Err(e) = validate_path_or_uri(p) {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+        }
+    }
+    let desk = match session.role {
+        Role::Foh => "foh".to_string(),
+        Role::Monitor => "mon".to_string(),
+        Role::Master => payload.get("desk").and_then(|v| v.as_str()).unwrap_or("master").to_string(),
+        Role::Musician | Role::Unknown => return (StatusCode::FORBIDDEN, Json(json!({ "error": "plugin_gui_forbidden_for_musician" }))).into_response(),
+    };
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (target, host_node) = if !node_id.is_empty() {
+        match state.nodes.resolve_plugin_gui_target(&node_id) {
+            Ok((ip, port)) => (SocketAddr::new(ip, port), node_id.clone()),
+            Err(e) => {
+                let st = if matches!(e, crate::nodes::NodeResolveError::SelfLoop) {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                return (st, Json(json!({ "error": e.as_str() }))).into_response();
+            }
+        }
+    } else {
+        (state.plugin_gui.daemon_addr, "Master".to_string())
+    };
+    let dual_active = state.ipc.snapshot.read().await.is_dual_engineer();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("desk".to_string(), json!(desk));
+        obj.insert("dual_engineer".to_string(), json!(dual_active));
+        if obj.get("client_id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            obj.insert("client_id".to_string(), json!(session.username));
+        }
+    }
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    match forward_http(target, "POST", "/sessions/open", Some(&body)).await {
+        Ok(up) => {
+            if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&up.body) {
+                if let Some(sess_obj) = v.get_mut("session").and_then(|x| x.as_object_mut()) {
+                    sess_obj.insert("host_node".to_string(), json!(host_node));
+                    if let Some(sid) = sess_obj.get("session_id").and_then(|x| x.as_str()).map(str::to_string) {
+                        state.plugin_gui.remember_session(&sid, target, &host_node).await;
+                        sess_obj.insert("viewer_url".to_string(), json!(format!("/plugin-gui/viewer/{sid}")));
+                    }
+                }
+                return (StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK), Json(v)).into_response();
+            }
+            (StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK), up.body).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e, "render_mode": "generic_params" }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_heartbeat(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<PluginGuiQuery>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if let Err(e) = validate_pg_ident(&session_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let (target, host_node) = state.plugin_gui.resolve_session_target(&session_id).await;
+    let path = format!("/sessions/{session_id}/heartbeat");
+    match forward_http(target, "POST", &path, Some(b"{}")).await {
+        Ok(up) => {
+            if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&up.body) {
+                if let Some(sess_obj) = v.get_mut("session").and_then(|x| x.as_object_mut()) {
+                    sess_obj.insert("host_node".to_string(), json!(host_node));
+                }
+                return (StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK), Json(v)).into_response();
+            }
+            (StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK), up.body).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_input(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<PluginGuiQuery>,
+    Json(payload): Json<serde_json::Value>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if let Err(e) = validate_pg_ident(&session_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let (target, _) = state.plugin_gui.resolve_session_target(&session_id).await;
+    let path = format!("/sessions/{session_id}/input");
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    match forward_http(target, "POST", &path, Some(&body)).await {
+        Ok(up) => (
+            StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK),
+            [(header::CONTENT_TYPE, up.content_type)],
+            up.body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_close(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<PluginGuiQuery>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if let Err(e) = validate_pg_ident(&session_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let (target, _) = state.plugin_gui.resolve_session_target(&session_id).await;
+    let path = format!("/sessions/{session_id}");
+    state.plugin_gui.forget_session(&session_id).await;
+    match forward_http(target, "DELETE", &path, None).await {
+        Ok(up) => (
+            StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK),
+            [(header::CONTENT_TYPE, up.content_type)],
+            up.body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_http_proxy(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((session_id, subpath)): AxumPath<(String, String)>,
+    Query(q): Query<PluginGuiQuery>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if let Err(e) = validate_pg_ident(&session_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let clean = match sanitize_proxy_subpath(&subpath) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let inm = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    let (target, _) = state.plugin_gui.resolve_session_target(&session_id).await;
+    let path = format!("/sessions/{session_id}/http/{clean}");
+    match forward_http_with_etag(target, "GET", &path, None, inm).await {
+        Ok(up) => {
+            let mut resp_hdrs = HeaderMap::new();
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&up.content_type) {
+                resp_hdrs.insert(header::CONTENT_TYPE, hv);
+            }
+            if let Some(et) = up.etag.as_deref() {
+                if let Ok(hv) = axum::http::HeaderValue::from_str(et) {
+                    resp_hdrs.insert(header::ETAG, hv);
+                }
+            }
+            (
+                StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK),
+                resp_hdrs,
+                up.body,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_ws_proxy(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<PluginGuiQuery>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if validate_pg_ident(&session_id).is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_identifier" }))).into_response();
+    }
+    let (target, _) = state.plugin_gui.resolve_session_target(&session_id).await;
+    let path = format!("/sessions/{session_id}/stream");
+    ws.on_upgrade(move |socket| proxy_ws_to_upstream(socket, target, path))
+}
+
+async fn http_plugin_gui_bridges_list(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), None) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    match forward_http(state.plugin_gui.daemon_addr, "GET", "/bridges", None).await {
+        Ok(up) => (
+            StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK),
+            [(header::CONTENT_TYPE, up.content_type)],
+            up.body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_bridge_register(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), None) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if payload.get("iem_path").and_then(|v| v.as_bool()) == Some(true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "uncertified_bridge_forbidden_on_iem" })),
+        )
+            .into_response();
+    }
+    let Some(bid) = payload.get("bridge_id").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_identifier" }))).into_response();
+    };
+    if let Err(e) = validate_pg_ident(bid) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let Some(wid) = payload.get("x11_window_id").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_x11_window_id" }))).into_response();
+    };
+    if let Err(e) = validate_x11_window_id(wid) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    if let Some(disp) = payload.get("display").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Err(e) = validate_display_name(disp) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    }
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    match forward_http(state.plugin_gui.daemon_addr, "POST", "/bridge/register", Some(&body)).await {
+        Ok(up) => (
+            StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK),
+            [(header::CONTENT_TYPE, up.content_type)],
+            up.body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_bridge_delete(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(bridge_id): AxumPath<String>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), None) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if let Err(e) = validate_pg_ident(&bridge_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let path = format!("/bridge/{bridge_id}");
+    match forward_http(state.plugin_gui.daemon_addr, "DELETE", &path, None).await {
+        Ok(up) => (
+            StatusCode::from_u16(up.status).unwrap_or(StatusCode::OK),
+            [(header::CONTENT_TYPE, up.content_type)],
+            up.body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn http_plugin_gui_viewer(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<PluginGuiQuery>,
+) -> axum::response::Response {
+    if let Err((code, msg)) = auth_plugin_gui_http(&state, &headers, addr.ip(), q.token.as_deref()) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    match state.plugin_gui.render_wrapper_html(&session_id) {
+        Ok(html) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn http_rack_io_status(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -2698,6 +3117,7 @@ mod tests {
                 runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
             diagnostics: DiagnosticsState::from_env(),
+            plugin_gui: PluginGuiState::disabled(),
             local_mode: false,
             default_meter_hz: 60,
             meter_rx: mrx,
@@ -2805,6 +3225,7 @@ mod tests {
                 status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
                 runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
+            plugin_gui: PluginGuiState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2928,6 +3349,7 @@ Connection: close
                 status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
                 runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
+            plugin_gui: PluginGuiState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -3035,6 +3457,7 @@ Connection: close
                 status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
                 runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
+            plugin_gui: PluginGuiState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -3195,6 +3618,7 @@ Connection: close
                 status_path: std::path::PathBuf::from("/tmp/olms-no-rack-io.json"),
                 runner: crate::rack_io::RackIoRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
             },
+            plugin_gui: PluginGuiState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -3339,6 +3763,7 @@ Connection: close
                 status_path: rack_json,
                 runner: crate::rack_io::RackIoRunner::CustomBin(runner_path),
             },
+            plugin_gui: PluginGuiState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -3397,6 +3822,151 @@ Connection: close
         assert_eq!(c_cal, 200);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_plugin_gui_hub_routes_rbac_and_slave_proxy() {
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        let base = std::env::temp_dir().join(format!("olms_pg_hub_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Spawn a tiny mock plugin-gui HTTP upstream.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = up_listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, ctype, body) = if first.starts_with("POST /sessions/open ") {
+                        ("200 OK", "application/json", r#"{"ok":true,"session":{"session_id":"sess1234","state":"running","render_mode":"native_stream","title":"MockEQ","format":"lv2"}}"#)
+                    } else if first.starts_with("POST /sessions/sess1234/input ") {
+                        ("200 OK", "application/json", r#"{"ok":true}"#)
+                    } else if first.starts_with("POST /sessions/sess1234/heartbeat ") {
+                        ("200 OK", "application/json", r#"{"ok":true,"session":{"session_id":"sess1234","state":"running"}}"#)
+                    } else if first.starts_with("GET /sessions/sess1234/http/index.html ") {
+                        ("200 OK", "text/html", "<html><body>mock-gui</body></html>")
+                    } else if first.starts_with("DELETE /sessions/sess1234 ") {
+                        ("200 OK", "application/json", r#"{"ok":true,"closed":true}"#)
+                    } else if first.starts_with("POST /bridge/register ") {
+                        ("200 OK", "application/json", r#"{"ok":true,"bridge":{"bridge_id":"w1","uncertified_external_bridge":true}}"#)
+                    } else if first.starts_with("GET /status ") {
+                        ("200 OK", "application/json", r#"{"ok":true,"session_count":1}"#)
+                    } else {
+                        ("404 Not Found", "application/json", r#"{"error":"not_found"}"#)
+                    };
+                    let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let auth_json = r#"{
+            "users": {
+                "admin": {"label":"Master","passcode":"0000","role":"master","enabled":true,"token":"t_master"},
+                "foh1": {"label":"FOH","passcode":"1000","role":"foh","enabled":true,"token":"t_foh"},
+                "mus1": {"label":"Mus1","passcode":"3000","role":"musician","enabled":true,"aux_sends":[1],"token":"t_mus"}
+            }
+        }"#;
+        let nodes_json = format!(
+            r#"{{"self_node_id":"master-1","nodes":[{{"node_id":"rack-slave","role":"plugin-rack","ip":"127.0.0.1","plugin_gui_port":{},"state":"online"}}]}}"#,
+            up_addr.port()
+        );
+        let auth = AuthManager::from_json_str(auth_json).unwrap();
+        let nodes = NodesRegistry::from_json_str(&nodes_json).unwrap();
+        let wrapper = base.join("wrapper.html");
+        std::fs::write(&wrapper, "<html>__OLMS_SESSION_ID__</html>").unwrap();
+
+        let (mtx, mrx) = watch::channel(None);
+        drop(mtx);
+        let (etx, _) = broadcast::channel(8);
+        let state = AppState {
+            ipc: EngineIpcClient::new(base.join("no.sock")),
+            auth,
+            scenes: SceneStore::new(base.join("scenes")),
+            nodes,
+            slave_mirror: SlaveMirror::bind_default().await,
+            diagnostics: DiagnosticsState {
+                client_errors: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+                crash_state_path: base.join("crash.json"),
+                status_json_path: base.join("status.json"),
+                bug_report_bin: PathBuf::from("/bin/false"),
+                crash_recorder_bin: base.join("no-rec.sh"),
+            },
+            tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: base.join("no-clock.json"),
+                clock_select_bin: base.join("no-clock.py"),
+                runner: crate::clock::ClockRunner::CustomBin(PathBuf::from("/bin/false")),
+            },
+            rack_io: RackIoState {
+                status_path: base.join("no-rack.json"),
+                runner: crate::rack_io::RackIoRunner::CustomBin(PathBuf::from("/bin/false")),
+            },
+            plugin_gui: PluginGuiState::new(up_addr, base.join("pg.json"), wrapper),
+            local_mode: false,
+            default_meter_hz: 30,
+            meter_rx: mrx,
+            events_tx: etx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            start_time: Instant::now(),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state).into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        async fn call(port: u16, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let ah = if token.is_empty() { String::new() } else { format!("Authorization: Bearer {token}\r\n") };
+            let raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{ah}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let code = resp.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            let out = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (code, out)
+        }
+
+        // Unauth -> 401; musician -> 403
+        assert_eq!(call(port, "GET", "/api/v1/plugin-gui/status", "", "").await.0, 401);
+        assert_eq!(call(port, "GET", "/api/v1/plugin-gui/status", "t_mus", "").await.0, 403);
+        assert_eq!(call(port, "POST", "/api/v1/plugin-gui/open", "t_mus", r#"{"format":"lv2","path_or_uri":"urn:a"}"#).await.0, 403);
+
+        // Master opens session proxied to remote Slave node_id -> remembers target!
+        let (c_open, b_open) = call(port, "POST", "/api/v1/plugin-gui/open", "t_master", r#"{"node_id":"rack-slave","format":"lv2","path_or_uri":"urn:eq"}"#).await;
+        assert_eq!(c_open, 200, "{b_open}");
+        assert!(b_open.contains("\"host_node\":\"rack-slave\""), "{b_open}");
+        assert!(b_open.contains("/plugin-gui/viewer/sess1234"), "{b_open}");
+
+        // Heartbeat, HTTP proxy, viewer HTML (?token=), bridge IEM guard, close
+        assert_eq!(call(port, "POST", "/api/v1/plugin-gui/sessions/sess1234/heartbeat", "t_master", "{}").await.0, 200);
+        assert_eq!(call(port, "POST", "/api/v1/plugin-gui/sessions/sess1234/input", "t_mus", r#"{"type":"down","x":10,"y":10}"#).await.0, 403);
+        assert_eq!(call(port, "POST", "/api/v1/plugin-gui/sessions/sess1234/input?token=t_master", "", r#"{"type":"down","x":10,"y":10}"#).await.0, 200);
+        let (c_html, b_html) = call(port, "GET", "/api/v1/plugin-gui/sessions/sess1234/http/index.html?token=t_master", "", "").await;
+        assert_eq!(c_html, 200);
+        assert!(b_html.contains("mock-gui"));
+        let (c_vw, b_vw) = call(port, "GET", "/plugin-gui/viewer/sess1234?token=t_master", "", "").await;
+        assert_eq!(c_vw, 200);
+        assert!(b_vw.contains("sess1234"));
+        assert_eq!(call(port, "POST", "/api/v1/plugin-gui/bridges/register", "t_master", r#"{"bridge_id":"w1","x11_window_id":"0x40001","iem_path":true}"#).await.0, 403);
+        assert_eq!(call(port, "POST", "/api/v1/plugin-gui/bridges/register", "t_master", r#"{"bridge_id":"w1","x11_window_id":"0x40001"}"#).await.0, 200);
+        assert_eq!(call(port, "DELETE", "/api/v1/plugin-gui/sessions/sess1234", "t_master", "").await.0, 200);
+
+        srv.abort();
+        up_srv.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

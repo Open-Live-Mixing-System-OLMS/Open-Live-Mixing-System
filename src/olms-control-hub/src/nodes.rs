@@ -209,6 +209,38 @@ impl NodesRegistry {
         })
     }
 
+    pub fn resolve_plugin_gui_target(&self, node_id: &str) -> Result<(IpAddr, u16), NodeResolveError> {
+        if node_id.is_empty() {
+            return Err(NodeResolveError::NotFound);
+        }
+        self.reload_if_changed(false);
+        let guard = self.cache.read().map_err(|_| NodeResolveError::NotFound)?;
+        let doc = &guard.doc;
+        if !doc.self_node_id.is_empty() && node_id == doc.self_node_id {
+            return Err(NodeResolveError::SelfLoop);
+        }
+        let entry = doc
+            .nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .ok_or(NodeResolveError::NotFound)?;
+        if entry.state.eq_ignore_ascii_case("offline") {
+            return Err(NodeResolveError::Offline);
+        }
+        let ip: IpAddr = entry.ip.parse().map_err(|_| NodeResolveError::InvalidEndpoint)?;
+        if ip.is_unspecified() {
+            return Err(NodeResolveError::InvalidEndpoint);
+        }
+        let port = entry
+            .extra
+            .get("plugin_gui_port")
+            .and_then(|v| v.as_u64())
+            .filter(|&p| p > 0 && p <= 65535)
+            .map(|p| p as u16)
+            .unwrap_or(crate::plugin_gui::DEFAULT_PLUGIN_GUI_PORT);
+        Ok((ip, port))
+    }
+
     pub fn resolve_osc_target(&self, node_id: &str) -> Result<NodeTarget, NodeResolveError> {
         if node_id.is_empty() {
             return Err(NodeResolveError::NotFound);
@@ -330,6 +362,29 @@ mod tests {
         let owner = reg.find_owner_for_channel(3).unwrap();
         assert_eq!(owner.node_id, "stage-a");
         assert!(reg.find_owner_for_channel(9).is_none());
+    }
+
+    #[test]
+    fn resolves_plugin_gui_target_with_default_and_guards() {
+        let json = r#"{
+            "self_node_id": "master-01",
+            "nodes": [
+                { "node_id": "master-01", "role": "master", "ip": "192.168.10.2", "state": "online" },
+                { "node_id": "rack-a", "role": "plugin-rack", "ip": "192.168.10.12", "state": "online", "plugin_gui_port": 8194 },
+                { "node_id": "dsp-b", "role": "dsp-node", "ip": "192.168.10.13", "state": "online" },
+                { "node_id": "off-c", "role": "plugin-rack", "ip": "192.168.10.14", "state": "offline" },
+                { "node_id": "bad-d", "role": "plugin-rack", "ip": "0.0.0.0", "state": "online" }
+            ]
+        }"#;
+        let reg = NodesRegistry::from_json_str(json).unwrap();
+        let (ip_a, port_a) = reg.resolve_plugin_gui_target("rack-a").unwrap();
+        assert_eq!(ip_a, IpAddr::V4(Ipv4Addr::new(192, 168, 10, 12)));
+        assert_eq!(port_a, 8194);
+        assert_eq!(reg.resolve_plugin_gui_target("dsp-b").unwrap().1, crate::plugin_gui::DEFAULT_PLUGIN_GUI_PORT);
+        assert_eq!(reg.resolve_plugin_gui_target("master-01"), Err(NodeResolveError::SelfLoop));
+        assert_eq!(reg.resolve_plugin_gui_target("off-c"), Err(NodeResolveError::Offline));
+        assert_eq!(reg.resolve_plugin_gui_target("bad-d"), Err(NodeResolveError::InvalidEndpoint));
+        assert_eq!(reg.resolve_plugin_gui_target("missing"), Err(NodeResolveError::NotFound));
     }
 
     #[test]

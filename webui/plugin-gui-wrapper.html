@@ -1,0 +1,423 @@
+<!--
+  Copyright (C) 2026 Francesco Nano
+
+  This file is part of the Open Live Mixing System (OLMS).
+
+  OLMS is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+  GNU General Public License for more details.
+
+  Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+-->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>OLMS Plugin GUI</title>
+  <style>
+    :root {
+      --olms-bg-base: #111317;
+      --olms-surface-panel: #1a1e24;
+      --olms-surface-elevated: #232932;
+      --olms-border-subtle: #323b47;
+      --olms-text-primary: #f2f4f8;
+      --olms-text-muted: #9aa5b5;
+      --olms-accent: #38bdf8;
+      --olms-ok: #22c55e;
+      --olms-warn: #f59e0b;
+      --olms-danger: #ef4444;
+      --olms-font-ui: "Inter", system-ui, -apple-system, sans-serif;
+      --olms-font-mono: "JetBrains Mono", ui-monospace, monospace;
+    }
+    :root[data-theme="daylight"] {
+      --olms-bg-base: #e8edf2;
+      --olms-surface-panel: #ffffff;
+      --olms-surface-elevated: #f1f5f9;
+      --olms-border-subtle: #cbd5e1;
+      --olms-text-primary: #0f172a;
+      --olms-text-muted: #475569;
+      --olms-accent: #0284c7;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--olms-bg-base); color: var(--olms-text-primary);
+      font-family: var(--olms-font-ui); overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .chrome-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      padding: 6px 10px; min-height: 56px;
+      background: var(--olms-surface-panel);
+      border-bottom: 1px solid var(--olms-border-subtle);
+      flex-shrink: 0;
+    }
+    .meta { display: flex; align-items: center; gap: 8px; margin-right: auto; min-width: 180px; }
+    .title { font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .badge {
+      font-family: var(--olms-font-mono); font-size: 11px; font-weight: 600;
+      padding: 3px 8px; border-radius: 999px; border: 1px solid var(--olms-border-subtle);
+      background: var(--olms-surface-elevated); color: var(--olms-text-muted);
+      text-transform: uppercase;
+    }
+    .badge-warn {
+      border-color: var(--olms-warn); color: var(--olms-warn);
+      background: rgba(245, 158, 11, 0.14); text-transform: none;
+    }
+    .badge-tele { color: var(--olms-ok); border-color: rgba(34, 197, 94, 0.45); }
+    .btn {
+      min-width: 44px; min-height: 44px; padding: 0 12px;
+      border-radius: 8px; border: 1px solid var(--olms-border-subtle);
+      background: var(--olms-surface-elevated); color: var(--olms-text-primary);
+      font-family: var(--olms-font-ui); font-size: 12px; font-weight: 600;
+      cursor: pointer; touch-action: manipulation;
+    }
+    .btn[aria-pressed="true"] {
+      border-color: var(--olms-accent); color: var(--olms-accent);
+      background: rgba(56, 189, 248, 0.14);
+    }
+    .btn-bypass[aria-pressed="true"] {
+      border-color: var(--olms-danger); color: var(--olms-danger);
+      background: rgba(239, 68, 68, 0.16);
+    }
+    .btn-close { border-color: var(--olms-danger); color: var(--olms-danger); }
+    select.btn { padding: 0 8px; }
+    .banner {
+      display: none; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 12px; background: rgba(245, 158, 11, 0.14);
+      border-bottom: 1px solid var(--olms-warn); font-size: 13px;
+    }
+    .banner.visible { display: flex; }
+    .stage {
+      flex: 1; position: relative; overflow: auto;
+      background: #0a0c0f; display: flex; align-items: center; justify-content: center;
+      touch-action: pan-x pan-y;
+    }
+    .canvas-wrap {
+      transform-origin: center center; width: 100%; height: 100%;
+      display: flex; align-items: center; justify-content: center;
+    }
+    iframe#gui-frame {
+      width: 100%; height: 100%; border: 0; background: #000;
+    }
+    #quick-params {
+      display: none; width: 100%; height: 100%; overflow: auto;
+      padding: 16px; background: var(--olms-bg-base);
+    }
+    #quick-params.visible { display: block; }
+    .param-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px;
+    }
+    .param-card {
+      background: var(--olms-surface-panel); border: 1px solid var(--olms-border-subtle);
+      border-radius: 10px; padding: 12px;
+    }
+    .param-label { font-size: 12px; color: var(--olms-text-muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .param-val { font-family: var(--olms-font-mono); color: var(--olms-text-primary); }
+    input[type="range"] { width: 100%; min-height: 44px; accent-color: var(--olms-accent); }
+  </style>
+</head>
+<body>
+  <header class="chrome-bar" role="toolbar" aria-label="OLMS plugin controls">
+    <div class="meta">
+      <span class="title" id="plugin-title">Plugin GUI</span>
+      <span class="badge" id="plugin-format">LV2</span>
+      <span class="badge" id="plugin-node">Master</span>
+      <span class="badge badge-warn" id="bridge-badge" hidden>Uncertified External Bridge (use at own risk)</span>
+      <span class="badge badge-tele" id="telemetry-pill">0.0% CPU · 0.0 ms</span>
+    </div>
+    <button class="btn" type="button" data-zoom="fit" aria-pressed="true">Fit</button>
+    <button class="btn" type="button" data-zoom="1" aria-pressed="false">100%</button>
+    <button class="btn" type="button" data-zoom="1.25" aria-pressed="false">125%</button>
+    <button class="btn" type="button" data-zoom="1.5" aria-pressed="false">150%</button>
+    <button class="btn" type="button" id="btn-fine" aria-pressed="false">FINE</button>
+    <button class="btn btn-bypass" type="button" id="btn-bypass" aria-pressed="false">Bypass</button>
+    <button class="btn" type="button" id="btn-ab" aria-pressed="false">A/B</button>
+    <select class="btn" id="preset-select" aria-label="Preset">
+      <option value="default">Preset: Default</option>
+    </select>
+    <button class="btn" type="button" id="btn-quick" aria-pressed="false">Quick Params</button>
+    <button class="btn btn-close" type="button" id="btn-close">Close</button>
+  </header>
+
+  <div class="banner" id="fallback-banner" role="status">
+    <span id="fallback-msg">Plugin GUI unavailable or restarted — live audio unaffected (0 X-runs).</span>
+    <button class="btn" type="button" id="btn-reopen">Reopen Native GUI</button>
+  </div>
+
+  <main class="stage">
+    <div class="canvas-wrap" id="canvas-wrap">
+      <iframe id="gui-frame" title="Native plugin interface" sandbox="allow-scripts allow-same-origin"></iframe>
+    </div>
+    <section id="quick-params" aria-label="Quick Parameters fallback">
+      <div class="param-grid" id="param-grid"></div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const API_BASE = "/api/v1/plugin-gui";
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get("token") || "";
+      const qUri = params.get("uri") || "";
+      const qFmt = params.get("format") || "lv2";
+      const qPid = params.get("plugin_id") || "plugin";
+      const qTitle = params.get("title") || qPid;
+      const qNode = params.get("node_id") || "";
+      const authHeaders = token ? { "Authorization": "Bearer " + token } : {};
+
+      let activeSessionId = "__OLMS_SESSION_ID__";
+      let lastSession = null;
+      let hbTimer = null;
+      let opening = false;
+      let quickMode = false;
+      let abState = "A";
+      let frameLoadedFor = "";
+
+      const elTitle = document.getElementById("plugin-title");
+      const elFmt = document.getElementById("plugin-format");
+      const elNode = document.getElementById("plugin-node");
+      const elBadge = document.getElementById("bridge-badge");
+      const elTele = document.getElementById("telemetry-pill");
+      const elFrame = document.getElementById("gui-frame");
+      const elWrap = document.getElementById("canvas-wrap");
+      const elQuick = document.getElementById("quick-params");
+      const elBanner = document.getElementById("fallback-banner");
+      const elBannerMsg = document.getElementById("fallback-msg");
+      const btnQuick = document.getElementById("btn-quick");
+      const btnFine = document.getElementById("btn-fine");
+      const btnBypass = document.getElementById("btn-bypass");
+      const btnAb = document.getElementById("btn-ab");
+
+      function setToggle(btn, active) {
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+
+      function renderFallbackParams(sess) {
+        const grid = document.getElementById("param-grid");
+        grid.innerHTML = "";
+        const sample = (sess && Array.isArray(sess.params) && sess.params.length)
+          ? sess.params
+          : [{ name: "Input Trim", value: 0.0, unit: "dB" }, { name: "Mix", value: 100, unit: "%" }];
+        for (const p of sample) {
+          const card = document.createElement("div");
+          card.className = "param-card";
+          const label = document.createElement("div");
+          label.className = "param-label";
+          const val = document.createElement("span");
+          val.className = "param-val";
+          val.textContent = String(p.value) + (p.unit ? " " + p.unit : "");
+          label.innerHTML = "<span>" + String(p.name).replace(/[<>&]/g, "") + "</span>";
+          label.appendChild(val);
+          const input = document.createElement("input");
+          input.type = "range";
+          input.min = String(p.min != null ? p.min : 0);
+          input.max = String(p.max != null ? p.max : 100);
+          input.step = btnFine.getAttribute("aria-pressed") === "true" ? "0.1" : "1";
+          input.value = String(p.value);
+          input.addEventListener("input", () => { val.textContent = input.value + (p.unit ? " " + p.unit : ""); });
+          card.appendChild(label);
+          card.appendChild(input);
+          grid.appendChild(card);
+        }
+      }
+
+      function showQuick(on) {
+        quickMode = on;
+        setToggle(btnQuick, on);
+        elQuick.classList.toggle("visible", on);
+        elWrap.style.display = on ? "none" : "flex";
+        if (on) renderFallbackParams(lastSession);
+      }
+
+      function applySession(sess) {
+        lastSession = sess;
+        if (!sess) return;
+        elTitle.textContent = sess.title || sess.plugin_id || qTitle || "Plugin GUI";
+        elFmt.textContent = (sess.format || qFmt || "LV2").toUpperCase() + (sess.backend && sess.backend !== "none" ? " · " + sess.backend.toUpperCase() : "");
+        elNode.textContent = sess.host_node || qNode || "Master";
+        elBadge.hidden = !sess.uncertified_external_bridge;
+        const cpu = Number(sess.cpu_pct || 0).toFixed(1);
+        const lat = Number(sess.latency_ms || 0).toFixed(1);
+        elTele.textContent = cpu + "% CPU · " + lat + " ms";
+
+        const mustFallback = sess.render_mode === "generic_params" || sess.state === "crashed_fallback";
+        if (mustFallback) {
+          elBanner.classList.add("visible");
+          elBannerMsg.textContent = sess.message || "Plugin GUI restarted / unavailable — audio unaffected, using Quick Params.";
+          showQuick(true);
+        } else {
+          elBanner.classList.remove("visible");
+          showQuick(false);
+          if (frameLoadedFor !== activeSessionId) {
+            frameLoadedFor = activeSessionId;
+            const q = "?sid=" + encodeURIComponent(activeSessionId) + (token ? ("&token=" + encodeURIComponent(token)) : "");
+            elFrame.src = API_BASE + "/sessions/" + encodeURIComponent(activeSessionId) + "/http/index.html" + q;
+          }
+        }
+        renderFallbackParams(sess);
+      }
+
+      function startHeartbeat() {
+        if (hbTimer) clearInterval(hbTimer);
+        hbTimer = setInterval(heartbeat, 5000);
+      }
+
+      async function openOrReopenSession() {
+        if (opening) return;
+        const targetUri = (lastSession && lastSession.path_or_uri) || qUri;
+        if (!targetUri) {
+          elBanner.classList.add("visible");
+          elBannerMsg.textContent = "No plugin URI specified — audio unaffected.";
+          showQuick(true);
+          return;
+        }
+        opening = true;
+        elBanner.classList.add("visible");
+        elBannerMsg.textContent = "Opening native plugin GUI on Core 0...";
+        try {
+          const payload = {
+            client_id: (lastSession && lastSession.client_id) || "mint-browser",
+            desk: (lastSession && lastSession.desk) || "foh",
+            plugin_id: (lastSession && lastSession.plugin_id) || qPid,
+            title: (lastSession && lastSession.title) || qTitle,
+            format: (lastSession && lastSession.format) || qFmt,
+            path_or_uri: targetUri,
+            node_id: (lastSession && lastSession.host_node && lastSession.host_node !== "Master") ? lastSession.host_node : qNode
+          };
+          const r = await fetch(API_BASE + "/open", {
+            method: "POST",
+            headers: Object.assign({ "Content-Type": "application/json" }, authHeaders),
+            body: JSON.stringify(payload)
+          });
+          if (!r.ok) {
+            elBanner.classList.add("visible");
+            elBannerMsg.textContent = "Could not open GUI (HTTP " + r.status + ") — audio unaffected.";
+            showQuick(true);
+            return;
+          }
+          const data = await r.json();
+          if (data && data.session && data.session.session_id) {
+            activeSessionId = data.session.session_id;
+            frameLoadedFor = "";
+            try {
+              const newUrl = "/plugin-gui/viewer/" + encodeURIComponent(activeSessionId) + window.location.search;
+              window.history.replaceState(null, "", newUrl);
+            } catch (_e) {}
+            applySession(data.session);
+            startHeartbeat();
+            // Gentle settle pointer move so DPF/GTK3 plugins paint full surface immediately.
+            setTimeout(() => {
+              const q = token ? ("?token=" + encodeURIComponent(token)) : "";
+              fetch(API_BASE + "/sessions/" + encodeURIComponent(activeSessionId) + "/input" + q, {
+                method: "POST",
+                headers: Object.assign({ "Content-Type": "application/json" }, authHeaders),
+                body: JSON.stringify({ type: "move", x: 120, y: 120 })
+              }).catch(() => {});
+            }, 450);
+          }
+        } catch (_err) {
+          elBanner.classList.add("visible");
+          elBannerMsg.textContent = "Connection error opening GUI — audio unaffected.";
+          showQuick(true);
+        } finally {
+          opening = false;
+        }
+      }
+
+      document.querySelectorAll("[data-zoom]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-zoom]").forEach((b) => setToggle(b, b === btn));
+          const z = btn.getAttribute("data-zoom");
+          if (z === "fit") {
+            elWrap.style.transform = "none";
+            elWrap.style.width = "100%";
+            elWrap.style.height = "100%";
+          } else {
+            elWrap.style.transform = "scale(" + z + ")";
+          }
+        });
+      });
+
+      btnFine.addEventListener("click", () => {
+        const next = btnFine.getAttribute("aria-pressed") !== "true";
+        setToggle(btnFine, next);
+        if (elFrame.contentWindow) {
+          elFrame.contentWindow.postMessage({ type: "olms-fine", enabled: next }, "*");
+        }
+        renderFallbackParams(lastSession);
+      });
+      btnBypass.addEventListener("click", () => setToggle(btnBypass, btnBypass.getAttribute("aria-pressed") !== "true"));
+      btnAb.addEventListener("click", () => {
+        abState = abState === "A" ? "B" : "A";
+        btnAb.textContent = "A/B (" + abState + ")";
+        setToggle(btnAb, abState === "B");
+      });
+      btnQuick.addEventListener("click", () => showQuick(!quickMode));
+
+      async function heartbeat() {
+        if (!activeSessionId || activeSessionId === "new") {
+          await openOrReopenSession();
+          return;
+        }
+        try {
+          const r = await fetch(API_BASE + "/sessions/" + encodeURIComponent(activeSessionId) + "/heartbeat", {
+            method: "POST", headers: authHeaders
+          });
+          if (r.status === 404 && qUri && !lastSession) {
+            await openOrReopenSession();
+            return;
+          }
+          if (!r.ok) {
+            elBanner.classList.add("visible");
+            elBannerMsg.textContent = "GUI session expired or closed — audio unaffected.";
+            showQuick(true);
+            return;
+          }
+          const data = await r.json();
+          if (data && data.session) applySession(data.session);
+        } catch (_err) {
+          elBanner.classList.add("visible");
+          showQuick(true);
+        }
+      }
+
+      async function closeSession() {
+        if (hbTimer) clearInterval(hbTimer);
+        if (activeSessionId && activeSessionId !== "new") {
+          try {
+            await fetch(API_BASE + "/sessions/" + encodeURIComponent(activeSessionId), {
+              method: "DELETE", headers: authHeaders
+            });
+          } catch (_err) {}
+        }
+        elFrame.src = "about:blank";
+        window.close();
+      }
+
+      document.getElementById("btn-close").addEventListener("click", closeSession);
+      document.getElementById("btn-reopen").addEventListener("click", openOrReopenSession);
+
+      window.addEventListener("beforeunload", () => {
+        if (navigator.sendBeacon && activeSessionId && activeSessionId !== "new") {
+          try { navigator.sendBeacon(API_BASE + "/sessions/" + encodeURIComponent(activeSessionId) + "/heartbeat"); } catch (_e) {}
+        }
+      });
+
+      if (activeSessionId === "new") {
+        openOrReopenSession();
+      } else {
+        heartbeat();
+        startHeartbeat();
+      }
+    })();
+  </script>
+</body>
+</html>

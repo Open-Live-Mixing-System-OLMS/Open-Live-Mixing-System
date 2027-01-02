@@ -40,6 +40,9 @@ OLMS_CONTROL_HUB_NMOS_SENDERS=4
 OLMS_CONTROL_HUB_NMOS_RECEIVERS=4
 OLMS_CONTROL_HUB_NMOS_STATUS_FILE="/run/olms/nmos.json"
 OLMS_CONTROL_HUB_NMOS_AES67_API=""
+OLMS_CONTROL_HUB_PLUGIN_GUI_ADDR="127.0.0.1:8094"
+OLMS_CONTROL_HUB_PLUGIN_GUI_STATUS_FILE="/run/olms/plugin-gui.json"
+OLMS_CONTROL_HUB_PLUGIN_GUI_WRAPPER="/usr/share/olms/webui/plugin-gui-wrapper.html"
 OLMS_AUTH_FILE="${OLMS_AUTH_FILE:-/etc/olms/auth.json}"
 
 if [[ -f "${OLMS_CONTROL_HUB_CONF}" ]]; then
@@ -96,5 +99,8 @@ exec "${HUB_BIN}" \
     --scenes-dir "${OLMS_CONTROL_HUB_SCENES_DIR}" \
     --status-file "${OLMS_CONTROL_HUB_STATUS_FILE}" \
     --meter-hz "${OLMS_CONTROL_HUB_METER_HZ}" \
+    --plugin-gui-addr "${OLMS_CONTROL_HUB_PLUGIN_GUI_ADDR}" \
+    --plugin-gui-status-file "${OLMS_CONTROL_HUB_PLUGIN_GUI_STATUS_FILE}" \
+    --plugin-gui-wrapper "${OLMS_CONTROL_HUB_PLUGIN_GUI_WRAPPER}" \
     --core 0 \
     "${EXTRA_ARGS[@]}"

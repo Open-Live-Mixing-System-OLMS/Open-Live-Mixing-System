@@ -87,6 +87,7 @@ Operation & Profiles:
   bug-report [args]       Create sanitized offline diagnostic bundle (.tar.gz)
   crash-state [ack]       Show or acknowledge unclean-exit crash flag
   player <action>         Control Core 0 Stereo Media Player (start|stop|status)
+  plugin-gui <action>     Inspect Core 0 plugin GUI streamer (status|probe|bridge-spec)
   sponsor-pack <action>   Manage offline Founding Angels pack (build|verify|install|sync|status)
 
 Networking (AoIP / DSP Farm):
@@ -809,6 +810,7 @@ case "${1:-}" in
     nmos)         shift; cmd_nmos "$@" ;;
     clock)        shift; cmd_clock "$@" ;;
     rack-io)      shift; cmd_rack_io "$@" ;;
+    plugin-gui)   shift; exec python3 "${OLMS_LIB_DIR}/plugin-gui.py" "${@:-status}" ;;
     set-clock)    shift; cmd_set_clock "$@" ;;
     engine)       shift; cmd_engine "$@" ;;
     prod)         shift; cmd_prod "$@" ;;

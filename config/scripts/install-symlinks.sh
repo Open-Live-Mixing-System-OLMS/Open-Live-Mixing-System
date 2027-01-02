@@ -112,6 +112,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/rack-io.json" ]]; then
     install -m 0644 "${REPO_ROOT}/config/rack-io.json.example" "${DESTDIR}/etc/olms/rack-io.json"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/plugin-gui.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/plugin-gui.conf.example" "${DESTDIR}/etc/olms/plugin-gui.conf"
+fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
 for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json hid-more-me-example.json hid-footswitch-example.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
@@ -147,6 +150,7 @@ SYSTEMD_UNITS=(
     "olms-aoip-mirror.service"
     "olms-plugin-rack.service"
     "olms-plugin-rack.target"
+    "olms-plugin-gui.service"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -186,6 +190,9 @@ LIB_EXEC_FILES=(
     "plugin-rack-start.sh"
     "clock-select.py"
     "rack-io.py"
+    "plugin-gui.py"
+    "plugin_gui_xvfb.py"
+    "plugin-gui-start.sh"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -257,6 +264,7 @@ WEBUI_FILES=(
     "olms-settings.js"
     "olms-sponsors.js"
     "sponsors-app.html"
+    "plugin-gui-wrapper.html"
     "skin-loader.js"
 )
 for f in "${WEBUI_FILES[@]}"; do

@@ -36,3 +36,8 @@ OLMS_CONTROL_HUB_NMOS_SENDERS=4
 OLMS_CONTROL_HUB_NMOS_RECEIVERS=4
 OLMS_CONTROL_HUB_NMOS_STATUS_FILE="/run/olms/nmos.json"
 OLMS_CONTROL_HUB_NMOS_AES67_API=""
+
+# Optional on-demand Core 0 native third-party plugin GUI gateway (ADR-017)
+OLMS_CONTROL_HUB_PLUGIN_GUI_ADDR="127.0.0.1:8094"
+OLMS_CONTROL_HUB_PLUGIN_GUI_STATUS_FILE="/run/olms/plugin-gui.json"
+OLMS_CONTROL_HUB_PLUGIN_GUI_WRAPPER="/usr/share/olms/webui/plugin-gui-wrapper.html"
