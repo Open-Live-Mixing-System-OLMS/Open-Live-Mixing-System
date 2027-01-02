@@ -115,6 +115,13 @@ public:
     void play_vsc() noexcept { vsc_player_.play(); }
     void pause_vsc() noexcept { vsc_player_.pause(); }
     void close_vsc() noexcept { vsc_player_.close(); }
+    bool seek_vsc(uint64_t frame) noexcept { return vsc_player_.seek(frame); }
+    bool is_recording() const noexcept { return recorder_.is_recording(); }
+    bool vsc_is_open() const noexcept { return vsc_player_.is_open(); }
+    bool vsc_is_playing() const noexcept { return vsc_player_.is_playing(); }
+    uint64_t vsc_position_frame() const noexcept { return vsc_player_.position_frame(); }
+    uint64_t vsc_total_frames() const noexcept { return vsc_player_.total_frames(); }
+    uint32_t sample_rate() const noexcept { return cfg_.sample_rate; }
     void set_vsc_channel(uint32_t ch, bool playback) noexcept;
     void set_vsc_all(bool playback) noexcept;
     void set_vsc_ramp_samples(uint32_t samples) noexcept;

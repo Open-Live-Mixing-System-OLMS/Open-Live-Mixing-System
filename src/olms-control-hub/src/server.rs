@@ -38,8 +38,8 @@ use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use crate::auth::{AuthManager, Session};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
 use crate::protocol::{
-    param_domain, param_strip, param_sub, EngineMode, ParamDomain, SetParamPayload,
-    ShmMeterPayload,
+    make_param_id, param_domain, param_field, param_strip, param_sub, EngineMode, ParamDomain,
+    ParamField, SetParamPayload, ShmMeterPayload,
 };
 use crate::scenes::{SceneDocument, SceneStore};
 use crate::shm_reader::{gr_to_cdb, linear_to_cdb};
@@ -175,6 +175,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/scenes", get(http_list_scenes).post(http_save_scene))
         .route("/api/v1/scenes/{id}", delete(http_delete_scene))
         .route("/api/v1/scenes/{id}/recall", post(http_recall_scene))
+        .route("/api/v1/multitrack/status", get(http_mt_status))
+        .route("/api/v1/multitrack/takes", get(http_mt_takes))
+        .route("/api/v1/multitrack/rec/start", post(http_mt_rec_start))
+        .route("/api/v1/multitrack/rec/stop", post(http_mt_rec_stop))
+        .route("/api/v1/multitrack/vsc/open", post(http_mt_vsc_open))
+        .route("/api/v1/multitrack/vsc/play", post(http_mt_vsc_play))
+        .route("/api/v1/multitrack/vsc/pause", post(http_mt_vsc_pause))
+        .route("/api/v1/multitrack/vsc/close", post(http_mt_vsc_close))
+        .route("/api/v1/multitrack/vsc/seek", post(http_mt_vsc_seek))
+        .route("/api/v1/multitrack/vsc/channel", post(http_mt_vsc_channel))
+        .route("/api/v1/multitrack/vsc/all", post(http_mt_vsc_all))
+        .route("/api/v1/multitrack/markers", get(http_mt_markers_list).post(http_mt_markers_save))
+        .route("/api/v1/multitrack/markers/{id}", delete(http_mt_markers_delete))
+        .route("/api/v1/multitrack/markers/{id}/jump", post(http_mt_markers_jump))
         .route("/ws", get(ws_upgrade))
         .with_state(state)
 }
@@ -276,6 +290,391 @@ async fn http_list_scenes(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" })));
     }
     (StatusCode::OK, Json(json!({ "scenes": state.scenes.list() })))
+}
+
+// --- P2-06 Multitrack RF64 / Virtual Soundcheck & Cue Markers (master-only) ---
+
+const MT_REC_DIR: &str = "/mnt/olms-rec";
+const MT_MARKERS_DIR: &str = "/var/lib/olms/multitrack-markers";
+
+fn require_master(
+    state: &AppState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+) -> Result<Session, (StatusCode, Json<serde_json::Value>)> {
+    let sess = auth_http(state, headers, addr.ip())
+        .map_err(|_| (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))))?;
+    if state.auth.authorize_master_only(&sess).is_err() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))));
+    }
+    Ok(sess)
+}
+
+fn is_usb_storage_path(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        if !cur.pop() {
+            return false;
+        }
+    }
+    let Ok(md) = std::fs::metadata(&cur) else { return false; };
+    let dev = md.dev();
+    let maj = (dev >> 8) & 0xfff;
+    let min = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    let sys = format!("/sys/dev/block/{maj}:{min}");
+    std::fs::canonicalize(sys)
+        .map(|p| p.to_string_lossy().contains("/usb"))
+        .unwrap_or(false)
+}
+
+fn resolve_rec_path(raw: &str) -> Result<String, &'static str> {
+    let p = raw.trim();
+    if p.is_empty() || p.contains("..") {
+        return Err("invalid_path");
+    }
+    let full = if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("{MT_REC_DIR}/{p}")
+    };
+    if !full.starts_with("/mnt/olms-rec/") {
+        return Err("multitrack_path_must_be_under_mnt_olms_rec");
+    }
+    if is_usb_storage_path(std::path::Path::new(&full)) {
+        return Err("usb_storage_forbidden_for_multitrack");
+    }
+    Ok(full)
+}
+
+async fn http_mt_status(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    match state.ipc.get_multitrack_status().await {
+        Ok(st) => (StatusCode::OK, Json(json!({ "ok": true, "status": st }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn http_mt_takes(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    let dir = std::path::Path::new(MT_REC_DIR);
+    let usb_backed = is_usb_storage_path(dir);
+    let mut takes = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            if ext != "rf64" && ext != "wav" {
+                continue;
+            }
+            let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
+            takes.push(json!({
+                "name": ent.file_name().to_string_lossy(),
+                "path": path.to_string_lossy(),
+                "size_bytes": size,
+            }));
+        }
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "root": MT_REC_DIR, "usb_blocked": usb_backed, "takes": takes })))
+}
+
+#[derive(Deserialize)]
+struct MtPathReq {
+    path: String,
+    #[serde(default = "default_true")]
+    auto_heal: bool,
+}
+
+fn default_true() -> bool { true }
+
+async fn http_mt_rec_start(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<MtPathReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    let path = match resolve_rec_path(&req.path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    match state.ipc.rec_start(&path).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "path": path }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn http_mt_rec_stop(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    match state.ipc.rec_stop().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn http_mt_vsc_open(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<MtPathReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    let path = match resolve_rec_path(&req.path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    };
+    match state.ipc.vsc_open(&path, req.auto_heal).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "path": path }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn http_mt_vsc_play(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    match state.ipc.vsc_play().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn http_mt_vsc_pause(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    match state.ipc.vsc_pause().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn http_mt_vsc_close(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    match state.ipc.vsc_close().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct MtSeekReq {
+    frame: u64,
+}
+
+async fn http_mt_vsc_seek(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<MtSeekReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    match state.ipc.vsc_seek(req.frame).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "frame": req.frame }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct MtVscChReq {
+    channel: u8,
+    playback: bool,
+}
+
+async fn http_mt_vsc_channel(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<MtVscChReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    if !(1..=48).contains(&req.channel) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "channel_out_of_range" })));
+    }
+    let pid = make_param_id(ParamDomain::Channel, req.channel - 1, 0, ParamField::VscPlayback);
+    let val = if req.playback { 1.0 } else { 0.0 };
+    if let Err(e) = state.ipc.set_param(pid, val).await {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() })));
+    }
+    state.ipc.update_shadow_param(pid, val).await;
+    let _ = state.ipc.commit_scene(false).await;
+    (StatusCode::OK, Json(json!({ "ok": true, "channel": req.channel, "playback": req.playback })))
+}
+
+#[derive(Deserialize)]
+struct MtVscAllReq {
+    playback: bool,
+}
+
+async fn http_mt_vsc_all(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<MtVscAllReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    let val = if req.playback { 1.0 } else { 0.0 };
+    let batch: Vec<SetParamPayload> = (0u8..48u8)
+        .map(|ch| SetParamPayload {
+            param_id: make_param_id(ParamDomain::Channel, ch, 0, ParamField::VscPlayback),
+            value: val,
+        })
+        .collect();
+    if let Err(e) = state.ipc.batch_params(&batch).await {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() })));
+    }
+    for p in &batch {
+        state.ipc.update_shadow_param(p.param_id, p.value).await;
+    }
+    let _ = state.ipc.commit_scene(false).await;
+    (StatusCode::OK, Json(json!({ "ok": true, "playback": req.playback })))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CueMarker {
+    id: String,
+    label: String,
+    frame: u64,
+    #[serde(default)]
+    take: String,
+}
+
+fn markers_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(MT_MARKERS_DIR).join("markers.json")
+}
+
+fn load_markers() -> Vec<CueMarker> {
+    std::fs::read_to_string(markers_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_markers_atomic(markers: &[CueMarker]) -> Result<(), String> {
+    let dir = std::path::Path::new(MT_MARKERS_DIR);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("markers.json.tmp");
+    let data = serde_json::to_vec_pretty(markers).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, markers_file()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn http_mt_markers_list(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "markers": load_markers() })))
+}
+
+async fn http_mt_markers_save(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CueMarker>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    if !SceneStore::validate_id(&req.id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_marker_id" })));
+    }
+    let mut markers = load_markers();
+    markers.retain(|m| m.id != req.id);
+    markers.push(req.clone());
+    markers.sort_by_key(|m| m.frame);
+    match save_markers_atomic(&markers) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "marker": req }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+async fn http_mt_markers_delete(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    let mut markers = load_markers();
+    let before = markers.len();
+    markers.retain(|m| m.id != id);
+    if markers.len() == before {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })));
+    }
+    match save_markers_atomic(&markers) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "id": id }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+async fn http_mt_markers_jump(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_master(&state, &headers, addr) {
+        return resp;
+    }
+    let Some(m) = load_markers().into_iter().find(|m| m.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })));
+    };
+    match state.ipc.vsc_seek(m.frame).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "id": id, "frame": m.frame }))),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -725,7 +1124,10 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                             continue;
                         }
                         if commit.unwrap_or(true) {
-                            let apply_mx = param_domain(param_id) == Some(ParamDomain::Send);
+                            let dom_opt = param_domain(param_id);
+                            let apply_mx = dom_opt == Some(ParamDomain::Send)
+                                || (matches!(dom_opt, Some(ParamDomain::MediaA | ParamDomain::MediaB))
+                                    && param_field(param_id) == Some(ParamField::SendGain));
                             let _ = state.ipc.commit_scene(apply_mx).await;
                         }
                         let _ = state.events_tx.send(HubEvent::ParamUpdated { param_id, value });

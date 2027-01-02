@@ -233,6 +233,52 @@ impl EngineIpcClient {
         Ok(())
     }
 
+    pub async fn rec_start(&self, path: &str) -> Result<(), IpcError> {
+        let pp = crate::protocol::PathPayload::new(path, 0);
+        let _ = self.rpc(CtrlOpcode::RecStart, as_bytes(&pp)).await?;
+        Ok(())
+    }
+
+    pub async fn rec_stop(&self) -> Result<(), IpcError> {
+        let _ = self.rpc(CtrlOpcode::RecStop, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn vsc_open(&self, path: &str, auto_heal: bool) -> Result<(), IpcError> {
+        let pp = crate::protocol::PathPayload::new(path, if auto_heal { 1 } else { 0 });
+        let _ = self.rpc(CtrlOpcode::VscOpen, as_bytes(&pp)).await?;
+        Ok(())
+    }
+
+    pub async fn vsc_play(&self) -> Result<(), IpcError> {
+        let _ = self.rpc(CtrlOpcode::VscPlay, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn vsc_pause(&self) -> Result<(), IpcError> {
+        let _ = self.rpc(CtrlOpcode::VscPause, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn vsc_close(&self) -> Result<(), IpcError> {
+        let _ = self.rpc(CtrlOpcode::VscClose, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn vsc_seek(&self, frame: u64) -> Result<(), IpcError> {
+        let sp = crate::protocol::SeekPayload { frame };
+        let _ = self.rpc(CtrlOpcode::VscSeek, as_bytes(&sp)).await?;
+        Ok(())
+    }
+
+    pub async fn get_multitrack_status(
+        &self,
+    ) -> Result<crate::protocol::MultitrackStatusPayload, IpcError> {
+        let body = self.rpc(CtrlOpcode::GetMultitrackStatus, &[]).await?;
+        read_struct::<crate::protocol::MultitrackStatusPayload>(&body)
+            .ok_or_else(|| IpcError::Protocol("short MultitrackStatusPayload".to_string()))
+    }
+
     pub async fn commit_scene(&self, apply_matrix_gains: bool) -> Result<u64, IpcError> {
         let cp = CommitScenePayload {
             apply_matrix_gains: if apply_matrix_gains { 1 } else { 0 },

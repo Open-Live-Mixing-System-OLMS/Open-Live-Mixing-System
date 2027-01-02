@@ -53,6 +53,7 @@ public:
 
     void play() noexcept { playing_.store(true, std::memory_order_release); }
     void pause() noexcept { playing_.store(false, std::memory_order_release); }
+    bool seek(uint64_t target_frame) noexcept;
     bool is_open() const noexcept { return file_open_.load(std::memory_order_acquire); }
     bool is_playing() const noexcept { return playing_.load(std::memory_order_acquire); }
     bool eof_reached() const noexcept { return eof_.load(std::memory_order_acquire); }
@@ -88,8 +89,13 @@ private:
     alignas(64) std::atomic<bool> eof_{false};
     alignas(64) std::atomic<bool> file_done_{false};
     alignas(64) std::atomic<bool> stop_requested_{false};
+    alignas(64) std::atomic<uint64_t> seek_req_frame_{UINT64_MAX};
+    alignas(64) std::atomic<uint64_t> seek_ack_seq_{0};
+    alignas(64) std::atomic<uint64_t> seek_req_seq_{0};
+    alignas(64) std::atomic<bool> flush_ring_req_{false};
     alignas(64) std::atomic<uint64_t> underrun_blocks_{0};
     alignas(64) std::atomic<int> actual_core_{-1};
+    std::string current_path_;
 };
 
 } // namespace olms::recorder

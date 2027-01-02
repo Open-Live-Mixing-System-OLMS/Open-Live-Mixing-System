@@ -1,0 +1,37 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# OLMS Core 0 Dual-Deck Stereo Media Player configuration (/etc/olms/player.conf)
+# Supported formats: MP3, WAV, FLAC, OGG, M4A, AIFF (.aiff/.aif/.aifc), Opus (.opus/.ogg)
+OLMS_PLAYER_ENABLED=1
+OLMS_PLAYER_HTTP_PORT=8082
+OLMS_PLAYER_INTERNAL_PORT=18082
+
+# Active media library (/mnt/olms-rec/media/ preferred, automatic fallback to /var/lib/olms/media/)
+OLMS_PLAYER_MEDIA_DIR="/mnt/olms-rec/media"
+OLMS_PLAYER_FALLBACK_MEDIA_DIR="/var/lib/olms/media"
+OLMS_PLAYER_PLAYLISTS_DIR="/var/lib/olms/playlists"
+OLMS_KEY_MOUNT="/mnt/olms-key"
+
+# Audio buffer & transition defaults
+OLMS_PLAYER_CUSHION_SEC=3.0
+OLMS_PLAYER_FADEOUT_MS=3000
+OLMS_PLAYER_CROSSFADE_MS=0
+OLMS_PLAYER_DECODER_NICE=-10
+
+# Safety limits
+OLMS_PLAYER_MAX_UPLOAD_MB=200
+OLMS_PLAYER_MAX_RAM_PRELOAD_MB=128

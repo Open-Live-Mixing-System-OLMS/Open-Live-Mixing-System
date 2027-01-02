@@ -361,6 +361,79 @@ int main(int, char** argv) {
         std::fprintf(stdout, "[PASS] SHM SeqLock cross-process: 100k reads, 0 torn, SIGKILL-safe\n");
     }
 
+    // 4. P2-06: Media A/B sends, Main Mix detach, EQ bypass & RF64/VSC transport opcodes
+    {
+        setenv("OLMS_ALLOW_TMP_REC", "1", 1);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(fd >= 0, "P2-06 unix socket failed");
+        sockaddr_un sun{};
+        sun.sun_family = AF_UNIX;
+        std::strncpy(sun.sun_path, sock_path.c_str(), sizeof(sun.sun_path) - 1);
+        CHECK(connect(fd, reinterpret_cast<sockaddr*>(&sun), sizeof(sun)) == 0, "P2-06 unix connect failed");
+
+        std::vector<uint8_t> rbuf;
+        olms::control::CtrlHeader rh{};
+        auto send_param_ok = [&](olms::control::ParamDomain dom, uint8_t strip, uint8_t sub,
+                                 olms::control::ParamField field, float val, uint32_t seq, bool expect_ok) {
+            olms::control::SetParamPayload sp{};
+            sp.param_id = olms::control::make_param_id(dom, strip, sub, field);
+            sp.value = val;
+            bool ok = unix_rpc(fd, olms::control::CtrlOpcode::SetParam, seq, &sp, sizeof(sp), rh, rbuf);
+            if (expect_ok) return ok && rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk);
+            return ok && rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyErr);
+        };
+
+        CHECK(send_param_ok(olms::control::ParamDomain::MediaA, 0, 255, olms::control::ParamField::SendGain, 0.0f, 300, true), "Media A Main detach");
+        CHECK(send_param_ok(olms::control::ParamDomain::MediaA, 0, 0,   olms::control::ParamField::SendGain, 0.5f, 301, true), "Media A Aux1 send");
+        CHECK(send_param_ok(olms::control::ParamDomain::MediaA, 0, 16,  olms::control::ParamField::SendGain, 0.7f, 302, true), "Media A Mtx1 send");
+        CHECK(send_param_ok(olms::control::ParamDomain::MediaA, 0, 0,   olms::control::ParamField::EqBypass, 0.0f, 303, true), "Media A EQ enable");
+        CHECK(send_param_ok(olms::control::ParamDomain::MediaA, 0, 0,   olms::control::ParamField::EqBypass, 1.0f, 304, true), "Media A EQ bypass");
+        CHECK(send_param_ok(olms::control::ParamDomain::MediaB, 0, 99,  olms::control::ParamField::SendGain, 1.0f, 305, false), "Media B invalid send rejected");
+
+        olms::control::PathPayload bad{};
+        std::snprintf(bad.path, sizeof(bad.path), "/etc/passwd");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::RecStart, 310, &bad, sizeof(bad), rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyErr), "RecStart /etc rejected");
+
+        std::snprintf(bad.path, sizeof(bad.path), "/mnt/olms-rec/../escape.rf64");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::RecStart, 311, &bad, sizeof(bad), rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyErr), "RecStart traversal rejected");
+
+        olms::control::PathPayload rec{};
+        std::snprintf(rec.path, sizeof(rec.path), "/tmp/olms_p206_test_%d.rf64", getpid());
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::RecStart, 312, &rec, sizeof(rec), rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk), "RecStart ok");
+        std::vector<float> sig(kBlock, 0.1f);
+        const float* ins[48]{};
+        for (int c = 0; c < 48; ++c) ins[c] = sig.data();
+        float out_l[kBlock]{}, out_r[kBlock]{};
+        for (int b = 0; b < 200; ++b) engine.process_block(ins, out_l, out_r, kBlock);
+        usleep(30000);
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::RecStop, 313, nullptr, 0, rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk), "RecStop ok");
+
+        rec.flags = 1;
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::VscOpen, 314, &rec, sizeof(rec), rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk), "VscOpen ok");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::VscPlay, 315, nullptr, 0, rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk), "VscPlay ok");
+        olms::control::SeekPayload sp{64};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::VscSeek, 316, &sp, sizeof(sp), rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk), "VscSeek ok");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetMultitrackStatus, 317, nullptr, 0, rh, rbuf) &&
+              rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
+              rh.payload_len == sizeof(olms::control::MultitrackStatusPayload), "GetMultitrackStatus ok");
+        olms::control::MultitrackStatusPayload ms{};
+        std::memcpy(&ms, rbuf.data(), sizeof(ms));
+        CHECK(ms.vsc_open == 1 && ms.vsc_playing == 1 && ms.recording == 0 && ms.vsc_total_frames > 0 && ms.vsc_pos_frame >= 64,
+              "MultitrackStatus fields valid");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::VscPause, 318, nullptr, 0, rh, rbuf), "VscPause ok");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::VscClose, 319, nullptr, 0, rh, rbuf), "VscClose ok");
+        unlink(rec.path);
+        close(fd);
+        std::fprintf(stdout, "[PASS] P2-06 Media A/B sends/EQ + RF64/VSC/Seek/Guard opcodes ok\n");
+    }
+
     server.stop();
     inserts.detach_all();
     engine.set_shm_meter_bridge(nullptr);

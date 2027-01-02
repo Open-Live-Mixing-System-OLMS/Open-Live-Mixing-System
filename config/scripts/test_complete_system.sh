@@ -175,6 +175,44 @@ else
     check_warn "olms-webui.service not active (starts with olms prod/local/test/virtual/idle)."
 fi
 
+# 8c. P2-06 Core 0 Stereo Media Player & Multitrack control plane
+for pf in /usr/lib/olms/player-start.sh /usr/lib/olms/player-bridge.cjs /etc/systemd/system/olms-player.service /etc/olms/player.conf; do
+    if [[ -r "${pf}" ]]; then
+        check_pass "Media Player file installed: ${pf}"
+    else
+        check_fail "Media Player file missing: ${pf}"
+    fi
+done
+if [[ -x /usr/lib/olms/olms-player ]]; then
+    check_pass "olms-player binary installed: /usr/lib/olms/olms-player"
+else
+    check_fail "olms-player binary missing: /usr/lib/olms/olms-player"
+fi
+if systemctl is-active --quiet olms-player.service 2>/dev/null; then
+    p_slice="$(systemctl show -p Slice --value olms-player.service 2>/dev/null || true)"
+    p_cpus="$(systemctl show -p AllowedCPUs --value olms-player.service 2>/dev/null || true)"
+    check_pass "olms-player.service active (Slice=${p_slice}, AllowedCPUs=${p_cpus})"
+    if curl -fsS http://127.0.0.1:8082/player/healthz >/dev/null 2>&1; then
+        check_pass "Stereo Media Player /player/healthz responding on :8082"
+    else
+        check_fail "Stereo Media Player /player/healthz unreachable on :8082"
+    fi
+    if JACK_DEFAULT_SERVER=olms JACK_PROMISCUOUS_SERVER=audio JACK_NO_START_SERVER=1 jack_lsp -c olms-player-out:out_a_L 2>/dev/null | grep -q 'olms-engine:media_a_in_L'; then
+        check_pass "JACK patch olms-player-out:out_a_L -> olms-engine:media_a_in_L verified"
+    else
+        check_fail "JACK patch olms-player-out -> olms-engine:media_a_in_L missing"
+    fi
+else
+    check_warn "olms-player.service not active (starts with olms prod/local)."
+fi
+if systemctl is-active --quiet olms-control-hub.service 2>/dev/null; then
+    if curl -fsS http://127.0.0.1:8090/health >/dev/null 2>&1; then
+        check_pass "olms-control-hub /health responding on :8090"
+    else
+        check_fail "olms-control-hub /health unreachable on :8090"
+    fi
+fi
+
 # 9. Legacy leftovers removed
 for leftover in /etc/security/limits.d/audio.conf /etc/systemd/system/jack.service /etc/systemd/system/olms-runtime-permissions.service /etc/profile.d/olms-x11.sh; do
     if [[ -e "${leftover}" || -L "${leftover}" ]]; then

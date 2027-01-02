@@ -100,6 +100,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/engine.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/engine.conf.example" "${DESTDIR}/etc/olms/engine.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/player.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/player.conf.example" "${DESTDIR}/etc/olms/player.conf"
+fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
 for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
@@ -124,6 +127,7 @@ SYSTEMD_UNITS=(
     "olms-control-hub.service"
     "olms-controllers.service"
     "olms-media-gateway.service"
+    "olms-player.service"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -147,6 +151,7 @@ LIB_EXEC_FILES=(
     "control-hub-start.sh"
     "controller-bridge.py"
     "media-gateway-start.sh"
+    "player-start.sh"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -157,6 +162,7 @@ LIB_DATA_FILES=(
     "webui-bind-guard.cjs"
     "webui-http-bridge.cjs"
     "media-gateway-proxy.cjs"
+    "player-bridge.cjs"
 )
 for f in "${LIB_DATA_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0644
@@ -164,6 +170,9 @@ done
 install_item "${REPO_ROOT}/config/systemd/olms-cpu-shield.sh" "/usr/lib/olms/olms-cpu-shield.sh" 0755
 if [[ -x "${REPO_ROOT}/src/media-gateway/olms-media-gateway" ]]; then
     install_item "${REPO_ROOT}/src/media-gateway/olms-media-gateway" "/usr/lib/olms/olms-media-gateway" 0755
+fi
+if [[ -x "${REPO_ROOT}/src/media-player/olms-player" ]]; then
+    install_item "${REPO_ROOT}/src/media-player/olms-player" "/usr/lib/olms/olms-player" 0755
 fi
 if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-engine" ]]; then
     install_item "${REPO_ROOT}/src/olms-engine/build-release/olms-engine" "/usr/lib/olms/olms-engine" 0755

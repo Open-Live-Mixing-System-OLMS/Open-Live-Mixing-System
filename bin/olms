@@ -81,6 +81,7 @@ Operation & Profiles:
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
   tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
   media-gateway <action>  Control Core 0 WebRTC gateway (start|stop|status)
+  player <action>         Control Core 0 Stereo Media Player (start|stop|status)
   sponsor-pack <action>   Manage offline Founding Angels pack (build|verify|install|sync|status)
 
 Diagnostics:
@@ -259,7 +260,7 @@ cmd_idle() {
 cmd_stop() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-prod.target olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-prod.target olms-player.service olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     log_info "OLMS stopped cleanly (all services including Web UI)."
 }
@@ -309,7 +310,7 @@ EOF_PY
     local tls_ready="no"
     [[ -r /etc/olms/tls/olms.crt && -r /etc/olms/tls/olms.key ]] && tls_ready="yes"
     echo "  https_8443  : tls_cert=${tls_ready} (gateway=${mg_state:-inactive})"
-    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service; do
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service olms-player.service; do
         printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
     done
 }
@@ -341,6 +342,27 @@ cmd_media_gateway() {
             ;;
         *)
             log_err "Usage: olms media-gateway <start|stop|status>"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_player() {
+    local action="${1:-status}"
+    case "${action}" in
+        start)
+            run_ctl start olms-player.service
+            log_info "Stereo Media Player started."
+            ;;
+        stop)
+            run_ctl stop olms-player.service || true
+            log_info "Stereo Media Player stopped."
+            ;;
+        status)
+            systemctl status --no-pager olms-player.service || true
+            ;;
+        *)
+            log_err "Usage: olms player <start|stop|status>"
             exit 1
             ;;
     esac
@@ -428,6 +450,7 @@ EOF_EC
                 systemctl is-active --quiet olms-webui.service 2>/dev/null && run_ctl restart olms-webui.service || true
                 systemctl is-active --quiet olms-controllers.service 2>/dev/null && run_ctl restart olms-controllers.service || true
                 systemctl is-active --quiet olms-media-gateway.service 2>/dev/null && run_ctl restart olms-media-gateway.service || true
+                systemctl is-active --quiet olms-player.service 2>/dev/null && run_ctl restart olms-player.service || true
                 log_info "Live cutover to ${action} complete."
             fi
             ;;
@@ -459,6 +482,7 @@ case "${1:-}" in
     auth-validate) shift; exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" "$@" ;;
     tls-init)      shift; exec "${OLMS_TOOLS_DIR}/olms-tls-init.sh" "$@" ;;
     media-gateway) shift; cmd_media_gateway "$@" ;;
+    player)        shift; cmd_player "$@" ;;
     sponsor-pack)  shift; exec python3 "${OLMS_TOOLS_DIR}/olms-sponsor-pack.py" "$@" ;;
     latency-test) shift; exec "${OLMS_TOOLS_DIR}/olms-latency-test.sh" "$@" ;;
     usb-topology) shift; exec "${OLMS_TOOLS_DIR}/olms-usb-topology.sh" "$@" ;;

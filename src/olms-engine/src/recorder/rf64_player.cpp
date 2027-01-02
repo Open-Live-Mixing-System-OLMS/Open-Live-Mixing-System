@@ -127,8 +127,11 @@ bool Rf64Player::open(const std::string& path, int io_core_id, bool auto_heal) n
     file_channels_ = num_ch;
     const uint64_t frame_bytes = static_cast<uint64_t>(num_ch) * sizeof(float);
     total_frames_ = data_bytes / frame_bytes;
+    current_path_ = path;
     io_core_id_ = io_core_id;
     ::lseek(fd_, kHeaderSize, SEEK_SET);
+    seek_req_frame_.store(UINT64_MAX, std::memory_order_relaxed);
+    flush_ring_req_.store(false, std::memory_order_relaxed);
 
     write_frame_.store(0, std::memory_order_relaxed);
     read_frame_.store(0, std::memory_order_relaxed);
@@ -155,6 +158,40 @@ bool Rf64Player::open(const std::string& path, int io_core_id, bool auto_heal) n
             break;
         }
         ::usleep(2000);
+    }
+    return true;
+}
+
+bool Rf64Player::seek(uint64_t target_frame) noexcept {
+    if (!file_open_.load(std::memory_order_acquire) || fd_ < 0 || file_channels_ == 0) {
+        return false;
+    }
+    const uint64_t clamped = (target_frame < total_frames_) ? target_frame
+                           : (total_frames_ > 0 ? total_frames_ - 1 : 0);
+    const bool was_playing = playing_.exchange(false, std::memory_order_acq_rel);
+    ::usleep(3000);
+    const uint64_t next_seq = seek_req_seq_.load(std::memory_order_relaxed) + 1;
+    seek_req_frame_.store(clamped, std::memory_order_release);
+    seek_req_seq_.store(next_seq, std::memory_order_release);
+    for (int i = 0; i < 100; ++i) {
+        if (seek_ack_seq_.load(std::memory_order_acquire) >= next_seq) {
+            break;
+        }
+        ::usleep(2000);
+    }
+    // Pre-fill a brief cushion while paused before restoring playback
+    const uint64_t target_prefill = std::min<uint64_t>(total_frames_, clamped + 4800ULL);
+    for (int i = 0; i < 50; ++i) {
+        if (write_frame_.load(std::memory_order_acquire) >= target_prefill ||
+            file_done_.load(std::memory_order_acquire)) {
+            break;
+        }
+        ::usleep(2000);
+    }
+    eof_.store(false, std::memory_order_release);
+    file_done_.store(false, std::memory_order_release);
+    if (was_playing) {
+        playing_.store(true, std::memory_order_release);
     }
     return true;
 }
@@ -188,6 +225,21 @@ void Rf64Player::reader_loop() noexcept {
     uint64_t frames_read_from_disk = 0;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
+        const uint64_t sreq = seek_req_frame_.exchange(UINT64_MAX, std::memory_order_acq_rel);
+        if (sreq != UINT64_MAX) {
+            const uint64_t clamped = (sreq < total_frames_) ? sreq : total_frames_;
+            const off_t off = static_cast<off_t>(kHeaderSize) + static_cast<off_t>(clamped * file_frame_bytes);
+            if (::lseek(fd_, off, SEEK_SET) >= 0) {
+                frames_read_from_disk = clamped;
+                // Keep absolute frame coordinates so position_frame() stays accurate
+                read_frame_.store(clamped, std::memory_order_release);
+                write_frame_.store(clamped, std::memory_order_release);
+                file_done_.store(clamped >= total_frames_, std::memory_order_release);
+                eof_.store(false, std::memory_order_release);
+            }
+            seek_ack_seq_.store(seek_req_seq_.load(std::memory_order_acquire), std::memory_order_release);
+            continue;
+        }
         if (frames_read_from_disk >= total_frames_) {
             file_done_.store(true, std::memory_order_release);
             ::usleep(5000);

@@ -106,6 +106,7 @@ pub enum ParamField {
     Active = 11,
     SendGain = 12,
     PanLaw = 13,
+    EqBypass = 14,
 }
 
 impl ParamField {
@@ -124,6 +125,7 @@ impl ParamField {
             11 => Some(Self::Active),
             12 => Some(Self::SendGain),
             13 => Some(Self::PanLaw),
+            14 => Some(Self::EqBypass),
             _ => None,
         }
     }
@@ -168,6 +170,14 @@ pub enum CtrlOpcode {
     GetStateSummary = 8,
     Ping = 9,
     GetSceneChunk = 10,
+    RecStart = 11,
+    RecStop = 12,
+    VscOpen = 13,
+    VscPlay = 14,
+    VscPause = 15,
+    VscClose = 16,
+    VscSeek = 17,
+    GetMultitrackStatus = 18,
     ReplyOk = 100,
     ReplyErr = 101,
 }
@@ -406,7 +416,49 @@ const _: () = assert!(size_of::<SetModePayload>() == 4);
 const _: () = assert!(size_of::<AttachInsertPayload>() == 524);
 const _: () = assert!(size_of::<DetachInsertPayload>() == 4);
 const _: () = assert!(size_of::<StateSummaryPayload>() == 48);
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PathPayload {
+    pub flags: u32,
+    pub path: [u8; 512],
+}
+
+impl PathPayload {
+    pub fn new(path: &str, flags: u32) -> Self {
+        let mut buf = [0u8; 512];
+        let bytes = path.as_bytes();
+        let n = bytes.len().min(511);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Self { flags, path: buf }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeekPayload {
+    pub frame: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct MultitrackStatusPayload {
+    pub rec_frames: u64,
+    pub rec_dropped: u64,
+    pub vsc_pos_frame: u64,
+    pub vsc_total_frames: u64,
+    pub vsc_underruns: u64,
+    pub vsc_ch_mask: u64,
+    pub sample_rate: u32,
+    pub recording: u8,
+    pub vsc_open: u8,
+    pub vsc_playing: u8,
+    pub vsc_eof: u8,
+}
+
 const _: () = assert!(size_of::<ReplyErrPayload>() == 4);
+const _: () = assert!(size_of::<PathPayload>() == 516);
+const _: () = assert!(size_of::<SeekPayload>() == 8);
+const _: () = assert!(size_of::<MultitrackStatusPayload>() == 56);
 const _: () = assert!(size_of::<GetSceneChunkReq>() == 12);
 const _: () = assert!(size_of::<GetSceneChunkReplyHeader>() == 24);
 const _: () = assert!(size_of::<ChannelStateItem>() == 20);

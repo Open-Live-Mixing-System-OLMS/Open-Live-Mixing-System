@@ -36,3 +36,8 @@ src/olms-control-hub/target/
 src/olms-engine/*.clap
 src/olms-control-hub/vendor/
 src/olms-control-hub/.cargo/config.toml
+
+# Core 0 Stereo Media Player (source-only in OLMS-Core; binaries built in X-OLMS)
+src/media-player/olms-player
+src/media-player/*.o
+src/media-player/test_*

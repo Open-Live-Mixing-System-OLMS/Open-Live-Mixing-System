@@ -65,6 +65,7 @@ enum class ParamField : uint8_t {
     Active       = 11,
     SendGain     = 12,
     PanLaw       = 13,
+    EqBypass     = 14,
 };
 
 inline constexpr uint32_t make_param_id(ParamDomain dom,
@@ -100,8 +101,16 @@ enum class CtrlOpcode : uint16_t {
     DetachInsert    = 7,
     GetStateSummary = 8,
     Ping            = 9,
-    GetSceneChunk   = 10,
-    ReplyOk         = 100,
+    GetSceneChunk       = 10,
+    RecStart            = 11,
+    RecStop             = 12,
+    VscOpen             = 13,
+    VscPlay             = 14,
+    VscPause            = 15,
+    VscClose            = 16,
+    VscSeek             = 17,
+    GetMultitrackStatus = 18,
+    ReplyOk             = 100,
     ReplyErr        = 101,
 };
 
@@ -157,6 +166,29 @@ struct StateSummaryPayload {
 
 struct ReplyErrPayload {
     uint32_t error_code; // olms::control::ErrorCode
+};
+
+struct PathPayload {
+    uint32_t flags; // bit0: auto_heal (VscOpen)
+    char path[512];
+};
+
+struct SeekPayload {
+    uint64_t frame;
+};
+
+struct MultitrackStatusPayload {
+    uint64_t rec_frames;
+    uint64_t rec_dropped;
+    uint64_t vsc_pos_frame;
+    uint64_t vsc_total_frames;
+    uint64_t vsc_underruns;
+    uint64_t vsc_ch_mask; // bit c = Ch c+1 in PLAYBACK mode
+    uint32_t sample_rate;
+    uint8_t recording;
+    uint8_t vsc_open;
+    uint8_t vsc_playing;
+    uint8_t vsc_eof;
 };
 
 // Paginated read-only scene snapshot (Phase B hydration, fits inside kCtrlMaxPayload=2048).
@@ -276,6 +308,9 @@ static_assert(sizeof(AttachInsertPayload) == 524, "AttachInsertPayload ABI misma
 static_assert(sizeof(DetachInsertPayload) == 4, "DetachInsertPayload ABI mismatch");
 static_assert(sizeof(StateSummaryPayload) == 48, "StateSummaryPayload ABI mismatch");
 static_assert(sizeof(ReplyErrPayload) == 4, "ReplyErrPayload ABI mismatch");
+static_assert(sizeof(PathPayload) == 516, "PathPayload ABI mismatch");
+static_assert(sizeof(SeekPayload) == 8, "SeekPayload ABI mismatch");
+static_assert(sizeof(MultitrackStatusPayload) == 56, "MultitrackStatusPayload ABI mismatch");
 static_assert(sizeof(GetSceneChunkReq) == 12, "GetSceneChunkReq ABI mismatch");
 static_assert(sizeof(GetSceneChunkReplyHeader) == 24, "GetSceneChunkReplyHeader ABI mismatch");
 static_assert(sizeof(ChannelStateItem) == 20, "ChannelStateItem ABI mismatch");

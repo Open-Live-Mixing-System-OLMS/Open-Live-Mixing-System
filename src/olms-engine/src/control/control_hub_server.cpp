@@ -19,7 +19,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -33,6 +38,40 @@
 #include "rt/rt_utils.hpp"
 
 namespace olms::control {
+
+namespace {
+
+bool is_path_on_usb_block(const std::string& raw_path) noexcept {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path p = fs::path(raw_path);
+    while (!fs::exists(p, ec) && p.has_parent_path() && p != p.parent_path()) {
+        p = p.parent_path();
+    }
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) return false;
+    const unsigned maj = major(st.st_dev);
+    const unsigned min = minor(st.st_dev);
+    char sys_dev[128]{};
+    std::snprintf(sys_dev, sizeof(sys_dev), "/sys/dev/block/%u:%u", maj, min);
+    const fs::path resolved = fs::canonical(sys_dev, ec);
+    if (ec) return false;
+    const std::string s = resolved.string();
+    return s.find("/usb") != std::string::npos;
+}
+
+bool is_allowed_multitrack_path(const std::string& raw_path) noexcept {
+    if (raw_path.empty() || raw_path[0] != '/') return false;
+    if (raw_path.find("..") != std::string::npos) return false;
+    const bool in_rec = (raw_path.rfind("/mnt/olms-rec/", 0) == 0 || raw_path == "/mnt/olms-rec");
+    const char* allow_tmp = std::getenv("OLMS_ALLOW_TMP_REC");
+    const bool in_tmp = (allow_tmp && allow_tmp[0] == '1' && raw_path.rfind("/tmp/", 0) == 0);
+    if (!in_rec && !in_tmp) return false;
+    if (!in_tmp && is_path_on_usb_block(raw_path)) return false;
+    return true;
+}
+
+} // namespace
 
 ControlHubServer::ControlHubServer(graph::MixerEngine& engine, InsertManager& inserts) noexcept
     : engine_(engine), inserts_(inserts), osc_(engine, inserts) {}
@@ -305,8 +344,48 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
                 return true;
             }
             return apply_bus(sc.master);
-        case ParamDomain::MediaA:   return apply_bus(sc.media_a);
-        case ParamDomain::MediaB:   return apply_bus(sc.media_b);
+        case ParamDomain::MediaA:
+        case ParamDomain::MediaB: {
+            const bool is_a = (dom == ParamDomain::MediaA);
+            BusConfig& bus = is_a ? sc.media_a : sc.media_b;
+            if (field == ParamField::EqBypass) {
+                const bool byp = (value >= 0.5f);
+                if (is_a) engine_.media_a_strip().set_eq_bypass(byp);
+                else engine_.media_b_strip().set_eq_bypass(byp);
+                return true;
+            }
+            if (field == ParamField::SendGain) {
+                const uint8_t sub = param_sub(param_id);
+                const float g = (value < 0.0f) ? 0.0f : value;
+                const uint32_t src_l = is_a ? matrix::layout::kSrcMediaAL : matrix::layout::kSrcMediaBL;
+                const uint32_t src_r = is_a ? matrix::layout::kSrcMediaAR : matrix::layout::kSrcMediaBR;
+                auto set_pair = [&](uint32_t dst_l, uint32_t dst_r, float gain) -> bool {
+                    const uint32_t ml = engine_.matrix().find_send_index(src_l, dst_l);
+                    const uint32_t mr = engine_.matrix().find_send_index(src_r, dst_r);
+                    if (ml == matrix::SparseMatrix::kInvalidIndex || ml >= kMaxMatrixSends ||
+                        mr == matrix::SparseMatrix::kInvalidIndex || mr >= kMaxMatrixSends) {
+                        return false;
+                    }
+                    sc.matrix_gains[ml] = gain;
+                    sc.matrix_gains[mr] = gain;
+                    return true;
+                };
+                if (sub == 255) {
+                    return set_pair(matrix::layout::kDstMainL, matrix::layout::kDstMainR, g);
+                }
+                if (sub < kNumAux) {
+                    return set_pair(matrix::layout::kDstAuxBase + sub,
+                                    matrix::layout::kDstAuxBase + sub, g);
+                }
+                if (sub >= 16 && sub < 16 + kNumMatrix) {
+                    const uint32_t m = sub - 16u;
+                    return set_pair(matrix::layout::kDstMatrixBase + m * 2u,
+                                    matrix::layout::kDstMatrixBase + m * 2u + 1u, g);
+                }
+                return false;
+            }
+            return apply_bus(bus);
+        }
         case ParamDomain::Talkback: return apply_bus(sc.talkback);
         case ParamDomain::Monitor:
             if (field == ParamField::FaderGain) { sc.monitor.level_gain = value; return true; }
@@ -620,6 +699,106 @@ void ControlHubServer::dispatch_frame(int fd,
             }
             std::memcpy(buf, &rh, sizeof(rh));
             send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, buf, static_cast<uint32_t>(sizeof(rh) + body_bytes));
+            break;
+        }
+        case CtrlOpcode::RecStart: {
+            if (hdr.payload_len < sizeof(PathPayload)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            PathPayload pp{};
+            std::memcpy(&pp, payload, sizeof(pp));
+            pp.path[sizeof(pp.path) - 1] = 0;
+            const std::string path(pp.path);
+            if (!is_allowed_multitrack_path(path)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            if (engine_.start_recording(path)) {
+                send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            } else {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::IoError)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+            }
+            break;
+        }
+        case CtrlOpcode::RecStop: {
+            engine_.stop_recording();
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            break;
+        }
+        case CtrlOpcode::VscOpen: {
+            if (hdr.payload_len < sizeof(PathPayload)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            PathPayload pp{};
+            std::memcpy(&pp, payload, sizeof(pp));
+            pp.path[sizeof(pp.path) - 1] = 0;
+            const std::string path(pp.path);
+            if (!is_allowed_multitrack_path(path)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            if (engine_.open_vsc(path, (pp.flags & 1u) != 0)) {
+                send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            } else {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::IoError)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+            }
+            break;
+        }
+        case CtrlOpcode::VscPlay:
+            engine_.play_vsc();
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            break;
+        case CtrlOpcode::VscPause:
+            engine_.pause_vsc();
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            break;
+        case CtrlOpcode::VscClose:
+            engine_.close_vsc();
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            break;
+        case CtrlOpcode::VscSeek: {
+            if (hdr.payload_len < sizeof(SeekPayload)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            SeekPayload sp{};
+            std::memcpy(&sp, payload, sizeof(sp));
+            if (engine_.seek_vsc(sp.frame)) {
+                send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, nullptr, 0);
+            } else {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+            }
+            break;
+        }
+        case CtrlOpcode::GetMultitrackStatus: {
+            const auto& sc = engine_.stage_scene();
+            uint64_t mask = 0;
+            for (uint32_t c = 0; c < kNumChannels; ++c) {
+                if (sc.ch[c].vsc_playback) mask |= (1ULL << c);
+            }
+            MultitrackStatusPayload ms{};
+            ms.rec_frames = engine_.recorder_frames_written();
+            ms.rec_dropped = engine_.recorder_dropped_blocks();
+            ms.vsc_pos_frame = engine_.vsc_position_frame();
+            ms.vsc_total_frames = engine_.vsc_total_frames();
+            ms.vsc_underruns = engine_.vsc_underrun_blocks();
+            ms.vsc_ch_mask = mask;
+            ms.sample_rate = engine_.sample_rate();
+            ms.recording = engine_.is_recording() ? 1u : 0u;
+            ms.vsc_open = engine_.vsc_is_open() ? 1u : 0u;
+            ms.vsc_playing = engine_.vsc_is_playing() ? 1u : 0u;
+            ms.vsc_eof = engine_.vsc_eof() ? 1u : 0u;
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, &ms, sizeof(ms));
             break;
         }
         default: {

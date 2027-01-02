@@ -1,0 +1,37 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+[Unit]
+Description=OLMS Core 0 Dual-Deck Stereo Media Player (ADR-012)
+After=network.target olms-jack@alsa.service olms-engine.service olms-ardour.service
+
+[Service]
+Type=simple
+User=olms
+Group=audio
+Slice=system.slice
+AllowedCPUs=0
+Nice=-10
+LimitRTPRIO=75
+LimitMEMLOCK=infinity
+ExecStart=/usr/lib/olms/player-start.sh
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=olms-prod.target
