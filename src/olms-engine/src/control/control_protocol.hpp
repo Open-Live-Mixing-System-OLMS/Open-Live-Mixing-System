@@ -28,7 +28,7 @@ static constexpr uint16_t kCtrlVersion = 1;
 static constexpr uint32_t kCtrlMaxPayload = 2048;
 
 static constexpr uint32_t kMeterShmMagic = 0x4D54524Fu; // "ORTM"
-static constexpr uint32_t kMeterShmVersion = 1;
+static constexpr uint32_t kMeterShmVersion = 2;
 
 // Bit-packed uint32_t ParamId:
 //   [31..24] ParamDomain
@@ -362,6 +362,11 @@ struct ShmMeterPayload {
     float master_lim_gr;
     float monitor_l_peak;
     float monitor_r_peak;
+    // Additive v2 RT telemetry for Core 0 Flight Recorder (zero-padding 8B aligned).
+    float cb_max_us_window;
+    uint64_t cb_spike_count;
+    uint64_t sandbox_fault_count;
+    uint64_t sandbox_restart_count;
 };
 
 struct ShmMeterBlock {
@@ -393,8 +398,9 @@ static_assert(sizeof(InsertLatencyReq) == 4, "InsertLatencyReq ABI mismatch");
 static_assert(sizeof(InsertLatencyReply) == 12, "InsertLatencyReply ABI mismatch");
 static_assert(sizeof(MonChannelStateItem) == 16, "MonChannelStateItem ABI mismatch");
 static_assert(sizeof(DualDeskAuxState) == 24, "DualDeskAuxState ABI mismatch");
-static_assert(sizeof(ShmMeterPayload) == 832, "ShmMeterPayload ABI mismatch");
-static_assert(sizeof(ShmMeterBlock) == 960, "ShmMeterBlock ABI mismatch");
+static_assert(sizeof(ShmMeterPayload) == 856, "ShmMeterPayload ABI mismatch");
+
+static_assert(sizeof(ShmMeterBlock) == 1024, "ShmMeterBlock ABI mismatch");
 static_assert(offsetof(ShmMeterBlock, seq) == 64, "ShmMeterBlock::seq offset mismatch");
 static_assert(offsetof(ShmMeterBlock, payload) == 128, "ShmMeterBlock::payload offset mismatch");
 

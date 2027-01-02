@@ -20,6 +20,7 @@
 #include "control/insert_manager.hpp"
 #include "control/shm_meter_bridge.hpp"
 #include "graph/mixer_engine.hpp"
+#include "rt/crash_handler.hpp"
 #include "rt/rt_utils.hpp"
 
 #include <atomic>
@@ -255,6 +256,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    olms::rt::install_crash_handler("olms-engine");
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 

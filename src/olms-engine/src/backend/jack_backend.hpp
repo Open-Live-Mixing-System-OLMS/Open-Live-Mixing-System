@@ -88,6 +88,7 @@ private:
     alignas(64) std::atomic<uint64_t> sum_ns_{0};
     alignas(64) std::atomic<uint64_t> min_ns_{UINT64_MAX};
     alignas(64) std::atomic<uint64_t> max_ns_{0};
+    alignas(64) std::atomic<uint64_t> window_max_ns_{0};
     std::atomic<uint64_t> hist_[7]{};
     SpikeSample spikes_[16]{};
     std::atomic<uint32_t> spike_count_{0};

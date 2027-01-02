@@ -19,6 +19,7 @@ Description=OLMS Live Rack Standalone Plugin Host (--plugin-rack, 44.1-96 kHz)
 PartOf=olms-plugin-rack.target
 After=olms-jack@alsa.service olms-jack@dummy.service olms-jack@net.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

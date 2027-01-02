@@ -19,6 +19,7 @@ Description=OLMS Headless AoIP Auto-Patcher (Core 0) & RT zita Bridges (Core 2+)
 PartOf=olms-prod.target olms-dsp-node.target
 After=olms-jack@alsa.service olms-jack@net.service olms-jack@dummy.service olms-engine.service olms-dsp-node.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

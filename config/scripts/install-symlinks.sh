@@ -78,6 +78,8 @@ install_item "${REPO_ROOT}/config/realtime/99-olms-realtime.conf"        "/etc/s
 install_item "${REPO_ROOT}/config/sysctl.d/99-olms-rt.conf"              "/etc/sysctl.d/99-olms-rt.conf"                  0644
 install_item "${REPO_ROOT}/config/udev/99-olms-audio.rules"              "/etc/udev/rules.d/99-olms-audio.rules"          0644
 install_item "${REPO_ROOT}/config/systemd/user.conf.d/10-olms-realtime.conf" "/etc/systemd/user.conf.d/10-olms-realtime.conf" 0644
+install_item "${REPO_ROOT}/config/systemd/journald.conf.d/10-olms-cap.conf"  "/etc/systemd/journald.conf.d/10-olms-cap.conf"  0644
+install_item "${REPO_ROOT}/config/systemd/coredump.conf.d/10-olms-coredump.conf" "/etc/systemd/coredump.conf.d/10-olms-coredump.conf" 0644
 
 # Certified versions & default storage config (never overwrite user-customized storage.conf)
 install_item "${REPO_ROOT}/config/certified-versions.env"                "/etc/olms/certified-versions.env"               0644
@@ -122,6 +124,7 @@ SYSTEMD_UNITS=(
     "olms-dma-latency.service"
     "olms-irq-pinning.service"
     "olms-health-guard.service"
+    "olms-crash-notify@.service"
     "olms-audio-prep.service"
     "olms-jack@.service"
     "olms-engine.service"
@@ -157,6 +160,8 @@ LIB_EXEC_FILES=(
     "engine-start.sh"
     "ardour-start.sh"
     "health-guard.sh"
+    "flight_recorder.py"
+    "crash-recorder.sh"
     "webui-start.sh"
     "control-hub-start.sh"
     "controller-bridge.py"
@@ -215,6 +220,7 @@ TOOL_EXEC_FILES=(
     "olms-sponsor-pack.py"
     "olms-net-check.sh"
     "olms-net-guide.sh"
+    "olms-bug-report.sh"
 )
 for f in "${TOOL_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/tools/${f}" "/usr/share/olms/tools/${f}" 0755

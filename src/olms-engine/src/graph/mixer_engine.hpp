@@ -225,9 +225,20 @@ public:
     void set_xrun_count(uint64_t n) noexcept { xrun_count_.store(n, std::memory_order_relaxed); }
     void set_cpu_load_pct(float pct) noexcept { cpu_load_pct_.store(pct, std::memory_order_relaxed); }
     void set_sandbox_fault_mask(uint32_t mask) noexcept { sandbox_fault_mask_.store(mask, std::memory_order_relaxed); }
+    void set_cb_max_us_window(float us) noexcept { cb_max_us_window_.store(us, std::memory_order_relaxed); }
+    void set_cb_spike_count(uint64_t n) noexcept { cb_spike_count_.store(n, std::memory_order_relaxed); }
+    void set_sandbox_telemetry(uint32_t mask, uint64_t faults, uint64_t restarts) noexcept {
+        sandbox_fault_mask_.store(mask, std::memory_order_relaxed);
+        sandbox_fault_count_.store(faults, std::memory_order_relaxed);
+        sandbox_restart_count_.store(restarts, std::memory_order_relaxed);
+    }
     uint64_t xrun_count() const noexcept { return xrun_count_.load(std::memory_order_relaxed); }
     float cpu_load_pct() const noexcept { return cpu_load_pct_.load(std::memory_order_relaxed); }
     uint32_t sandbox_fault_mask() const noexcept { return sandbox_fault_mask_.load(std::memory_order_relaxed); }
+    float cb_max_us_window() const noexcept { return cb_max_us_window_.load(std::memory_order_relaxed); }
+    uint64_t cb_spike_count() const noexcept { return cb_spike_count_.load(std::memory_order_relaxed); }
+    uint64_t sandbox_fault_count() const noexcept { return sandbox_fault_count_.load(std::memory_order_relaxed); }
+    uint64_t sandbox_restart_count() const noexcept { return sandbox_restart_count_.load(std::memory_order_relaxed); }
     uint64_t recorder_dropped_blocks() const noexcept { return recorder_.dropped_blocks(); }
     uint64_t recorder_frames_written() const noexcept { return recorder_.frames_written(); }
     uint64_t vsc_underrun_blocks() const noexcept { return vsc_player_.underrun_blocks(); }
@@ -388,6 +399,10 @@ private:
     std::atomic<uint64_t> xrun_count_{0};
     std::atomic<float> cpu_load_pct_{0.0f};
     std::atomic<uint32_t> sandbox_fault_mask_{0};
+    std::atomic<float> cb_max_us_window_{0.0f};
+    std::atomic<uint64_t> cb_spike_count_{0};
+    std::atomic<uint64_t> sandbox_fault_count_{0};
+    std::atomic<uint64_t> sandbox_restart_count_{0};
 
     // Pre-allocated, cache-line-aligned audio buffers (zero runtime alloc)
     alignas(64) float vsc_buf_[kNumChannels][kMaxBlock]{};

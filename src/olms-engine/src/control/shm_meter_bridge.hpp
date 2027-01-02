@@ -48,7 +48,11 @@ public:
                     uint32_t engine_mode,
                     uint32_t sandbox_fault_mask,
                     uint64_t xrun_count,
-                    float cpu_load_pct) noexcept;
+                    float cpu_load_pct,
+                    float cb_max_us_window = 0.0f,
+                    uint64_t cb_spike_count = 0,
+                    uint64_t sandbox_fault_count = 0,
+                    uint64_t sandbox_restart_count = 0) noexcept;
 
 private:
     int fd_{-1};

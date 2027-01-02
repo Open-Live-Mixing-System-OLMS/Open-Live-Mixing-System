@@ -25,6 +25,7 @@ Type=simple
 User=olms
 Group=audio
 Slice=system.slice
+AllowedCPUs=0
 ExecStart=/usr/lib/olms/health-guard.sh
 Restart=on-failure
 RestartSec=3

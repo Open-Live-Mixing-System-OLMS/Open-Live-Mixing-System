@@ -21,8 +21,11 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/mman.h>
@@ -362,6 +365,48 @@ void* SandboxHost::watchdog_entry(void* arg) noexcept {
     return nullptr;
 }
 
+namespace {
+void log_sandbox_event_core0(const char* event_name,
+                             const char* plugin_path,
+                             pid_t child_pid,
+                             uint64_t faults,
+                             uint64_t timeouts,
+                             uint64_t nan_faults,
+                             uint64_t restarts) noexcept {
+    const char* env_dir = std::getenv("OLMS_CRASH_DIR");
+    const char* dir = (env_dir && env_dir[0] != '\0') ? env_dir : "/var/lib/olms/reports/crashes";
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/sandbox-events.jsonl", dir);
+    struct stat st{};
+    if (::stat(path, &st) == 0 && st.st_size > 524288) {
+        char rot[520];
+        std::snprintf(rot, sizeof(rot), "%s.1", path);
+        ::rename(path, rot);
+    }
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    char safe_path[192]{};
+    size_t j = 0;
+    for (size_t i = 0; plugin_path && plugin_path[i] != '\0' && j + 1 < sizeof(safe_path); ++i) {
+        const char ch = plugin_path[i];
+        safe_path[j++] = (ch == '"' || ch == '\\' || ch < 32) ? '_' : ch;
+    }
+    FILE* f = std::fopen(path, "a");
+    if (!f) return;
+    std::fprintf(f,
+                 "{\"ts\":%lld,\"event\":\"%s\",\"plugin\":\"%s\",\"pid\":%d,\"faults\":%llu,\"timeouts\":%llu,\"nan_faults\":%llu,\"restarts\":%llu}\n",
+                 static_cast<long long>(ts.tv_sec),
+                 event_name,
+                 safe_path,
+                 static_cast<int>(child_pid),
+                 static_cast<unsigned long long>(faults),
+                 static_cast<unsigned long long>(timeouts),
+                 static_cast<unsigned long long>(nan_faults),
+                 static_cast<unsigned long long>(restarts));
+    std::fclose(f);
+}
+} // namespace
+
 void SandboxHost::watchdog_loop() noexcept {
     rt::pin_thread_to_core(0);
 
@@ -391,6 +436,15 @@ void SandboxHost::watchdog_loop() noexcept {
             continue;
         }
 
+        const pid_t failed_pid = child_pid_.load(std::memory_order_acquire);
+        log_sandbox_event_core0("fault_bypass",
+                                cfg_.path_or_uri.c_str(),
+                                failed_pid,
+                                fault_count_.load(std::memory_order_relaxed),
+                                timeout_count_.load(std::memory_order_relaxed),
+                                nan_fault_count_.load(std::memory_order_relaxed),
+                                restart_count_.load(std::memory_order_relaxed));
+
         healthy_.store(false, std::memory_order_release);
         for (int i = 0; i < 50 && rt_in_shm_.load(std::memory_order_acquire) != 0; ++i) {
             usleep(1000);
@@ -400,16 +454,37 @@ void SandboxHost::watchdog_loop() noexcept {
 
         if (stop_watchdog_.load(std::memory_order_acquire)) break;
         if (restart_count_.load(std::memory_order_relaxed) >= cfg_.max_restarts) {
+            log_sandbox_event_core0("max_restarts_exceeded",
+                                    cfg_.path_or_uri.c_str(),
+                                    failed_pid,
+                                    fault_count_.load(std::memory_order_relaxed),
+                                    timeout_count_.load(std::memory_order_relaxed),
+                                    nan_fault_count_.load(std::memory_order_relaxed),
+                                    restart_count_.load(std::memory_order_relaxed));
             continue;
         }
 
         if (spawn_and_load()) {
             replay_state_and_params();
-            restart_count_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t rc = restart_count_.fetch_add(1, std::memory_order_relaxed) + 1;
             reset_seq_req_.store(true, std::memory_order_release);
             healthy_.store(true, std::memory_order_release);
+            log_sandbox_event_core0("respawn_ok",
+                                    cfg_.path_or_uri.c_str(),
+                                    child_pid_.load(std::memory_order_acquire),
+                                    fault_count_.load(std::memory_order_relaxed),
+                                    timeout_count_.load(std::memory_order_relaxed),
+                                    nan_fault_count_.load(std::memory_order_relaxed),
+                                    rc);
         } else {
-            restart_count_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t rc = restart_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+            log_sandbox_event_core0("respawn_failed",
+                                    cfg_.path_or_uri.c_str(),
+                                    failed_pid,
+                                    fault_count_.load(std::memory_order_relaxed),
+                                    timeout_count_.load(std::memory_order_relaxed),
+                                    nan_fault_count_.load(std::memory_order_relaxed),
+                                    rc);
         }
     }
 }

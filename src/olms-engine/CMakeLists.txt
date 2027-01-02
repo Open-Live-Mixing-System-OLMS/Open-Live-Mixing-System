@@ -206,6 +206,7 @@ target_link_libraries(olms_plugin_hosts PUBLIC
 # ---------------------------------------------------------------------------
 add_executable(olms-plugin-sandbox
     src/sandbox/sandbox_worker_main.cpp
+    src/rt/crash_handler.cpp
 )
 target_compile_options(olms-plugin-sandbox PRIVATE
     -fno-exceptions
@@ -216,11 +217,13 @@ target_compile_options(olms-plugin-sandbox PRIVATE
 target_link_libraries(olms-plugin-sandbox PRIVATE
     olms_plugin_hosts
 )
+target_link_options(olms-plugin-sandbox PRIVATE -rdynamic)
 
 # ---------------------------------------------------------------------------
 # OLMS Engine Core (lean C++20, no exceptions, no RTTI)
 # ---------------------------------------------------------------------------
 add_library(olms_engine_core STATIC
+    src/rt/crash_handler.cpp
     src/graph/futex_worker.cpp
     src/control/console_state.cpp
     src/control/shm_meter_bridge.cpp
@@ -295,6 +298,7 @@ target_compile_options(olms_test_fault PRIVATE -fno-exceptions -fno-rtti -Wall -
 add_executable(olms-engine src/main.cpp)
 target_compile_options(olms-engine PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(olms-engine PRIVATE olms_engine_core)
+target_link_options(olms-engine PRIVATE -rdynamic)
 add_dependencies(olms-engine olms-plugin-sandbox)
 
 add_executable(test_rtsan tests/test_rtsan.cpp)
@@ -348,6 +352,7 @@ target_link_libraries(olms-dsp-node PRIVATE
     PkgConfig::LIBLO
     Threads::Threads
 )
+target_link_options(olms-dsp-node PRIVATE -rdynamic)
 add_dependencies(olms-dsp-node olms-plugin-sandbox)
 
 # P3-01 NetInsertGuard unit + RTSan test

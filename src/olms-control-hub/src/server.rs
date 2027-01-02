@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -36,6 +36,7 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
 use crate::auth::{AuthManager, Session};
+use crate::diagnostics::{ClientErrorInput, DiagnosticsState};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
 use crate::nodes::NodesRegistry;
 use crate::osc_bridge;
@@ -160,6 +161,7 @@ pub struct AppState {
     pub auth: AuthManager,
     pub scenes: SceneStore,
     pub nodes: NodesRegistry,
+    pub diagnostics: DiagnosticsState,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -194,6 +196,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/multitrack/markers", get(http_mt_markers_list).post(http_mt_markers_save))
         .route("/api/v1/multitrack/markers/{id}", delete(http_mt_markers_delete))
         .route("/api/v1/multitrack/markers/{id}/jump", post(http_mt_markers_jump))
+        .route("/api/v1/diagnostics/client-error", post(http_diag_client_error))
+        .route("/api/v1/diagnostics/client-errors", get(http_diag_client_errors))
+        .route("/api/v1/diagnostics/crash-state", get(http_diag_crash_state))
+        .route("/api/v1/diagnostics/crash-state/ack", post(http_diag_crash_ack))
+        .route("/api/v1/diagnostics/bug-report/preview", get(http_diag_bug_report_preview))
+        .route("/api/v1/diagnostics/bug-report", post(http_diag_bug_report_export))
         .route("/ws", get(ws_upgrade))
         .with_state(state)
 }
@@ -218,6 +226,154 @@ fn auth_http(
         return Ok(Session::local_master());
     }
     Err(StatusCode::UNAUTHORIZED)
+}
+
+async fn is_config_mode_allowed(state: &AppState) -> bool {
+    if state.ipc.is_connected() {
+        return state.ipc.snapshot.read().await.mode() == EngineMode::Config;
+    }
+    state.diagnostics.status_op_state_is_config()
+}
+
+async fn http_diag_client_error(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<ClientErrorInput>,
+) -> impl IntoResponse {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    let role_s = format!("{:?}", session.role).to_lowercase();
+    let count = state.diagnostics.push_client_error(&role_s, body).await;
+    (StatusCode::OK, Json(json!({ "ok": true, "buffered": count }))).into_response()
+}
+
+async fn http_diag_client_errors(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !AuthManager::is_loopback(addr.ip()) {
+        let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+        };
+        if !session.is_master() {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+        }
+    }
+    let errors = state.diagnostics.list_client_errors().await;
+    (StatusCode::OK, Json(json!({ "count": errors.len(), "errors": errors }))).into_response()
+}
+
+async fn http_diag_crash_state(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    (StatusCode::OK, Json(state.diagnostics.read_crash_state())).into_response()
+}
+
+async fn http_diag_crash_ack(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    if !is_config_mode_allowed(&state).await {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "locked_in_show_mode" }))).into_response();
+    }
+    let diag = state.diagnostics.clone();
+    match tokio::task::spawn_blocking(move || diag.ack_crash_state_sync()).await {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn http_diag_bug_report_preview(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    let diag = state.diagnostics.clone();
+    match tokio::task::spawn_blocking(move || diag.run_bug_report_preview_sync()).await {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BugReportReq {
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    ack_crash: bool,
+}
+
+async fn http_diag_bug_report_export(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<BugReportReq>>,
+) -> impl IntoResponse {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    if !is_config_mode_allowed(&state).await {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "locked_in_show_mode" }))).into_response();
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let diag = state.diagnostics.clone();
+    let cat = if req.category.is_empty() {
+        "other".to_string()
+    } else {
+        req.category
+    };
+    match tokio::task::spawn_blocking(move || {
+        diag.run_bug_report_export_sync(&req.note, &cat, req.ack_crash)
+    })
+    .await
+    {
+        Ok(Ok((filename, bytes))) => {
+            let safe_name = filename.replace('"', "");
+            let disp = format!("attachment; filename=\"{safe_name}\"");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/gzip".to_string()),
+                    (header::CONTENT_DISPOSITION, disp),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
 }
 
 async fn http_health(State(state): State<AppState>) -> impl IntoResponse {
@@ -1422,6 +1578,7 @@ mod tests {
             auth,
             scenes,
             nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            diagnostics: DiagnosticsState::from_env(),
             local_mode: false,
             default_meter_hz: 60,
             meter_rx: mrx,
@@ -1484,5 +1641,120 @@ mod tests {
         }
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_endpoints_enforce_rbac_and_show_mode_lock() {
+        let base = std::env::temp_dir().join(format!("olms_diag_http_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let status_file = base.join("status.json");
+        let crash_file = base.join("crash-state.json");
+        std::fs::write(&status_file, r#"{"op_state":"show"}"#).unwrap();
+        std::fs::write(&crash_file, r#"{"unclean_exit":true,"acknowledged":false,"crash_count":1}"#).unwrap();
+
+        let auth = AuthManager::from_json_str(
+            r#"{
+              "users": {
+                "admin": {"password": "p", "role": "master", "token": "t_master"},
+                "m1": {"password": "p", "role": "musician", "aux_sends": [1], "token": "t_mus"}
+              }
+            }"#,
+        )
+        .unwrap();
+        let diag = DiagnosticsState {
+            client_errors: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+            crash_state_path: crash_file.clone(),
+            status_json_path: status_file.clone(),
+            bug_report_bin: std::path::PathBuf::from("/bin/false"),
+            crash_recorder_bin: base.join("no-recorder.sh"),
+        };
+        let (_mtx, mrx) = watch::channel(None);
+        let (etx, _) = broadcast::channel(16);
+        let state = AppState {
+            ipc: EngineIpcClient::new(format!("/tmp/olms_no_sock_diag_{}.sock", std::process::id())),
+            auth,
+            scenes: SceneStore::new(&base.join("scenes")),
+            nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            diagnostics: diag,
+            local_mode: false,
+            default_meter_hz: 30,
+            meter_rx: mrx,
+            events_tx: etx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            start_time: Instant::now(),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        async fn http_req(port: u16, method: &str, path: &str, auth: &str, body: &str) -> (u16, String) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "{method} {path} HTTP/1.1
+Host: 127.0.0.1
+Authorization: Bearer {auth}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let status: u16 = resp
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            (status, resp)
+        }
+
+        // Musician denied on crash-state and bug-report
+        let (st_m, _) = http_req(port, "GET", "/api/v1/diagnostics/crash-state", "t_mus", "").await;
+        assert_eq!(st_m, 403);
+        let (st_mb, _) = http_req(port, "POST", "/api/v1/diagnostics/bug-report", "t_mus", "{}").await;
+        assert_eq!(st_mb, 403);
+
+        // Master blocked in SHOW MODE on bug-report & crash ack
+        let (st_show, body_show) = http_req(port, "POST", "/api/v1/diagnostics/bug-report", "t_master", "{}").await;
+        assert_eq!(st_show, 403);
+        assert!(body_show.contains("locked_in_show_mode"));
+        let (st_ack_show, _) = http_req(port, "POST", "/api/v1/diagnostics/crash-state/ack", "t_master", "{}").await;
+        assert_eq!(st_ack_show, 403);
+
+        // Master allowed to push client error and read crash-state
+        let (st_ce, _) = http_req(
+            port,
+            "POST",
+            "/api/v1/diagnostics/client-error",
+            "t_mus",
+            r#"{"message":"ws dropped","kind":"ws_disconnect"}"#,
+        )
+        .await;
+        assert_eq!(st_ce, 200);
+        let (st_cs, body_cs) = http_req(port, "GET", "/api/v1/diagnostics/crash-state", "t_master", "").await;
+        assert_eq!(st_cs, 200);
+        assert!(body_cs.contains("unclean_exit"));
+
+        // Switch to CONFIG MODE: ack succeeds
+        std::fs::write(&status_file, r#"{"op_state":"config"}"#).unwrap();
+        let (st_ack_cfg, body_ack) = http_req(port, "POST", "/api/v1/diagnostics/crash-state/ack", "t_master", "{}").await;
+        assert_eq!(st_ack_cfg, 200);
+        assert!(body_ack.contains(r#""acknowledged":true"#));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

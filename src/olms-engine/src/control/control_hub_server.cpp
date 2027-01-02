@@ -179,6 +179,7 @@ void ControlHubServer::event_loop() noexcept {
     const uint64_t meter_period_ns =
         (cfg_.meter_hz > 0) ? (1000000000ULL / static_cast<uint64_t>(cfg_.meter_hz)) : 50000000ULL;
     uint64_t next_meter_ns = rt::monotonic_ns() + meter_period_ns;
+    uint64_t next_sbx_telem_ns = rt::monotonic_ns();
 
     std::vector<struct pollfd> pfds;
     while (!stop_req_.load(std::memory_order_acquire)) {
@@ -214,6 +215,12 @@ void ControlHubServer::event_loop() noexcept {
         }
 
         const uint64_t now = rt::monotonic_ns();
+        if (now >= next_sbx_telem_ns) {
+            engine_.set_sandbox_telemetry(inserts_.fault_mask(),
+                                          inserts_.total_sandbox_faults(),
+                                          inserts_.total_sandbox_restarts());
+            next_sbx_telem_ns = now + 500000000ULL;
+        }
         if (osc_.is_running() && now >= next_meter_ns) {
             osc_.push_meters();
             next_meter_ns = now + meter_period_ns;

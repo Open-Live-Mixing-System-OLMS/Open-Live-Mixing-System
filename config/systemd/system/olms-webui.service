@@ -18,6 +18,7 @@
 Description=OLMS Headless Web UI Server (Open Stage Control)
 After=network.target olms-engine.service olms-ardour.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

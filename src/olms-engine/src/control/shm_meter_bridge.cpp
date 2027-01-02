@@ -93,7 +93,11 @@ void ShmMeterBridge::publish_rt(const graph::MeterSnapshot& snap,
                                 uint32_t engine_mode,
                                 uint32_t sandbox_fault_mask,
                                 uint64_t xrun_count,
-                                float cpu_load_pct) noexcept {
+                                float cpu_load_pct,
+                                float cb_max_us_window,
+                                uint64_t cb_spike_count,
+                                uint64_t sandbox_fault_count,
+                                uint64_t sandbox_restart_count) noexcept {
     if (__builtin_expect(!block_, 0)) return;
 
     const uint64_t s = block_->seq.load(std::memory_order_relaxed);
@@ -125,6 +129,10 @@ void ShmMeterBridge::publish_rt(const graph::MeterSnapshot& snap,
     p.master_lim_gr = snap.master_lim_gr;
     p.monitor_l_peak = snap.monitor_l_peak;
     p.monitor_r_peak = snap.monitor_r_peak;
+    p.cb_max_us_window = cb_max_us_window;
+    p.cb_spike_count = cb_spike_count;
+    p.sandbox_fault_count = sandbox_fault_count;
+    p.sandbox_restart_count = sandbox_restart_count;
 
     block_->seq.store(s + 2, std::memory_order_release);
 }

@@ -17,6 +17,7 @@
 //! Isolated Core 0 Control Hub daemon for `olms-engine` (Phase B).
 
 mod auth;
+mod diagnostics;
 mod ipc_client;
 mod nodes;
 mod osc_bridge;
@@ -37,6 +38,7 @@ use serde_json::json;
 use tokio::sync::{broadcast, watch, RwLock};
 
 use crate::auth::AuthManager;
+use crate::diagnostics::DiagnosticsState;
 use crate::ipc_client::EngineIpcClient;
 use crate::nodes::NodesRegistry;
 use crate::scenes::SceneStore;
@@ -215,6 +217,10 @@ async fn main() {
                 let mut cur_fault_mask = prev_fault_mask;
                 let mut cur_xruns: u64 = 0;
                 let mut cur_cpu: f32 = 0.0;
+                let mut cur_cb_max_us: f32 = 0.0;
+                let mut cur_cb_spikes: u64 = 0;
+                let mut cur_sbx_faults: u64 = 0;
+                let mut cur_sbx_restarts: u64 = 0;
                 let mut cur_block: u64 = prev_block;
                 let mut cur_gen: u64 = 0;
                 let mut cur_mode: u32 = 0;
@@ -229,6 +235,10 @@ async fn main() {
                     cur_fault_mask = payload.sandbox_fault_mask;
                     cur_xruns = payload.xrun_count;
                     cur_cpu = payload.cpu_load_pct;
+                    cur_cb_max_us = payload.cb_max_us_window;
+                    cur_cb_spikes = payload.cb_spike_count;
+                    cur_sbx_faults = payload.sandbox_fault_count;
+                    cur_sbx_restarts = payload.sandbox_restart_count;
                     cur_gen = payload.scene_generation;
                     cur_mode = payload.engine_mode;
                     cur_tier = payload.active_tier_ch;
@@ -284,6 +294,10 @@ async fn main() {
                             sandbox_fault_mask: cur_fault_mask,
                             xrun_count: cur_xruns,
                             cpu_load_pct: cur_cpu,
+                            cb_max_us_window: cur_cb_max_us,
+                            cb_spike_count: cur_cb_spikes,
+                            sandbox_fault_count: cur_sbx_faults,
+                            sandbox_restart_count: cur_sbx_restarts,
                             shm_seq: last_seq,
                             block_counter: cur_block,
                             scene_generation: cur_gen,
@@ -311,11 +325,13 @@ async fn main() {
         ));
     }
 
+    let diagnostics = DiagnosticsState::from_env();
     let app_state = AppState {
         ipc,
         auth,
         scenes,
         nodes,
+        diagnostics,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,

@@ -101,9 +101,13 @@ if [[ "${OLMS_CUR_HOME}" != "/var/lib/olms" || "${OLMS_CUR_SHELL}" != "/usr/bin/
     usermod -d /var/lib/olms -s /usr/bin/nologin olms
     echo "[OLMS] Updated 'olms' home=${OLMS_CUR_HOME}->/var/lib/olms shell=${OLMS_CUR_SHELL}->/usr/bin/nologin"
 fi
-usermod -aG audio,realtime,input olms
+if getent group systemd-journal >/dev/null 2>&1; then
+    usermod -aG audio,realtime,input,systemd-journal olms
+else
+    usermod -aG audio,realtime,input olms
+fi
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/olms.conf
-mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control /var/lib/olms/sponsor-pack /var/lib/olms/scenes /var/lib/olms/media /var/lib/olms/playlists /var/lib/olms/multitrack-markers /mnt/olms-rec/media
+mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control /var/lib/olms/sponsor-pack /var/lib/olms/scenes /var/lib/olms/media /var/lib/olms/playlists /var/lib/olms/multitrack-markers /var/lib/olms/reports/crashes /var/lib/olms/reports/bundles /mnt/olms-rec/media
 if [[ -d /usr/share/olms/assets/founding-angels && -x /usr/share/olms/tools/olms-sponsor-pack.py ]]; then
     SP_BUILD_TMP="$(mktemp -d /tmp/olms-sponsor-seed.XXXXXX)"
     if python3 /usr/share/olms/tools/olms-sponsor-pack.py build --source /usr/share/olms/assets/founding-angels --out-dir "${SP_BUILD_TMP}/pack" >/dev/null 2>&1; then
@@ -125,6 +129,9 @@ if [[ -f /etc/sudoers.d/olms-webui ]]; then
 fi
 sysctl --system >/dev/null
 systemctl daemon-reload
+systemctl restart systemd-journald >/dev/null 2>&1 || true
+journalctl --rotate >/dev/null 2>&1 || true
+journalctl --vacuum-size=50M >/dev/null 2>&1 || true
 
 # 5. Add invoking desktop user (if any) to audio & realtime groups dynamically
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${SUDO_USER}" != "olms" ]]; then

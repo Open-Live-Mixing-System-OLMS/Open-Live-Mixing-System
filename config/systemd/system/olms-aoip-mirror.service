@@ -19,6 +19,7 @@ Description=OLMS Core 0 Hot-Standby AoIP & Warm-Standby State Mirror Service
 PartOf=olms-prod.target olms-dsp-node.target olms-plugin-rack.target
 After=network-online.target avahi-daemon.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

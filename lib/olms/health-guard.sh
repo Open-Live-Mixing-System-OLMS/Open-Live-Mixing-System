@@ -15,8 +15,10 @@
 #
 # Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
-# Lightweight Core 0 health guard writing /run/olms/health.json periodically.
-# Monitors CPU temperature, thermal throttling, / and /mnt/olms-rec space, AC/SMART status.
+# Lightweight Core 0 health guard & 15-min @ 1 Hz in-RAM Flight Recorder.
+# Monitors CPU temperature, thermal throttling, / and /mnt/olms-rec space,
+# AC/SMART status, USB/NIC links, and RT telemetry from /run/olms/control-hub.json.
+# Writes flight-recorder-latest.json ONLY on SIGUSR1, fault spike, or SIGTERM.
 
 set -euo pipefail
 
@@ -30,6 +32,7 @@ DISK_CRIT_PCT=10
 TEMP_WARN_C=75
 TEMP_CRIT_C=85
 INTERVAL_SEC="${OLMS_HEALTH_INTERVAL:-5}"
+AUDIO_NIC=""
 
 if [[ -f "${OLMS_STORAGE_CONF}" ]]; then
     # shellcheck disable=SC1090
@@ -40,8 +43,12 @@ if [[ -f "${OLMS_STORAGE_CONF}" ]]; then
     TEMP_WARN_C="${OLMS_TEMP_WARN_C:-${TEMP_WARN_C}}"
     TEMP_CRIT_C="${OLMS_TEMP_CRIT_C:-${TEMP_CRIT_C}}"
 fi
+olms_load_network_conf
+if [[ -n "${OLMS_NET_AUDIO_NIC:-}" ]]; then
+    AUDIO_NIC="${OLMS_NET_AUDIO_NIC}"
+fi
 
-exec python3 - "${OLMS_HEALTH_FILE}" "${REC_MOUNT}" "${DISK_WARN_PCT}" "${DISK_CRIT_PCT}" "${TEMP_WARN_C}" "${TEMP_CRIT_C}" "${INTERVAL_SEC}" <<'EOF_PY'
+exec python3 - "${OLMS_HEALTH_FILE}" "${REC_MOUNT}" "${DISK_WARN_PCT}" "${DISK_CRIT_PCT}" "${TEMP_WARN_C}" "${TEMP_CRIT_C}" "${INTERVAL_SEC}" "${SCRIPT_DIR}" "${OLMS_RUN_DIR}" "${OLMS_REPORTS_DIR}" "${AUDIO_NIC}" <<'EOF_PY'
 import datetime
 import json
 import os
@@ -59,18 +66,32 @@ disk_crit = int(sys.argv[4])
 temp_warn = int(sys.argv[5])
 temp_crit = int(sys.argv[6])
 interval = max(1, int(sys.argv[7]))
+lib_dir = sys.argv[8]
+run_dir = Path(sys.argv[9])
+reports_dir = Path(sys.argv[10])
+audio_nic = sys.argv[11] or None
+
+sys.path.insert(0, lib_dir)
+from flight_recorder import FlightRecorder, restore_crash_state_if_pending
 
 stop_flag = False
+flush_requested = False
 prev_throttle = {}
 
 
-def _handle(_s, _f):
+def _handle_stop(_s, _f):
     global stop_flag
     stop_flag = True
 
 
-signal.signal(signal.SIGTERM, _handle)
-signal.signal(signal.SIGINT, _handle)
+def _handle_flush(_s, _f):
+    global flush_requested
+    flush_requested = True
+
+
+signal.signal(signal.SIGTERM, _handle_stop)
+signal.signal(signal.SIGINT, _handle_stop)
+signal.signal(signal.SIGUSR1, _handle_flush)
 
 
 def read_cpu_temp():
@@ -143,61 +164,18 @@ def read_smart_ok():
     return True
 
 
-while not stop_flag:
-    cpu_temp = read_cpu_temp()
-    throttle = read_thermal_throttle()
-    root_free = free_pct(Path("/"))
-    rec_mounted = rec_mount.is_dir() and os.path.ismount(str(rec_mount))
-    rec_free = free_pct(rec_mount) if rec_mounted else None
-    ac_online = read_ac_online()
-    smart_ok = read_smart_ok()
+def read_crash_pending():
+    cp = run_dir / "crash-state.json"
+    if not cp.is_file():
+        return False
+    try:
+        cd = json.loads(cp.read_text(encoding="utf-8"))
+        return bool(cd.get("unclean_exit") and not cd.get("acknowledged"))
+    except Exception:
+        return False
 
-    status = "ok"
-    if (cpu_temp is not None and cpu_temp >= temp_crit) or throttle:
-        status = "crit"
-    elif root_free is not None and root_free <= disk_crit:
-        status = "crit"
-    elif rec_free is not None and rec_free <= disk_crit:
-        status = "crit"
-    elif (cpu_temp is not None and cpu_temp >= temp_warn) or not ac_online or not smart_ok:
-        status = "warn"
-    elif root_free is not None and root_free <= disk_warn:
-        status = "warn"
-    elif rec_free is not None and rec_free <= disk_warn:
-        status = "warn"
 
-    aoip_nodes = None
-    nodes_path = Path("/run/olms/nodes.json")
-    if nodes_path.is_file():
-        try:
-            nd = json.loads(nodes_path.read_text(encoding="utf-8"))
-            age = time.time() - float(nd.get("updated_at", 0.0))
-            if age < 5.0:
-                peers = nd.get("nodes", [])
-                online = sum(1 for n in peers if n.get("state") == "online")
-                aoip_nodes = {
-                    "count": len(peers),
-                    "online": online,
-                    "age_sec": round(max(0.0, age), 1),
-                    "nodes": peers,
-                }
-        except Exception:
-            aoip_nodes = None
-
-    payload = {
-        "cpu_temp_c": cpu_temp,
-        "thermal_throttle": throttle,
-        "status": status,
-        "root_free_pct": root_free,
-        "rec_mount": str(rec_mount),
-        "rec_mounted": rec_mounted,
-        "rec_free_pct": rec_free,
-        "ac_online": ac_online,
-        "smart_ok": smart_ok,
-        "aoip_nodes": aoip_nodes,
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
-    }
-
+def write_health_json(payload):
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.")
@@ -209,8 +187,128 @@ while not stop_flag:
     except Exception as exc:
         sys.stderr.write(f"[OLMS WARN] health-guard write failed: {exc}\n")
 
-    for _ in range(interval):
-        if stop_flag:
+
+try:
+    restore_crash_state_if_pending(run_dir, reports_dir)
+except Exception as exc:
+    sys.stderr.write(f"[OLMS WARN] crash-state restore failed: {exc}\n")
+
+pid_file = run_dir / "health-guard.pid"
+flush_req_file = run_dir / "flight-recorder.flush"
+try:
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    os.chmod(pid_file, 0o664)
+except Exception as exc:
+    sys.stderr.write(f"[OLMS WARN] health-guard pid write failed: {exc}\n")
+
+recorder = FlightRecorder(run_dir=run_dir, reports_dir=reports_dir, audio_nic=audio_nic)
+last_health_write = 0.0
+last_status = None
+
+while not stop_flag:
+    now = time.monotonic()
+    cpu_temp = read_cpu_temp()
+    throttle = read_thermal_throttle()
+    rec_mounted = rec_mount.is_dir() and os.path.ismount(str(rec_mount))
+
+    sample = recorder.collect_sample(
+        cpu_temp_c=cpu_temp,
+        thermal_throttle=throttle,
+        rec_mounted=rec_mounted,
+    )
+    try:
+        recorder.record(sample, allow_auto_flush=True)
+    except Exception as exc:
+        sys.stderr.write(f"[OLMS WARN] flight-recorder tick failed: {exc}\n")
+
+    if flush_requested:
+        flush_requested = False
+        try:
+            recorder.flush(reason="sigusr1")
+        except Exception as exc:
+            sys.stderr.write(f"[OLMS WARN] flight-recorder flush failed: {exc}\n")
+
+    if (now - last_health_write) >= interval or last_status is None:
+        root_free = free_pct(Path("/"))
+        rec_free = free_pct(rec_mount) if rec_mounted else None
+        ac_online = read_ac_online()
+        smart_ok = read_smart_ok()
+        crash_pending = read_crash_pending()
+
+        status = "ok"
+        if (cpu_temp is not None and cpu_temp >= temp_crit) or throttle:
+            status = "crit"
+        elif root_free is not None and root_free <= disk_crit:
+            status = "crit"
+        elif rec_free is not None and rec_free <= disk_crit:
+            status = "crit"
+        elif (cpu_temp is not None and cpu_temp >= temp_warn) or not ac_online or not smart_ok or crash_pending:
+            status = "warn"
+        elif root_free is not None and root_free <= disk_warn:
+            status = "warn"
+        elif rec_free is not None and rec_free <= disk_warn:
+            status = "warn"
+
+        aoip_nodes = None
+        nodes_path = run_dir / "nodes.json"
+        if nodes_path.is_file():
+            try:
+                nd = json.loads(nodes_path.read_text(encoding="utf-8"))
+                age = time.time() - float(nd.get("updated_at", 0.0))
+                if age < 5.0:
+                    peers = nd.get("nodes", [])
+                    online = sum(1 for n in peers if n.get("state") == "online")
+                    aoip_nodes = {
+                        "count": len(peers),
+                        "online": online,
+                        "age_sec": round(max(0.0, age), 1),
+                        "nodes": peers,
+                    }
+            except Exception:
+                aoip_nodes = None
+
+        payload = {
+            "cpu_temp_c": cpu_temp,
+            "thermal_throttle": throttle,
+            "status": status,
+            "root_free_pct": root_free,
+            "rec_mount": str(rec_mount),
+            "rec_mounted": rec_mounted,
+            "rec_free_pct": rec_free,
+            "ac_online": ac_online,
+            "smart_ok": smart_ok,
+            "crash_pending": crash_pending,
+            "flight_recorder_samples": len(recorder.samples),
+            "flight_recorder_capacity": recorder.capacity,
+            "aoip_nodes": aoip_nodes,
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
+        }
+        write_health_json(payload)
+        last_health_write = now
+        last_status = status
+
+    deadline = time.monotonic() + 1.0
+    while not stop_flag and not flush_requested:
+        if flush_req_file.exists():
+            flush_requested = True
+            try:
+                flush_req_file.unlink()
+            except OSError:
+                pass
             break
-        time.sleep(1)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.1, rem))
+
+try:
+    recorder.flush(reason="shutdown")
+except Exception:
+    pass
+try:
+    if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+        pid_file.unlink()
+except Exception:
+    pass
 EOF_PY

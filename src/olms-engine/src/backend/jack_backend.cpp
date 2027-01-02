@@ -173,6 +173,8 @@ int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
         while (dt < cur_min && !self->min_ns_.compare_exchange_weak(cur_min, dt, std::memory_order_relaxed)) {}
         uint64_t cur_max = self->max_ns_.load(std::memory_order_relaxed);
         while (dt > cur_max && !self->max_ns_.compare_exchange_weak(cur_max, dt, std::memory_order_relaxed)) {}
+        uint64_t cur_wmax = self->window_max_ns_.load(std::memory_order_relaxed);
+        while (dt > cur_wmax && !self->window_max_ns_.compare_exchange_weak(cur_wmax, dt, std::memory_order_relaxed)) {}
         self->hist_[hist_bucket(dt)].fetch_add(1, std::memory_order_relaxed);
 
         if (dt >= 500000ULL) {
@@ -344,6 +346,7 @@ bool JackBackend::run(graph::MixerEngine& engine,
     sum_ns_.store(0, std::memory_order_relaxed);
     min_ns_.store(UINT64_MAX, std::memory_order_relaxed);
     max_ns_.store(0, std::memory_order_relaxed);
+    window_max_ns_.store(0, std::memory_order_relaxed);
     for (int i = 0; i < 7; ++i) hist_[i].store(0, std::memory_order_relaxed);
     spike_count_.store(0, std::memory_order_relaxed);
     capture_start_ru_.store(true, std::memory_order_release);
@@ -367,6 +370,11 @@ bool JackBackend::run(graph::MixerEngine& engine,
             cpu_sum += cpu;
             if (cpu > cpu_max) cpu_max = cpu;
             ++cpu_samples;
+            const uint64_t wmax_ns = window_max_ns_.exchange(0, std::memory_order_relaxed);
+            engine.set_cpu_load_pct(static_cast<float>(cpu));
+            engine.set_xrun_count(xruns_.load(std::memory_order_relaxed));
+            engine.set_cb_max_us_window(static_cast<float>(wmax_ns) / 1000.0f);
+            engine.set_cb_spike_count(spike_count_.load(std::memory_order_relaxed));
             last_cpu_ns = now_ns;
         }
         if (scene_churn_ && now_ns - last_churn_ns >= 2000000000ULL) {

@@ -27,7 +27,7 @@ pub const CTRL_MAX_PAYLOAD: usize = 2048;
 pub const MAX_BATCH_PARAMS: usize = CTRL_MAX_PAYLOAD / size_of::<SetParamPayload>();
 
 pub const METER_SHM_MAGIC: u32 = 0x4D54_524F; // "ORTM"
-pub const METER_SHM_VERSION: u32 = 1;
+pub const METER_SHM_VERSION: u32 = 2;
 
 pub const NUM_CHANNELS: usize = 48;
 pub const NUM_AUX: usize = 16;
@@ -468,6 +468,11 @@ pub struct ShmMeterPayload {
     pub master_lim_gr: f32,
     pub monitor_l_peak: f32,
     pub monitor_r_peak: f32,
+    // Additive v2 RT telemetry for Core 0 Flight Recorder.
+    pub cb_max_us_window: f32,
+    pub cb_spike_count: u64,
+    pub sandbox_fault_count: u64,
+    pub sandbox_restart_count: u64,
 }
 
 impl Default for ShmMeterPayload {
@@ -497,6 +502,10 @@ impl Default for ShmMeterPayload {
             master_lim_gr: 0.0,
             monitor_l_peak: 0.0,
             monitor_r_peak: 0.0,
+            cb_max_us_window: 0.0,
+            cb_spike_count: 0,
+            sandbox_fault_count: 0,
+            sandbox_restart_count: 0,
         }
     }
 }
@@ -572,8 +581,8 @@ const _: () = assert!(size_of::<InsertLatencyReq>() == 4);
 const _: () = assert!(size_of::<InsertLatencyReply>() == 12);
 const _: () = assert!(size_of::<MonChannelStateItem>() == 16);
 const _: () = assert!(size_of::<DualDeskAuxState>() == 24);
-const _: () = assert!(size_of::<ShmMeterPayload>() == 832);
-const _: () = assert!(size_of::<ShmMeterBlock>() == 960);
+const _: () = assert!(size_of::<ShmMeterPayload>() == 856);
+const _: () = assert!(size_of::<ShmMeterBlock>() == 1024);
 const _: () = assert!(offset_of!(ShmMeterBlock, seq) == 64);
 const _: () = assert!(offset_of!(ShmMeterBlock, payload) == 128);
 
@@ -608,7 +617,7 @@ mod tests {
     #[test]
     fn header_and_shm_abi_sizes() {
         assert_eq!(size_of::<CtrlHeader>(), 16);
-        assert_eq!(size_of::<ShmMeterBlock>(), 960);
+        assert_eq!(size_of::<ShmMeterBlock>(), 1024);
         assert_eq!(offset_of!(ShmMeterBlock, seq), 64);
         assert_eq!(offset_of!(ShmMeterBlock, payload), 128);
         assert!(MAX_BATCH_PARAMS <= 256);

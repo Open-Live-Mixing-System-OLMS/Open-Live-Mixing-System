@@ -1482,7 +1482,11 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
                                       static_cast<uint32_t>(mode_.load(std::memory_order_relaxed)),
                                       sandbox_fault_mask_.load(std::memory_order_relaxed),
                                       xrun_count_.load(std::memory_order_relaxed),
-                                      cpu_load_pct_.load(std::memory_order_relaxed));
+                                      cpu_load_pct_.load(std::memory_order_relaxed),
+                                      cb_max_us_window_.load(std::memory_order_relaxed),
+                                      cb_spike_count_.load(std::memory_order_relaxed),
+                                      sandbox_fault_count_.load(std::memory_order_relaxed),
+                                      sandbox_restart_count_.load(std::memory_order_relaxed));
     }
 
     cur_bufs_ = nullptr;

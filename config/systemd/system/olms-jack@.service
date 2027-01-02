@@ -20,6 +20,7 @@ PartOf=olms-prod.target
 After=olms-audio-prep.service olms-dma-latency.service
 Wants=olms-audio-prep.service olms-dma-latency.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

@@ -19,6 +19,7 @@ Description=OLMS Native Real-Time Audio Mixer Engine
 PartOf=olms-prod.target
 After=olms-jack@alsa.service olms-jack@dummy.service olms-jack@aloop.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

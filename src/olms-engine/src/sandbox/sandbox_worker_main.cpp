@@ -26,6 +26,7 @@
 
 #include "plugins/clap_host.hpp"
 #include "plugins/lv2_host.hpp"
+#include "rt/crash_handler.hpp"
 #include "rt/rt_utils.hpp"
 #include "sandbox/sandbox_shm.hpp"
 
@@ -139,6 +140,7 @@ void* audio_thread_entry(void* arg) noexcept {
 } // namespace
 
 int main(int argc, char** argv) {
+    olms::rt::install_crash_handler("olms-plugin-sandbox");
     int ctrl_fd = -1;
     int rt_core = -1;
     int rt_prio = 0;

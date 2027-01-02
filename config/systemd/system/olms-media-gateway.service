@@ -18,6 +18,7 @@
 Description=OLMS Core 0 WebRTC + Opus Media Gateway (Talkback & Monitor/PFL)
 After=network.target olms-engine.service olms-ardour.service olms-webui.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

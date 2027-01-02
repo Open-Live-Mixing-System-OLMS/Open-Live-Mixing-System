@@ -83,6 +83,8 @@ Operation & Profiles:
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
   tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
   media-gateway <action>  Control Core 0 WebRTC gateway (start|stop|status)
+  bug-report [args]       Create sanitized offline diagnostic bundle (.tar.gz)
+  crash-state [ack]       Show or acknowledge unclean-exit crash flag
   player <action>         Control Core 0 Stereo Media Player (start|stop|status)
   sponsor-pack <action>   Manage offline Founding Angels pack (build|verify|install|sync|status)
 
@@ -391,6 +393,10 @@ cmd_health() {
     else
         echo "=== OLMS Health Report ==="
         cat "${OLMS_HEALTH_FILE}"
+        if [[ -f "${OLMS_CRASH_STATE_FILE}" ]]; then
+            echo "--- Crash State (${OLMS_CRASH_STATE_FILE}) ---"
+            cat "${OLMS_CRASH_STATE_FILE}"
+        fi
     fi
 }
 
@@ -623,6 +629,11 @@ case "${1:-}" in
     net-guide)    shift; exec "${OLMS_TOOLS_DIR}/olms-net-guide.sh" "$@" ;;
     latency-test) shift; exec "${OLMS_TOOLS_DIR}/olms-latency-test.sh" "$@" ;;
     usb-topology) shift; exec "${OLMS_TOOLS_DIR}/olms-usb-topology.sh" "$@" ;;
+    bug-report)   shift; exec "${OLMS_TOOLS_DIR}/olms-bug-report.sh" "$@" ;;
+    crash-state)
+        shift
+        exec "${OLMS_LIB_DIR}/crash-recorder.sh" "${1:-status}"
+        ;;
     status)       shift; cmd_status "$@" ;;
     health)       shift; cmd_health "$@" ;;
     --version|-v) echo "OLMS Core v${OLMS_VERSION}" ;;

@@ -19,10 +19,12 @@ Description=OLMS Isolated Core 0 Rust Control Hub (Phase B)
 PartOf=olms-prod.target
 After=network.target olms-engine.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms
 Group=audio
+SupplementaryGroups=systemd-journal
 Slice=system.slice
 AllowedCPUs=0
 ExecCondition=/usr/lib/olms/engine-check.sh native

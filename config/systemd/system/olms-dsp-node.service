@@ -20,6 +20,7 @@ PartOf=olms-dsp-node.target
 After=olms-jack@net.service
 Wants=olms-jack@net.service
 
+OnFailure=olms-crash-notify@%n.service
 [Service]
 Type=simple
 User=olms

@@ -43,6 +43,7 @@
 #include "dsp/rack_headroom.hpp"
 #include "plugins/clap_host.hpp"
 #include "plugins/lv2_host.hpp"
+#include "rt/crash_handler.hpp"
 #include "rt/rt_utils.hpp"
 #include "sandbox/sandbox_host.hpp"
 
@@ -669,6 +670,7 @@ void print_usage(const char* argv0) {
 } // namespace
 
 int main(int argc, char** argv) {
+    olms::rt::install_crash_handler("olms-dsp-node");
     RunMode mode = RunMode::DspNode;
     bool slots_explicit = false;
     std::string server_name = "olms";
