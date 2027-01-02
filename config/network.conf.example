@@ -1,0 +1,64 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+# OLMS Core v2.0 — AoIP / DSP Farm / Stage Network Configuration
+# Managed via: olms net-setup (CONFIG MODE only)
+
+# Stage topology:
+#   A = Single PC + tablet Wi-Fi (no AoIP)
+#   B = 2-PC direct Gigabit Ethernet (zero-router IPv4LL + Avahi default)
+#   C = 3+ OLMS nodes on simple unmanaged GbE switch
+#   D = Managed GbE switch Pro AoIP / AES67 / Dante / NMOS
+OLMS_NET_TOPOLOGY="A"
+
+# Set to "1" only when AoIP / --dsp-node / --plugin-rack networking is active.
+# Keeping "0" leaves Phase 1-2 USB-only irq-pinning.sh and NIC behavior untouched.
+OLMS_NET_AOIP_ACTIVE="0"
+
+# Node role advertised over Avahi (_olms._tcp): master | dsp-node | plugin-rack
+OLMS_NET_NODE_ROLE="master"
+
+# Dedicated Ethernet interface for AoIP / DSP Farm audio (never wireless, never bridged to Wi-Fi).
+OLMS_NET_AUDIO_NIC=""
+OLMS_NET_AUDIO_MAC=""
+
+# Separate interface for tablet/browser OSC/WS/WebRTC control (optional).
+OLMS_NET_CONTROL_NIC=""
+OLMS_NET_CONTROL_MAC=""
+
+# Topology B zero-router IPv4 Link-Local (169.254.x.x/16) + Avahi/mDNS.
+OLMS_NET_IPV4LL="1"
+
+# Topology C optional lightweight DHCP server bound strictly to OLMS_NET_AUDIO_NIC
+# (zero default gateway, zero DNS hijack).
+OLMS_NET_AUDIO_DHCP="0"
+OLMS_NET_AUDIO_DHCP_CIDR="192.168.50.1/24"
+OLMS_NET_AUDIO_DHCP_RANGE="192.168.50.10,192.168.50.250,12h"
+
+# Preserve existing IPv4 address on OLMS_NET_AUDIO_NIC during net-setup --apply.
+OLMS_NET_AUDIO_PRESERVE_IP="0"
+
+# PTPv2 check mode: off | auto | strict
+#   auto   = warn (YELLOW) on SW-only PTP in Topology D
+#   strict = fail (RED) if HW PTP or pmc lock is absent
+OLMS_NET_PTP_MODE="auto"
+
+# NIC interrupt coalescing target (usecs):
+#   auto = leave already-minimal 0/1 values untouched; set 10 only if driver reports > 10
+OLMS_NET_COALESCE_USECS="auto"
+
+# Lab-only override: downgrade 100Mb/s Full Duplex from RED to YELLOW (never for live stage).
+OLMS_NET_LAB_ALLOW_100M="0"

@@ -103,6 +103,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/player.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/player.conf.example" "${DESTDIR}/etc/olms/player.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/network.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/network.conf.example" "${DESTDIR}/etc/olms/network.conf"
+fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
 for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
@@ -152,6 +155,7 @@ LIB_EXEC_FILES=(
     "controller-bridge.py"
     "media-gateway-start.sh"
     "player-start.sh"
+    "net-setup.sh"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -192,6 +196,8 @@ TOOL_EXEC_FILES=(
     "olms-usb-topology.sh"
     "olms-tls-init.sh"
     "olms-sponsor-pack.py"
+    "olms-net-check.sh"
+    "olms-net-guide.sh"
 )
 for f in "${TOOL_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/tools/${f}" "/usr/share/olms/tools/${f}" 0755

@@ -41,6 +41,8 @@ OLMS_CONTROL_SOCK="${OLMS_CONTROL_SOCK:-/run/olms/control.sock}"
 OLMS_METER_SHM="${OLMS_METER_SHM:-/olms-meters}"
 OLMS_CONTROL_HUB_CONF="${OLMS_CONTROL_HUB_CONF:-/etc/olms/control-hub.conf}"
 OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
+OLMS_NETWORK_CONF="${OLMS_NETWORK_CONF:-/etc/olms/network.conf}"
+OLMS_NETWORK_RUN_FILE="${OLMS_NETWORK_RUN_FILE:-/run/olms/network.json}"
 
 export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"
 export JACK_PROMISCUOUS_SERVER="${JACK_PROMISCUOUS_SERVER:-audio}"
@@ -311,6 +313,55 @@ olms_get_webui_port() {
         )"
     fi
     echo "${port}"
+}
+
+# Load /etc/olms/network.conf with safe defaults (Phase 1-2 USB-only leaves AoIP inactive).
+olms_load_network_conf() {
+    OLMS_NET_TOPOLOGY="${OLMS_NET_TOPOLOGY:-A}"
+    OLMS_NET_AOIP_ACTIVE="${OLMS_NET_AOIP_ACTIVE:-0}"
+    OLMS_NET_NODE_ROLE="${OLMS_NET_NODE_ROLE:-master}"
+    OLMS_NET_AUDIO_NIC="${OLMS_NET_AUDIO_NIC:-}"
+    OLMS_NET_AUDIO_MAC="${OLMS_NET_AUDIO_MAC:-}"
+    OLMS_NET_CONTROL_NIC="${OLMS_NET_CONTROL_NIC:-}"
+    OLMS_NET_CONTROL_MAC="${OLMS_NET_CONTROL_MAC:-}"
+    OLMS_NET_IPV4LL="${OLMS_NET_IPV4LL:-1}"
+    OLMS_NET_AUDIO_DHCP="${OLMS_NET_AUDIO_DHCP:-0}"
+    OLMS_NET_AUDIO_DHCP_CIDR="${OLMS_NET_AUDIO_DHCP_CIDR:-192.168.50.1/24}"
+    OLMS_NET_AUDIO_DHCP_RANGE="${OLMS_NET_AUDIO_DHCP_RANGE:-192.168.50.10,192.168.50.250,12h}"
+    OLMS_NET_AUDIO_PRESERVE_IP="${OLMS_NET_AUDIO_PRESERVE_IP:-0}"
+    OLMS_NET_PTP_MODE="${OLMS_NET_PTP_MODE:-auto}"
+    OLMS_NET_COALESCE_USECS="${OLMS_NET_COALESCE_USECS:-auto}"
+    OLMS_NET_LAB_ALLOW_100M="${OLMS_NET_LAB_ALLOW_100M:-0}"
+    if [[ -r "${OLMS_NETWORK_CONF}" ]]; then
+        # shellcheck disable=SC1090
+        source "${OLMS_NETWORK_CONF}"
+    fi
+}
+
+olms_is_wireless_nic() {
+    local iface="${1:-}"
+    [[ -n "${iface}" ]] || return 1
+    [[ -d "/sys/class/net/${iface}/wireless" ]] && return 0
+    if [[ -r "/sys/class/net/${iface}/uevent" ]]; then
+        grep -q '^DEVTYPE=wlan$' "/sys/class/net/${iface}/uevent" && return 0
+    fi
+    return 1
+}
+
+olms_resolve_nic_by_mac() {
+    local target_mac="${1,,}"
+    [[ -n "${target_mac}" ]] || return 1
+    local d addr name
+    for d in /sys/class/net/*; do
+        [[ -r "${d}/address" ]] || continue
+        addr="$(tr '[:upper:]' '[:lower:]' < "${d}/address")"
+        if [[ "${addr}" == "${target_mac}" ]]; then
+            name="$(basename "${d}")"
+            echo "${name}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 olms_get_webui_url() {

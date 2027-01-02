@@ -84,6 +84,11 @@ Operation & Profiles:
   player <action>         Control Core 0 Stereo Media Player (start|stop|status)
   sponsor-pack <action>   Manage offline Founding Angels pack (build|verify|install|sync|status)
 
+Networking (AoIP / DSP Farm):
+  net-setup [args]        Configure NIC roles, EEE/FC off, IPv4LL, DHCP & --emergency-direct
+  net-check [args]        Run 6-check Network Doctor (/run/olms/network.json GREEN/YELLOW/RED)
+  net-guide [args]        Generate offline checklists, OpenWrt UCI & switch reference cards
+
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
   usb-topology [--json]   Map PCI USB controllers, audio & storage collisions
@@ -484,6 +489,21 @@ case "${1:-}" in
     media-gateway) shift; cmd_media_gateway "$@" ;;
     player)        shift; cmd_player "$@" ;;
     sponsor-pack)  shift; exec python3 "${OLMS_TOOLS_DIR}/olms-sponsor-pack.py" "$@" ;;
+    net-setup)
+        shift
+        needs_root=1
+        for arg in "$@"; do
+            case "${arg}" in
+                --status|--dry-run|-h|--help) needs_root=0 ;;
+            esac
+        done
+        if (( needs_root && EUID != 0 )); then
+            exec sudo "${OLMS_LIB_DIR}/net-setup.sh" "$@"
+        fi
+        exec "${OLMS_LIB_DIR}/net-setup.sh" "$@"
+        ;;
+    net-check)    shift; exec "${OLMS_TOOLS_DIR}/olms-net-check.sh" "$@" ;;
+    net-guide)    shift; exec "${OLMS_TOOLS_DIR}/olms-net-guide.sh" "$@" ;;
     latency-test) shift; exec "${OLMS_TOOLS_DIR}/olms-latency-test.sh" "$@" ;;
     usb-topology) shift; exec "${OLMS_TOOLS_DIR}/olms-usb-topology.sh" "$@" ;;
     status)       shift; cmd_status "$@" ;;

@@ -50,4 +50,45 @@ while IFS= read -r line; do
     fi
 done < <(grep -iE 'xhci_hcd|ehci_hcd|ohci_hcd|uhci_hcd|snd_usb' /proc/interrupts || true)
 
-log_info "IRQ pinning complete (${PINNED} IRQ lines pinned to Core ${OLMS_IRQ_CPU})."
+USB_PINNED="${PINNED}"
+NIC_PINNED=0
+
+# P3-01: Pin Ethernet Audio NIC IRQ(s) to Core 1 ONLY when AoIP is active.
+# Leaves Phase 1-2 USB-only rigs completely untouched.
+olms_load_network_conf
+AOIP_ACTIVE_EFF="${OLMS_AOIP_ACTIVE:-${OLMS_NET_AOIP_ACTIVE:-0}}"
+if [[ "${AOIP_ACTIVE_EFF}" == "1" ]]; then
+    AUDIO_NIC="${OLMS_NET_AUDIO_NIC:-}"
+    if [[ -z "${AUDIO_NIC}" && -n "${OLMS_NET_AUDIO_MAC:-}" ]]; then
+        AUDIO_NIC="$(olms_resolve_nic_by_mac "${OLMS_NET_AUDIO_MAC}" || true)"
+    fi
+    if [[ -n "${AUDIO_NIC}" && -d "/sys/class/net/${AUDIO_NIC}" ]]; then
+        while IFS= read -r line; do
+            irq_num="$(echo "${line}" | awk -F: '{gsub(/ /, "", $1); print $1}')"
+            [[ "${irq_num}" =~ ^[0-9]+$ ]] || continue
+            aff_file="/proc/irq/${irq_num}/smp_affinity"
+            if [[ -w "${aff_file}" ]]; then
+                if echo "${IRQ_MASK}" > "${aff_file}" 2>/dev/null; then
+                    NIC_PINNED=$((NIC_PINNED + 1))
+                    PINNED=$((PINNED + 1))
+                    log_info "Pinned Audio NIC (${AUDIO_NIC}) IRQ ${irq_num} -> Core ${OLMS_IRQ_CPU} (mask 0x${IRQ_MASK})"
+                else
+                    log_warn "Audio NIC (${AUDIO_NIC}) IRQ ${irq_num} rejected smp_affinity write (non-fatal)."
+                fi
+            fi
+            # Also pin PREEMPT_RT threaded IRQ kernel thread(s) when present
+            if command -v taskset >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+                while IFS= read -r ktid; do
+                    [[ "${ktid}" =~ ^[0-9]+$ ]] || continue
+                    if taskset -pc "${OLMS_IRQ_CPU}" "${ktid}" >/dev/null 2>&1; then
+                        log_info "Pinned RT IRQ thread PID ${ktid} (irq/${irq_num}-${AUDIO_NIC}) -> Core ${OLMS_IRQ_CPU}"
+                    fi
+                done < <(pgrep -f "irq/${irq_num}-${AUDIO_NIC}" 2>/dev/null || true)
+            fi
+        done < <(grep -E "(^|[[:space:]_-])${AUDIO_NIC}([[:space:]-]|$)" /proc/interrupts || true)
+    else
+        log_warn "AoIP active but Audio NIC '${AUDIO_NIC:-<unset>}' not found; skipping NIC IRQ pinning."
+    fi
+fi
+
+log_info "IRQ pinning complete (USB=${USB_PINNED}, NIC=${NIC_PINNED}, total=${PINNED} lines pinned to Core ${OLMS_IRQ_CPU})."
