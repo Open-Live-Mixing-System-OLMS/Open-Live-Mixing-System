@@ -302,6 +302,12 @@ def jack_ensure_connected(src: str, dst: str, ports: Set[str], conns: Dict[str, 
     return False
 
 
+def format_zita_chan_range(count: int) -> str:
+    """Format zita-n2j --chan range using hyphen syntax (1 or 1-N)."""
+    n = max(1, int(count))
+    return "1" if n == 1 else f"1-{n}"
+
+
 def jack_load_netmanager(master_ip: str, port: str) -> bool:
     """Idempotently load NetJACK2 netmanager bound to explicit unicast master_ip."""
     if not master_ip:
@@ -316,14 +322,21 @@ def jack_load_netmanager(master_ip: str, port: str) -> bool:
     except Exception:
         return False
     try:
-        rc = subprocess.call(
-            ["jack_load", "netmanager", "-i", f"-a {master_ip} -p {port}"],
-            env=JACK_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3
+        res = subprocess.run(
+            ["jack_load", "-i", f"-a {master_ip} -p {port}", "netmanager"],
+            env=JACK_ENV, capture_output=True, text=True, timeout=3
         )
-        if rc == 0:
+        if res.returncode == 0:
             print(f"[aoip-bridge] Loaded netmanager on {master_ip}:{port}", flush=True)
             return True
-        print(f"[aoip-bridge] WARN: jack_load netmanager returned rc={rc}", flush=True)
+        msg = " ".join(((res.stdout or "") + " " + (res.stderr or "")).split())
+        low = msg.lower()
+        m = re.search(r"status\s*=\s*0x\s*([0-9a-fA-F]+)", msg)
+        name_not_unique = m is not None and (int(m.group(1), 16) & 0x04) != 0
+        if "already" in low or "name not unique" in low or "exists" in low or name_not_unique:
+            print("[aoip-bridge] netmanager already active on JACK server", flush=True)
+            return True
+        print(f"[aoip-bridge] WARN: jack_load netmanager returned rc={res.returncode}: {msg[:160]}", flush=True)
         return False
     except Exception as exc:
         print(f"[aoip-bridge] WARN: jack_load netmanager failed: {exc}", flush=True)
@@ -475,6 +488,7 @@ class AoipBridgeDaemon:
         self.mix_minus_applied: Dict[str, List[int]] = {}
         self.insert_enabled_sent: Set[int] = set()
         self.netmanager_attempted = False
+        self.netmanager_retry_after = 0.0
         self.last_cpu_tot, self.last_cpu_idle = read_cpu_sample()
         self.cpu_pct = 0.0
         self.rt_cpus = compute_rt_cpus()
@@ -596,8 +610,12 @@ class AoipBridgeDaemon:
         dsp_peers = [p for p in self.peers.values() if p.get("role") == "dsp-node"]
         if dsp_peers or self.insert_slots > 0:
             if self.self_ip and self.self_ip != "127.0.0.1" and not self.netmanager_attempted:
-                if jack_load_netmanager(self.self_ip, self.nj_port):
-                    self.netmanager_attempted = True
+                now_m = time.monotonic()
+                if now_m >= self.netmanager_retry_after:
+                    if jack_load_netmanager(self.self_ip, self.nj_port):
+                        self.netmanager_attempted = True
+                    else:
+                        self.netmanager_retry_after = now_m + 15.0
 
         nj_clients = self._find_netjack_clients(ports)
         def _nj_rank(item: Tuple[str, str, str]) -> Tuple[int, str]:
@@ -674,8 +692,8 @@ class AoipBridgeDaemon:
             if rx_key not in self.procs:
                 self.procs[rx_key] = ManagedProc(
                     rx_key,
-                    ["zita-n2j", "--jname", rx_name, "--chan", f"1..{ch_up}",
-                     "--buff", str(self.zita_buff), self.self_ip, str(port_up)],
+                    ["zita-n2j", "--jname", rx_name, "--chan", format_zita_chan_range(ch_up),
+                     "--buff", str(self.zita_buff), "--ipv4", self.self_ip, str(port_up)],
                     cpu_affinity=self.rt_cpus,
                 )
             if tx_key not in self.procs and peer_ip:
@@ -736,8 +754,8 @@ class AoipBridgeDaemon:
         if "zita_rx_master" not in self.procs:
             self.procs["zita_rx_master"] = ManagedProc(
                 "zita_rx_master",
-                ["zita-n2j", "--jname", "olms-rx-master", "--chan", f"1..{self.ch_down}",
-                 "--buff", str(self.zita_buff), self.self_ip, str(port_dn)],
+                ["zita-n2j", "--jname", "olms-rx-master", "--chan", format_zita_chan_range(self.ch_down),
+                 "--buff", str(self.zita_buff), "--ipv4", self.self_ip, str(port_dn)],
                 cpu_affinity=self.rt_cpus,
             )
         self.procs["zita_tx_master"].ensure_running()
