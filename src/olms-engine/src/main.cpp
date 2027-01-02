@@ -16,6 +16,9 @@
 
 #include "backend/dummy_backend.hpp"
 #include "backend/jack_backend.hpp"
+#include "control/control_hub_server.hpp"
+#include "control/insert_manager.hpp"
+#include "control/shm_meter_bridge.hpp"
 #include "graph/mixer_engine.hpp"
 #include "rt/rt_utils.hpp"
 
@@ -25,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <sched.h>
 
@@ -39,25 +43,79 @@ void handle_signal(int) noexcept {
     }
 }
 
+std::string dirname_of(const char* path) {
+    if (!path) return ".";
+    std::string s(path);
+    const size_t pos = s.find_last_of('/');
+    if (pos == std::string::npos) return ".";
+    return (pos == 0) ? "/" : s.substr(0, pos);
+}
+
+struct CliAttachSpec {
+    std::string code;
+    uint32_t index{0};
+    olms::plugins::PluginFormat format{olms::plugins::PluginFormat::CLAP};
+    bool sandboxed{false};
+    olms::sandbox::SandboxMode sandbox_mode{olms::sandbox::SandboxMode::ZeroBlockSync};
+    std::string target;
+};
+
+bool parse_attach_spec(const std::string& raw,
+                       olms::plugins::PluginFormat fmt,
+                       bool sandboxed,
+                       CliAttachSpec& out) {
+    // Format:
+    //   in-process:   <code>:<idx>:<path_or_uri>
+    //   sandboxed:    <code>:<idx>:<mode>:<path_or_uri>
+    const size_t p1 = raw.find(':');
+    if (p1 == std::string::npos) return false;
+    const size_t p2 = raw.find(':', p1 + 1);
+    if (p2 == std::string::npos) return false;
+
+    out.code = raw.substr(0, p1);
+    out.index = static_cast<uint32_t>(std::strtoul(raw.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 10));
+    out.format = fmt;
+    out.sandboxed = sandboxed;
+
+    if (sandboxed) {
+        const size_t p3 = raw.find(':', p2 + 1);
+        if (p3 == std::string::npos) return false;
+        const int m = std::atoi(raw.substr(p2 + 1, p3 - p2 - 1).c_str());
+        out.sandbox_mode = (m == 1) ? olms::sandbox::SandboxMode::OneBlockDoubleBuf
+                                    : olms::sandbox::SandboxMode::ZeroBlockSync;
+        out.target = raw.substr(p3 + 1);
+    } else {
+        out.target = raw.substr(p2 + 1);
+    }
+    return !out.code.empty() && !out.target.empty();
+}
+
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [options]\n"
-                 "  --jack | --dummy        Select backend (default: --dummy)\n"
-                 "  --server <name>         JACK server name (default: olms)\n"
-                 "  --dual-core             Enable Core 3 SYS_futex worker (default)\n"
-                 "  --single-thread         Disable worker thread (Core 2 only)\n"
-                 "  --duration <sec>        JACK run duration in seconds (default: 10, 0=until SIGTERM)\n"
-                 "  --blocks <n>            Dummy run block count (default: 5000, 0=until SIGTERM)\n"
-                 "  --record <path.rf64>    Enable concurrent Core 0 48ch RF64 recording\n"
-                 "  --vsc <path.rf64>       Open 48ch RF64 Virtual Soundcheck playback\n"
-                 "  --mode <show|config>    Initial structural lock mode (default: show)\n"
-                 "  --scene-churn           Commit periodic test scenes during JACK run\n"
-                 "  --passthrough-ch0       Pass input ch_01 directly to master_L (RTL test)\n"
-                 "  --cb-core <id>          Pin JACK RT callback to CPU core (default: 2)\n"
-                 "  --worker-core <id>      Pin RT worker to CPU core (default: 3)\n"
-                 "  --worker-prio <prio>    RT worker SCHED_FIFO priority (default: 70)\n"
-                 "  --io-core <id>          Pin main/RF64 I/O thread to CPU core (default: 0)\n"
-                 "  --no-mlock              Skip mlockall (for unprivileged CI)\n",
+                 "  --jack | --dummy                 Select backend (default: --dummy)\n"
+                 "  --server <name>                  JACK server name (default: olms)\n"
+                 "  --dual-core                      Enable Core 3 SYS_futex worker (default)\n"
+                 "  --single-thread                  Disable worker thread (Core 2 only)\n"
+                 "  --duration <sec>                 JACK run duration in seconds (default: 10, 0=until SIGTERM)\n"
+                 "  --blocks <n>                     Dummy run block count (default: 5000, 0=until SIGTERM)\n"
+                 "  --record <path.rf64>             Enable concurrent Core 0 48ch RF64 recording\n"
+                 "  --vsc <path.rf64>                Open 48ch RF64 Virtual Soundcheck playback\n"
+                 "  --mode <show|config>             Initial structural lock mode (default: show)\n"
+                 "  --scene-churn                    Commit periodic test scenes during JACK run\n"
+                 "  --passthrough-ch0                Pass input ch_01 directly to master_L (RTL test)\n"
+                 "  --cb-core <id>                   Pin JACK RT callback to CPU core (default: 2)\n"
+                 "  --worker-core <id>               Pin RT worker to CPU core (default: 3)\n"
+                 "  --worker-prio <prio>             RT worker SCHED_FIFO priority (default: 70)\n"
+                 "  --io-core <id>                   Pin main/RF64 I/O thread to CPU core (default: 0)\n"
+                 "  --osc-port <port>                Enable liblo OSC UDP server (default: 0=off)\n"
+                 "  --control-sock <path>            Enable binary AF_UNIX control socket\n"
+                 "  --meter-shm <name>               Enable POSIX SHM SeqLock metering (/name)\n"
+                 "  --sandbox-bin <path>             Path to olms-plugin-sandbox binary\n"
+                 "  --attach-lv2 <c:i:uri>           Attach in-process LV2 plugin (CONFIG mode)\n"
+                 "  --attach-clap <c:i:path>         Attach in-process CLAP plugin (CONFIG mode)\n"
+                 "  --attach-sandbox-clap <c:i:m:p>  Attach sandboxed CLAP (m=0 sync, m=1 +1blk)\n"
+                 "  --no-mlock                       Skip mlockall (for unprivileged CI)\n",
                  argv0);
 }
 
@@ -78,6 +136,11 @@ int main(int argc, char** argv) {
     int worker_core = 3;
     int worker_prio = 70;
     int io_core = 0;
+    uint16_t osc_port = 0;
+    std::string control_sock;
+    std::string meter_shm;
+    std::string sandbox_bin = dirname_of(argv[0]) + "/olms-plugin-sandbox";
+    std::vector<CliAttachSpec> attach_specs;
     olms::control::EngineMode init_mode = olms::control::EngineMode::SHOW;
 
     for (int i = 1; i < argc; ++i) {
@@ -102,8 +165,8 @@ int main(int argc, char** argv) {
             vsc_path = argv[++i];
         } else if (std::strcmp(a, "--mode") == 0 && i + 1 < argc) {
             const char* m = argv[++i];
-            if (std::strcmp(m, "config") == 0) init_mode = olms::control::EngineMode::CONFIG;
-            else init_mode = olms::control::EngineMode::SHOW;
+            init_mode = (std::strcmp(m, "config") == 0) ? olms::control::EngineMode::CONFIG
+                                                        : olms::control::EngineMode::SHOW;
         } else if (std::strcmp(a, "--scene-churn") == 0) {
             scene_churn = true;
         } else if (std::strcmp(a, "--passthrough-ch0") == 0) {
@@ -116,18 +179,54 @@ int main(int argc, char** argv) {
             worker_prio = std::atoi(argv[++i]);
         } else if (std::strcmp(a, "--io-core") == 0 && i + 1 < argc) {
             io_core = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--osc-port") == 0 && i + 1 < argc) {
+            osc_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--control-sock") == 0 && i + 1 < argc) {
+            control_sock = argv[++i];
+        } else if (std::strcmp(a, "--meter-shm") == 0 && i + 1 < argc) {
+            meter_shm = argv[++i];
+        } else if (std::strcmp(a, "--sandbox-bin") == 0 && i + 1 < argc) {
+            sandbox_bin = argv[++i];
+        } else if (std::strcmp(a, "--attach-lv2") == 0 && i + 1 < argc) {
+            CliAttachSpec s{};
+            if (!parse_attach_spec(argv[++i], olms::plugins::PluginFormat::LV2, false, s)) {
+                std::fprintf(stderr, "ERROR: invalid --attach-lv2 spec\n");
+                return 2;
+            }
+            attach_specs.push_back(std::move(s));
+        } else if (std::strcmp(a, "--attach-clap") == 0 && i + 1 < argc) {
+            CliAttachSpec s{};
+            if (!parse_attach_spec(argv[++i], olms::plugins::PluginFormat::CLAP, false, s)) {
+                std::fprintf(stderr, "ERROR: invalid --attach-clap spec\n");
+                return 2;
+            }
+            attach_specs.push_back(std::move(s));
+        } else if (std::strcmp(a, "--attach-sandbox-clap") == 0 && i + 1 < argc) {
+            CliAttachSpec s{};
+            if (!parse_attach_spec(argv[++i], olms::plugins::PluginFormat::CLAP, true, s)) {
+                std::fprintf(stderr, "ERROR: invalid --attach-sandbox-clap spec\n");
+                return 2;
+            }
+            attach_specs.push_back(std::move(s));
         } else if (std::strcmp(a, "--no-mlock") == 0) {
             mlock_enabled = false;
-        } else {
+        } else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
             print_usage(argv[0]);
-            return 1;
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown option: %s\n", a);
+            print_usage(argv[0]);
+            return 2;
         }
     }
 
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    olms::graph::EngineConfig cfg;
+    // Pin main/housekeeping thread to Core 0 (never Core 1 IRQ or Core 2/3 RT).
+    olms::rt::pin_thread_to_core(io_core);
+
+    olms::graph::EngineConfig cfg{};
     cfg.sample_rate = 48000;
     cfg.max_block = 64;
     cfg.dual_core = dual_core;
@@ -135,13 +234,58 @@ int main(int argc, char** argv) {
     cfg.worker_fifo_prio = worker_prio;
     cfg.io_core = io_core;
     cfg.passthrough_ch0 = passthrough_ch0;
-    cfg.buses_active_default = true;
     cfg.initial_mode = init_mode;
 
     olms::graph::MixerEngine engine;
     if (!engine.init(cfg)) {
-        std::fprintf(stderr, "ERROR: MixerEngine::init failed\n");
+        std::fprintf(stderr, "ERROR: MixerEngine::init() failed\n");
         return 1;
+    }
+
+    olms::control::ShmMeterBridge shm_meters;
+    if (!meter_shm.empty()) {
+        if (!shm_meters.open_writer(meter_shm, cfg.sample_rate)) {
+            std::fprintf(stderr, "ERROR: failed to open SHM meter bridge %s\n", meter_shm.c_str());
+            return 1;
+        }
+        engine.set_shm_meter_bridge(&shm_meters);
+    }
+
+    olms::control::InsertManager insert_mgr(engine, cfg.sample_rate, cfg.max_block);
+    insert_mgr.set_sandbox_bin(sandbox_bin);
+
+    for (const auto& s : attach_specs) {
+        olms::dsp::InsertPointId iid{};
+        if (!olms::control::InsertManager::parse_insert_code(s.code, iid)) {
+            std::fprintf(stderr, "ERROR: unknown insert code %s\n", s.code.c_str());
+            return 2;
+        }
+        olms::control::InsertAttachRequest req{};
+        req.id = iid;
+        req.index = s.index;
+        req.format = s.format;
+        req.sandboxed = s.sandboxed;
+        req.sandbox_mode = s.sandbox_mode;
+        req.path_or_uri = s.target;
+        const auto rc = insert_mgr.attach(req);
+        if (rc != olms::control::ErrorCode::Ok) {
+            std::fprintf(stderr, "ERROR: attach %s:%u -> %s failed (code=%u)\n",
+                         s.code.c_str(), s.index, s.target.c_str(), static_cast<unsigned>(rc));
+            return 1;
+        }
+    }
+
+    olms::control::ControlHubServer ctrl_server(engine, insert_mgr);
+    if (osc_port > 0 || !control_sock.empty()) {
+        olms::control::ControlServerConfig ccfg{};
+        ccfg.osc_port = osc_port;
+        ccfg.unix_sock_path = control_sock;
+        ccfg.meter_hz = 20;
+        ccfg.core_id = io_core;
+        if (!ctrl_server.start(ccfg)) {
+            std::fprintf(stderr, "ERROR: failed to start ControlHubServer\n");
+            return 1;
+        }
     }
 
     if (!engine.start_workers()) {
@@ -181,6 +325,15 @@ int main(int argc, char** argv) {
 
     const uint64_t td0 = g_stop_ts_ns.load(std::memory_order_acquire);
     const uint64_t teardown_start = (td0 > 0) ? td0 : olms::rt::monotonic_ns();
+    ctrl_server.stop();
+    const uint32_t osc_msgs = ctrl_server.osc_msgs_handled();
+    const uint32_t ctrl_msgs = ctrl_server.ctrl_msgs_handled();
+    const uint32_t attached_inserts = insert_mgr.attached_count();
+    const uint64_t sbx_faults = insert_mgr.total_sandbox_faults();
+    const uint64_t sbx_restarts = insert_mgr.total_sandbox_restarts();
+    insert_mgr.detach_all();
+    engine.set_shm_meter_bridge(nullptr);
+    shm_meters.close();
     if (!vsc_path.empty()) engine.close_vsc();
     if (!record_path.empty()) engine.stop_recording();
     engine.stop_workers();
@@ -191,7 +344,7 @@ int main(int argc, char** argv) {
     const char* wk_pol = (wi.policy == SCHED_FIFO) ? "FF" : (wi.policy == SCHED_RR ? "RR" : "TS");
 
     std::fprintf(stdout,
-                 "\n=== OLMS-ENGINE GATE 2.5 SUMMARY ===\n"
+                 "\n=== OLMS-ENGINE GATE 3 SUMMARY ===\n"
                  "mode:                   %s (%s, %s)\n"
                  "threads:                main=cpu%d jack_cb=cpu%d(%s:%d) worker=cpu%d(%s:%d) rf64_io=cpu%d\n"
                  "routing_logical_sends:  %zu\n"
@@ -208,6 +361,11 @@ int main(int argc, char** argv) {
                  "rf64_dropped_blocks:    %llu\n"
                  "vsc_underrun_blocks:    %llu\n"
                  "scene_generation:       %llu\n"
+                 "attached_inserts:       %u\n"
+                 "sandbox_faults:         %llu\n"
+                 "sandbox_restarts:       %llu\n"
+                 "osc_msgs_handled:       %u\n"
+                 "ctrl_msgs_handled:      %u\n"
                  "teardown_ms:            %.2f ms\n"
                  "status:                 %s\n",
                  use_jack ? "jack" : "dummy",
@@ -237,6 +395,11 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(engine.recorder_dropped_blocks()),
                  static_cast<unsigned long long>(engine.vsc_underrun_blocks()),
                  static_cast<unsigned long long>(engine.committed_scene_generation()),
+                 attached_inserts,
+                 static_cast<unsigned long long>(sbx_faults),
+                 static_cast<unsigned long long>(sbx_restarts),
+                 osc_msgs,
+                 ctrl_msgs,
                  teardown_ms,
                  ok ? "OK" : "FAIL");
     return ok ? 0 : 1;

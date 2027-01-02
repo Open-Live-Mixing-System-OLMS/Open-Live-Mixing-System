@@ -18,6 +18,7 @@
 | `signalsmith-dsp/` | https://github.com/Signalsmith-Audio/dsp.git | `v1.7.3` | `ca390d28c41e` | `MIT` | 24 | 128.0 KiB | Header-only DSP helpers (root `*.h` + `include/signalsmith-dsp/` forwarding headers; proprietary Compose not included) |
 | `readerwriterqueue/` | https://github.com/cameron314/readerwriterqueue.git | `v1.0.7` | `8b2176698e9b` | `BSD-2-Clause (atomicops.h semaphore: Zlib)` | 4 | 62.0 KiB | Header-only wait-free SPSC queue (readerwriterqueue.h, atomicops.h) |
 | `crill/` | https://github.com/crill-dev/crill.git | `895eaf2` | `895eaf2f6915` | `BSL-1.0` | 5 | 11.8 KiB | Header-only SeqLock subset (seqlock_object.h, bytewise_atomic_memcpy.h, contracts.h, platform.h) |
+| `clap/` | https://github.com/free-audio/clap.git | `1.2.6` | `69a69252fdd6` | `MIT` | 62 | 368 KiB | Header-only C ABI (`include/clap/`, `LICENSE`, `README.md`); zero `clap-helpers`, zero exceptions/RTTI |
 
 ## Headless & License Verification Notes
 

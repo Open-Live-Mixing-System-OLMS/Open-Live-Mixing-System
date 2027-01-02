@@ -33,3 +33,4 @@ src/olms-engine/test_*
 src/olms-engine/*.o
 src/olms-engine/*.a
 src/olms-control-hub/target/
+src/olms-engine/*.clap

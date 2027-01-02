@@ -14,15 +14,27 @@
 //
 // Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
+#include "control/shm_meter_bridge.hpp"
 #include "graph/mixer_engine.hpp"
+#include "plugins/clap_host.hpp"
 #include "rt/rt_utils.hpp"
+#include "sandbox/sandbox_host.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
+
+std::string dirname_of(const char* path) {
+    if (!path) return ".";
+    std::string s(path);
+    const size_t pos = s.find_last_of('/');
+    if (pos == std::string::npos) return ".";
+    return (pos == 0) ? "/" : s.substr(0, pos);
+}
 
 void mock_mono_gain(void*, float* buf, uint32_t nframes) noexcept {
     for (uint32_t i = 0; i < nframes; ++i) buf[i] *= 0.99f;
@@ -63,11 +75,15 @@ void run_one_rt_block(olms::graph::MixerEngine& engine,
 
 } // namespace
 
-int main() {
+int main(int, char** argv) {
     constexpr uint32_t kSr = 48000;
     constexpr uint32_t kBlock = 64;
     constexpr uint32_t kCh = olms::graph::MixerEngine::kNumChannels;
     constexpr uint32_t kBlocks = 1000;
+
+    const std::string bin_dir = dirname_of(argv[0]);
+    const std::string gain_clap = bin_dir + "/olms_test_gain.clap";
+    const std::string sandbox_bin = bin_dir + "/olms-plugin-sandbox";
 
     // Seed a short RF64 file for VSC player auditing under RTSan
     const char* vsc_path = "/tmp/olms-rtsan-vsc.rf64";
@@ -87,6 +103,7 @@ int main() {
     cfg.max_block = kBlock;
     cfg.dual_core = false; // single-thread so RTSan observes 100% of DSP inside realtime window
     cfg.buses_active_default = true;
+    cfg.initial_mode = olms::control::EngineMode::CONFIG;
 
     olms::graph::MixerEngine engine;
     if (!engine.init(cfg)) {
@@ -94,27 +111,61 @@ int main() {
         return 1;
     }
 
-    // Attach mock zero-latency hooks on INS-CH-01..06, INS-SUM-01/02, INS-MAIN-01/02, INS-MST-01/02
+    // Gate 3: POSIX SHM SeqLock metering bridge active in RT path
+    olms::control::ShmMeterBridge shm_meters;
+    if (!shm_meters.open_writer("/olms-rtsan-meters", kSr)) {
+        std::fprintf(stderr, "FAIL: ShmMeterBridge::open_writer failed\n");
+        return 1;
+    }
+    engine.set_shm_meter_bridge(&shm_meters);
+
+    // Gate 3: In-process zero-latency CLAP host
+    olms::plugins::ClapHost clap_inproc;
+    if (!clap_inproc.load(gain_clap, 0, kSr, kBlock, olms::plugins::ChannelWidth::Mono)) {
+        std::fprintf(stderr, "FAIL: ClapHost::load(%s) failed\n", gain_clap.c_str());
+        return 1;
+    }
+    clap_inproc.set_param(0, 0.9f);
+
+    // Gate 3: Out-of-process sandbox (+1-block double-buffered mode, zero wait on RT)
+    olms::sandbox::SandboxHost sandbox_1blk;
+    {
+        olms::sandbox::SandboxConfig scfg{};
+        scfg.sandbox_bin = sandbox_bin;
+        scfg.format = olms::plugins::PluginFormat::CLAP;
+        scfg.path_or_uri = gain_clap;
+        scfg.width = olms::plugins::ChannelWidth::Stereo;
+        scfg.mode = olms::sandbox::SandboxMode::OneBlockDoubleBuf;
+        scfg.sample_rate = kSr;
+        scfg.max_block = kBlock;
+        if (!sandbox_1blk.start(scfg)) {
+            std::fprintf(stderr, "FAIL: SandboxHost(+1blk)::start failed\n");
+            return 1;
+        }
+        sandbox_1blk.set_param(0, 0.85f);
+    }
+
+    // Attach Gate 2.5 + Gate 3 inserts
     using ID = olms::dsp::InsertPointId;
     engine.attach_mono_insert(ID::CH_01, 0, mock_mono_gain, nullptr, 0);
     engine.attach_mono_insert(ID::CH_02, 0, mock_mono_gain, nullptr, 0);
     engine.attach_mono_insert(ID::CH_03, 0, mock_mono_gain, nullptr, 0);
     engine.attach_mono_insert(ID::CH_04, 0, mock_mono_gain, nullptr, 0);
-    engine.attach_mono_insert(ID::CH_05, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_mono_insert(ID::CH_05, 0, &olms::plugins::ClapHost::rt_mono_thunk, &clap_inproc, 0);
     engine.attach_mono_insert(ID::CH_06, 0, mock_mono_gain, nullptr, 0);
     engine.attach_sum_enc(olms::matrix::layout::kSrcChPostBase + 0, mock_sum_enc, nullptr, 0);
     engine.attach_sum_dec(olms::matrix::layout::kDstMainL, mock_sum_dec, nullptr, 0);
+    engine.attach_stereo_insert(ID::GRP_01, 0, &olms::sandbox::SandboxHost::rt_stereo_thunk, &sandbox_1blk, kBlock);
     engine.attach_stereo_insert(ID::MAIN_01, 0, mock_stereo_gain, nullptr, 0);
     engine.attach_stereo_insert(ID::MAIN_02, 0, mock_stereo_gain, nullptr, 0);
     engine.attach_stereo_insert(ID::MST_01, 0, mock_stereo_gain, nullptr, 0);
     engine.attach_stereo_insert(ID::MST_02, 0, mock_stereo_gain, nullptr, 0);
 
-    // Enable Media A/B EQ, stereo link, VCA, MG, TalkBack, and Solo so every RT branch executes
     {
         engine.media_a_strip().set_eq_bypass(false);
         engine.media_b_strip().set_eq_bypass(false);
         auto& sc = engine.stage_scene();
-        sc.ch_stereo_link = 0x00000003u; // pairs 0-1 and 2-3
+        sc.ch_stereo_link = 0x00000003u;
         sc.aux_stereo_link = 0x01u;
         sc.vca[0].gain = 0.7f;
         sc.ch[0].vca_mask = 0x01u;
@@ -167,7 +218,6 @@ int main() {
     for (uint32_t m = 0; m < 16; ++m) bufs.matrix_out[m] = mtx_out[m].data();
 
     for (uint32_t b = 0; b < kBlocks; ++b) {
-        // Cycle all 6 StripOrder permutations, sweep TPT SVF HPF 30->300 Hz, and switch PanLaw
         if (b > 0 && (b % 100) == 0) {
             auto& sc = engine.stage_scene();
             const uint8_t perm = static_cast<uint8_t>((b / 100) % 6);
@@ -192,13 +242,19 @@ int main() {
         run_one_rt_block(engine, bufs, kBlock);
     }
 
+    engine.detach_insert(ID::CH_05, 0);
+    engine.detach_insert(ID::GRP_01, 0);
+    sandbox_1blk.stop();
+    clap_inproc.unload();
+    engine.set_shm_meter_bridge(nullptr);
+    shm_meters.close();
     engine.close_vsc();
     engine.stop_recording();
     std::remove(rec_path);
     std::remove(vsc_path);
 
     std::fprintf(stdout,
-                 "[PASS] test_rtsan: %u blocks audited (Gate 2.5 graph + 6-perm orders + TPT SVF f64 sweep + PanLaw + f64 summing + mock INS-* hooks + VSC + RF64 + graceful mute), dropped=%llu\n",
+                 "[PASS] test_rtsan: %u blocks audited (Gate 2.5 + CLAP in-proc + Sandbox +1blk + SHM SeqLock + VSC + RF64), dropped=%llu\n",
                  kBlocks,
                  static_cast<unsigned long long>(engine.recorder_dropped_blocks()));
     return 0;

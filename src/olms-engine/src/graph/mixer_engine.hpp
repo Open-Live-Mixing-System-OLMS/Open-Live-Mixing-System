@@ -36,6 +36,10 @@
 #include "recorder/rf64_player.hpp"
 #include "recorder/rf64_recorder.hpp"
 
+namespace olms::control {
+class ShmMeterBridge;
+}
+
 namespace olms::graph {
 
 struct EngineConfig {
@@ -175,6 +179,13 @@ public:
                        uint32_t nframes) noexcept;
 
     bool try_read_meters(MeterSnapshot& out) const noexcept { return meters_.try_load(out); }
+    void set_shm_meter_bridge(control::ShmMeterBridge* bridge) noexcept { shm_meter_bridge_ = bridge; }
+    void set_xrun_count(uint64_t n) noexcept { xrun_count_.store(n, std::memory_order_relaxed); }
+    void set_cpu_load_pct(float pct) noexcept { cpu_load_pct_.store(pct, std::memory_order_relaxed); }
+    void set_sandbox_fault_mask(uint32_t mask) noexcept { sandbox_fault_mask_.store(mask, std::memory_order_relaxed); }
+    uint64_t xrun_count() const noexcept { return xrun_count_.load(std::memory_order_relaxed); }
+    float cpu_load_pct() const noexcept { return cpu_load_pct_.load(std::memory_order_relaxed); }
+    uint32_t sandbox_fault_mask() const noexcept { return sandbox_fault_mask_.load(std::memory_order_relaxed); }
     uint64_t recorder_dropped_blocks() const noexcept { return recorder_.dropped_blocks(); }
     uint64_t recorder_frames_written() const noexcept { return recorder_.frames_written(); }
     uint64_t vsc_underrun_blocks() const noexcept { return vsc_player_.underrun_blocks(); }
@@ -302,6 +313,10 @@ private:
     recorder::Rf64Player vsc_player_{};
     FutexWorker worker_{};
     alignas(64) crill::seqlock_object<MeterSnapshot> meters_{};
+    control::ShmMeterBridge* shm_meter_bridge_{nullptr};
+    std::atomic<uint64_t> xrun_count_{0};
+    std::atomic<float> cpu_load_pct_{0.0f};
+    std::atomic<uint32_t> sandbox_fault_mask_{0};
 
     // Pre-allocated, cache-line-aligned audio buffers (zero runtime alloc)
     alignas(64) float vsc_buf_[kNumChannels][kMaxBlock]{};

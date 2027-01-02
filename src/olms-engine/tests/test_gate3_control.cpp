@@ -1,0 +1,284 @@
+// Copyright (C) 2026 Francesco Nano
+//
+// This file is part of the Open Live Mixing System (OLMS).
+//
+// OLMS is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+#include "control/control_hub_server.hpp"
+#include "control/control_protocol.hpp"
+#include "control/insert_manager.hpp"
+#include "control/shm_meter_bridge.hpp"
+#include "graph/mixer_engine.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <lo/lo.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+std::string dirname_of(const char* path) {
+    if (!path) return ".";
+    std::string s(path);
+    const size_t pos = s.find_last_of('/');
+    if (pos == std::string::npos) return ".";
+    return (pos == 0) ? "/" : s.substr(0, pos);
+}
+
+#define CHECK(cond, msg)                                                   \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::fprintf(stderr, "[FAIL] %s (line %d)\n", msg, __LINE__);  \
+            return 1;                                                      \
+        }                                                                  \
+    } while (0)
+
+bool unix_rpc(int fd,
+              olms::control::CtrlOpcode op,
+              uint32_t seq,
+              const void* payload,
+              uint32_t len,
+              olms::control::CtrlHeader& out_hdr,
+              std::vector<uint8_t>& out_payload) {
+    olms::control::CtrlHeader h{};
+    h.magic = olms::control::kCtrlMagic;
+    h.version = olms::control::kCtrlVersion;
+    h.opcode = static_cast<uint16_t>(op);
+    h.seq = seq;
+    h.payload_len = len;
+    if (send(fd, &h, sizeof(h), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(h))) return false;
+    if (payload && len > 0) {
+        if (send(fd, payload, len, MSG_NOSIGNAL) != static_cast<ssize_t>(len)) return false;
+    }
+    if (recv(fd, &out_hdr, sizeof(out_hdr), MSG_WAITALL) != static_cast<ssize_t>(sizeof(out_hdr))) return false;
+    out_payload.resize(out_hdr.payload_len);
+    if (out_hdr.payload_len > 0) {
+        if (recv(fd, out_payload.data(), out_hdr.payload_len, MSG_WAITALL) !=
+            static_cast<ssize_t>(out_hdr.payload_len)) return false;
+    }
+    return true;
+}
+
+std::atomic<int> g_osc_names{0};
+std::atomic<int> g_osc_meters{0};
+
+int osc_reply_cb(const char* path, const char*, lo_arg**, int, lo_message, void*) {
+    if (std::strncmp(path, "/strip/name/", 12) == 0) {
+        g_osc_names.fetch_add(1, std::memory_order_relaxed);
+    } else if (std::strcmp(path, "/strip/meter") == 0) {
+        g_osc_meters.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+} // namespace
+
+int main(int, char** argv) {
+    constexpr uint32_t kSr = 48000;
+    constexpr uint32_t kBlock = 64;
+    const std::string bin_dir = dirname_of(argv[0]);
+    const std::string gain_clap = bin_dir + "/olms_test_gain.clap";
+    const std::string sock_path = "/tmp/olms-test-gate3.sock";
+    const std::string shm_name = "/olms-test-gate3-meters";
+
+    olms::graph::EngineConfig ecfg{};
+    ecfg.sample_rate = kSr;
+    ecfg.max_block = kBlock;
+    ecfg.dual_core = false;
+    ecfg.initial_mode = olms::control::EngineMode::SHOW;
+
+    olms::graph::MixerEngine engine;
+    CHECK(engine.init(ecfg), "MixerEngine init failed");
+
+    olms::control::ShmMeterBridge shm_writer;
+    CHECK(shm_writer.open_writer(shm_name, kSr), "ShmMeterBridge open_writer failed");
+    engine.set_shm_meter_bridge(&shm_writer);
+
+    olms::control::InsertManager inserts(engine, kSr, kBlock);
+    inserts.set_sandbox_bin(bin_dir + "/olms-plugin-sandbox");
+
+    olms::control::ControlHubServer server(engine, inserts);
+    olms::control::ControlServerConfig scfg{};
+    scfg.osc_port = 13819; // isolated test port (never collide with 3819)
+    scfg.unix_sock_path = sock_path;
+    scfg.meter_hz = 25;
+    scfg.core_id = 0;
+    CHECK(server.start(scfg), "ControlHubServer start failed");
+
+    // 1. liblo OSC round-trip + /set_surface handshake + meter feedback
+    {
+        lo_server reply_srv = lo_server_new_with_proto("13820", LO_UDP, nullptr);
+        CHECK(reply_srv != nullptr, "OSC reply server failed");
+        int rbuf = 2 * 1024 * 1024; setsockopt(lo_server_get_socket_fd(reply_srv), SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
+        lo_server_add_method(reply_srv, nullptr, nullptr, &osc_reply_cb, nullptr);
+
+        lo_address dst = lo_address_new_with_proto(LO_UDP, "127.0.0.1", "13819");
+        lo_send(dst, "/set_surface", "iiiiiii", 8, 159, 0, 0, 0, 0, 13820);
+        lo_send(dst, "/strip/fader", "if", 1, 0.5f);
+        lo_send(dst, "/strip/mute", "ii", 2, 1);
+        lo_send(dst, "/master/fader", "f", 0.6f);
+        std::system("/usr/bin/oscsend 127.0.0.1 13819 /strip/mute ii 3 1 >/dev/null 2>&1");
+
+        // Pump a few audio blocks so meters update and OSC thread pushes them
+        std::vector<float> zero(kBlock, 0.25f);
+        const float* ins[48]{};
+        for (int c = 0; c < 48; ++c) ins[c] = zero.data();
+        float out_l[kBlock]{}, out_r[kBlock]{};
+        for (int b = 0; b < 30; ++b) {
+            engine.process_block(ins, out_l, out_r, kBlock);
+        }
+
+        for (int tick = 0; tick < 8; ++tick) {
+            while (lo_server_recv_noblock(reply_srv, 0) > 0) {}
+            usleep(15000);
+        }
+        while (lo_server_recv_noblock(reply_srv, 5) > 0) {}
+        lo_address_free(dst);
+        lo_server_free(reply_srv);
+
+        CHECK(g_osc_names.load() >= 48, "OSC /set_surface did not return strip names");
+        CHECK(g_osc_meters.load() >= 10, "OSC did not push throttled meters");
+        CHECK(engine.committed_scene_generation() >= 4, "OSC did not commit expected scene updates");
+        std::fprintf(stdout, "[PASS] OSC liblo: names=%d meters=%d osc_msgs=%u\n",
+                     g_osc_names.load(), g_osc_meters.load(), server.osc_msgs_handled());
+    }
+
+    // 2. Binary AF_UNIX control socket round-trip
+    {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(fd >= 0, "client socket failed");
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+        CHECK(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect failed");
+
+        olms::control::CtrlHeader rh{};
+        std::vector<uint8_t> rp;
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::Hello, 1, nullptr, 0, rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "HELLO failed");
+
+        olms::control::SetParamPayload sp{};
+        sp.param_id = olms::control::make_param_id(olms::control::ParamDomain::Channel,
+                                                   0, 0, olms::control::ParamField::FaderGain);
+        sp.value = 0.75f;
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::SetParam, 2, &sp, sizeof(sp), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "SET_PARAM failed");
+
+        olms::control::CommitScenePayload cp{0};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::CommitScene, 3, &cp, sizeof(cp), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "COMMIT_SCENE failed");
+
+        // SHOW mode must reject AttachInsert
+        olms::control::AttachInsertPayload ap{};
+        ap.insert_id = static_cast<uint16_t>(olms::dsp::InsertPointId::CH_05);
+        ap.index = 0;
+        ap.format = 1; // CLAP
+        std::strncpy(ap.path_or_uri, gain_clap.c_str(), sizeof(ap.path_or_uri) - 1);
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::AttachInsert, 4, &ap, sizeof(ap), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyErr),
+              "ATTACH_INSERT in SHOW must fail");
+
+        // Switch to CONFIG mode -> AttachInsert succeeds
+        olms::control::SetModePayload mp{1};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::SetMode, 5, &mp, sizeof(mp), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "SET_MODE CONFIG failed");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::AttachInsert, 6, &ap, sizeof(ap), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "ATTACH_INSERT in CONFIG failed");
+
+        // Detach + summary
+        olms::control::DetachInsertPayload dp{ap.insert_id, 0};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::DetachInsert, 7, &dp, sizeof(dp), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "DETACH_INSERT failed");
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetStateSummary, 8, nullptr, 0, rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
+                  rp.size() == sizeof(olms::control::StateSummaryPayload),
+              "GET_STATE_SUMMARY failed");
+        close(fd);
+        std::fprintf(stdout, "[PASS] AF_UNIX binary v1: ctrl_msgs=%u, SHOW lock & attach/detach OK\n",
+                     server.ctrl_msgs_handled());
+    }
+
+    // 3. Cross-process POSIX SHM SeqLock metering (100,000 reads + SIGKILL reader resilience)
+    {
+        std::atomic<bool> stop_pub{false};
+        const pid_t rpid = fork();
+        CHECK(rpid >= 0, "fork reader failed");
+        if (rpid == 0) {
+            olms::control::ShmMeterReader reader;
+            if (!reader.open_reader(shm_name)) _exit(2);
+            olms::control::ShmMeterPayload snap{};
+            int ok_reads = 0;
+            uint64_t last_blk = 0;
+            for (int i = 0; i < 100000; ++i) {
+                if (reader.try_read(snap)) {
+                    if (snap.block_counter < last_blk) _exit(3); // torn/regressed read!
+                    last_blk = snap.block_counter;
+                    ++ok_reads;
+                }
+            }
+            reader.close();
+            _exit(ok_reads > 0 ? 0 : 4);
+        }
+
+        std::vector<float> sig(kBlock, 0.2f);
+        const float* ins[48]{};
+        for (int c = 0; c < 48; ++c) ins[c] = sig.data();
+        float out_l[kBlock]{}, out_r[kBlock]{};
+        for (int b = 0; b < 500; ++b) {
+            engine.process_block(ins, out_l, out_r, kBlock);
+        }
+
+        int status = 0;
+        CHECK(waitpid(rpid, &status, 0) == rpid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "SHM SeqLock reader failed or saw torn read");
+
+        // Kill a second reader mid-flight and confirm engine stays healthy
+        const pid_t kpid = fork();
+        if (kpid == 0) {
+            olms::control::ShmMeterReader reader;
+            reader.open_reader(shm_name);
+            olms::control::ShmMeterPayload snap{};
+            while (true) reader.try_read(snap);
+        }
+        usleep(5000);
+        kill(kpid, SIGKILL);
+        waitpid(kpid, &status, 0);
+        for (int b = 0; b < 50; ++b) {
+            engine.process_block(ins, out_l, out_r, kBlock);
+        }
+        (void)stop_pub;
+        std::fprintf(stdout, "[PASS] SHM SeqLock cross-process: 100k reads, 0 torn, SIGKILL-safe\n");
+    }
+
+    server.stop();
+    inserts.detach_all();
+    engine.set_shm_meter_bridge(nullptr);
+    shm_writer.close();
+    std::fprintf(stdout, "[PASS] test_gate3_control: ALL CHECKS PASSED\n");
+    return 0;
+}

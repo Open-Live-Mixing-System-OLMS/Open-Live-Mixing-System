@@ -15,7 +15,7 @@
 # Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
 cmake_minimum_required(VERSION 3.22)
-project(olms-engine VERSION 0.2.5 LANGUAGES C CXX)
+project(olms-engine VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,9 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(JACK REQUIRED IMPORTED_TARGET jack)
 pkg_check_modules(HWY REQUIRED IMPORTED_TARGET libhwy)
 pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
+pkg_check_modules(LILV REQUIRED IMPORTED_TARGET lilv-0)
+pkg_check_modules(LV2 REQUIRED IMPORTED_TARGET lv2)
+pkg_check_modules(LIBLO REQUIRED IMPORTED_TARGET liblo)
 
 set(TP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 
@@ -174,11 +177,57 @@ target_compile_definitions(olms_fx_rack PRIVATE LIBFV3_FLOAT)
 target_compile_options(olms_fx_rack PRIVATE -O3 -fPIC -fno-rtti -w)
 
 # ---------------------------------------------------------------------------
+# Lean plugin host library (shared by olms-engine and olms-plugin-sandbox)
+# ---------------------------------------------------------------------------
+add_library(olms_plugin_hosts STATIC
+    src/plugins/clap_host.cpp
+    src/plugins/lv2_host.cpp
+)
+target_include_directories(olms_plugin_hosts PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TP_DIR}/clap/include"
+    "${TP_DIR}/readerwriterqueue"
+)
+target_compile_options(olms_plugin_hosts PRIVATE
+    -fno-exceptions
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+target_link_libraries(olms_plugin_hosts PUBLIC
+    PkgConfig::LILV
+    PkgConfig::LV2
+    ${CMAKE_DL_LIBS}
+    Threads::Threads
+)
+
+# ---------------------------------------------------------------------------
+# Out-of-process plugin sandbox binary (lean, zero JACK/LSP/Highway deps)
+# ---------------------------------------------------------------------------
+add_executable(olms-plugin-sandbox
+    src/sandbox/sandbox_worker_main.cpp
+)
+target_compile_options(olms-plugin-sandbox PRIVATE
+    -fno-exceptions
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+target_link_libraries(olms-plugin-sandbox PRIVATE
+    olms_plugin_hosts
+)
+
+# ---------------------------------------------------------------------------
 # OLMS Engine Core (lean C++20, no exceptions, no RTTI)
 # ---------------------------------------------------------------------------
 add_library(olms_engine_core STATIC
     src/graph/futex_worker.cpp
     src/control/console_state.cpp
+    src/control/shm_meter_bridge.cpp
+    src/control/insert_manager.cpp
+    src/control/osc_adapter.cpp
+    src/control/control_hub_server.cpp
+    src/sandbox/sandbox_host.cpp
     src/dsp/tpt_svf.cpp
     src/dsp/channel_strip.cpp
     src/dsp/bus_strip.cpp
@@ -195,6 +244,7 @@ target_include_directories(olms_engine_core PUBLIC
     "${TP_DIR}/signalsmith-dsp/include"
     "${TP_DIR}/readerwriterqueue"
     "${TP_DIR}/crill/include"
+    "${TP_DIR}/clap/include"
 )
 target_compile_options(olms_engine_core PRIVATE
     -fno-exceptions
@@ -209,10 +259,35 @@ endif()
 target_link_libraries(olms_engine_core PUBLIC
     olms_lsp_dsp
     olms_dragonfly_dsp
+    olms_plugin_hosts
     PkgConfig::HWY
     PkgConfig::JACK
+    PkgConfig::LIBLO
     Threads::Threads
 )
+
+# ---------------------------------------------------------------------------
+# Clean-room in-tree test CLAP plugins (Gate 3 CI only)
+# ---------------------------------------------------------------------------
+add_library(olms_test_gain SHARED tests/plugins/olms_test_gain_clap.cpp)
+set_target_properties(olms_test_gain PROPERTIES
+    PREFIX ""
+    SUFFIX ".clap"
+    OUTPUT_NAME "olms_test_gain"
+    CXX_VISIBILITY_PRESET hidden
+)
+target_include_directories(olms_test_gain PRIVATE "${TP_DIR}/clap/include")
+target_compile_options(olms_test_gain PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+
+add_library(olms_test_fault SHARED tests/plugins/olms_test_fault_clap.cpp)
+set_target_properties(olms_test_fault PROPERTIES
+    PREFIX ""
+    SUFFIX ".clap"
+    OUTPUT_NAME "olms_test_fault"
+    CXX_VISIBILITY_PRESET hidden
+)
+target_include_directories(olms_test_fault PRIVATE "${TP_DIR}/clap/include")
+target_compile_options(olms_test_fault PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 
 # ---------------------------------------------------------------------------
 # Executables
@@ -220,10 +295,12 @@ target_link_libraries(olms_engine_core PUBLIC
 add_executable(olms-engine src/main.cpp)
 target_compile_options(olms-engine PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(olms-engine PRIVATE olms_engine_core)
+add_dependencies(olms-engine olms-plugin-sandbox)
 
 add_executable(test_rtsan tests/test_rtsan.cpp)
 target_compile_options(test_rtsan PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(test_rtsan PRIVATE olms_engine_core)
+add_dependencies(test_rtsan olms-plugin-sandbox olms_test_gain)
 
 add_executable(test_dsp_quality tests/test_dsp_quality.cpp)
 target_compile_options(test_dsp_quality PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
@@ -240,3 +317,18 @@ target_link_libraries(test_gate2_console PRIVATE olms_engine_core PkgConfig::SND
 add_executable(test_gate25_topology tests/test_gate25_topology.cpp)
 target_compile_options(test_gate25_topology PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(test_gate25_topology PRIVATE olms_engine_core PkgConfig::SNDFILE)
+
+add_executable(test_gate3_plugins tests/test_gate3_plugins.cpp)
+target_compile_options(test_gate3_plugins PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_gate3_plugins PRIVATE olms_engine_core)
+add_dependencies(test_gate3_plugins olms_test_gain)
+
+add_executable(test_gate3_sandbox tests/test_gate3_sandbox.cpp)
+target_compile_options(test_gate3_sandbox PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_gate3_sandbox PRIVATE olms_engine_core)
+add_dependencies(test_gate3_sandbox olms-plugin-sandbox olms_test_gain olms_test_fault)
+
+add_executable(test_gate3_control tests/test_gate3_control.cpp)
+target_compile_options(test_gate3_control PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_gate3_control PRIVATE olms_engine_core)
+add_dependencies(test_gate3_control olms-plugin-sandbox olms_test_gain)

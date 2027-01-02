@@ -15,6 +15,7 @@
 // Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
 #include "graph/mixer_engine.hpp"
+#include "control/shm_meter_bridge.hpp"
 #include "rt/rt_utils.hpp"
 
 #include <algorithm>
@@ -972,6 +973,14 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
     snap.monitor_l_peak = monitor_strip_.peak_l();
     snap.monitor_r_peak = monitor_strip_.peak_r();
     meters_.store(snap);
+    if (__builtin_expect(shm_meter_bridge_ != nullptr, 0)) {
+        shm_meter_bridge_->publish_rt(snap,
+                                      active_tier_ch_.load(std::memory_order_relaxed),
+                                      static_cast<uint32_t>(mode_.load(std::memory_order_relaxed)),
+                                      sandbox_fault_mask_.load(std::memory_order_relaxed),
+                                      xrun_count_.load(std::memory_order_relaxed),
+                                      cpu_load_pct_.load(std::memory_order_relaxed));
+    }
 
     cur_bufs_ = nullptr;
 }
