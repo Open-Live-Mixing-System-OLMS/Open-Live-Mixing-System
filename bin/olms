@@ -77,6 +77,7 @@ Operation & Profiles:
   show-mode               Lock live edits (SHOW MODE) and unmute if ready
   config-mode             Mute physical I/O for safe configuration edits (CONFIG MODE)
   set-profile [args]      Generate & cache active tier session (8..48ch)
+  probe-audio [args]      Inspect USB/PCIe/FireWire audio interface(s) & FW status
   probe-usb [args]        Inspect USB audio interface(s) (+ optional --test-jack)
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
   tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
@@ -200,9 +201,9 @@ cmd_test() {
     sudo "${OLMS_SHIELD_BIN}" --release-user || true
 
     local backend="alsa"
-    if [[ -z "$(olms_alsa_find_usb_card || true)" ]]; then
+    if [[ -z "$(olms_alsa_find_audio_card || true)" ]]; then
         backend="aloop"
-        log_warn "No USB audio interface found; falling back to aloop backend."
+        log_warn "No supported audio interface (USB/PCIe/FireWire) found; falling back to aloop backend."
     fi
     run_ctl start "olms-jack@${backend}.service"
     jack_wait -s olms -w -t 15
@@ -596,6 +597,7 @@ case "${1:-}" in
         fi
         exec "${OLMS_TOOLS_DIR}/olms-profile.sh" set-profile "$@"
         ;;
+    probe-audio)  shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-audio "$@" ;;
     probe-usb)    shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-usb "$@" ;;
     auth-validate) shift; exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" "$@" ;;
     tls-init)      shift; exec "${OLMS_TOOLS_DIR}/olms-tls-init.sh" "$@" ;;

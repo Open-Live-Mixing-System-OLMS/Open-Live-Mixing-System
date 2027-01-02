@@ -41,6 +41,7 @@ state = {
     "phase": "idle",
     "ready": False,
     "missing_usb": [],
+    "missing_audio": [],
     "message": "",
     "osc_port": default_port,
     "updated_at": "",
@@ -61,7 +62,7 @@ for item in pairs:
         state[k] = v.lower() in ("1", "true", "yes")
     elif k == "osc_port":
         state[k] = int(v)
-    elif k == "missing_usb":
+    elif k in ("missing_usb", "missing_audio"):
         state[k] = [x for x in v.split(",") if x]
     else:
         state[k] = v
@@ -124,7 +125,24 @@ olms_list_usb_cards() {
     done | sort -n
 }
 
-olms_alsa_find_usb_card() {
+# List supported ALSA audio card numbers (USB, native pro PCIe, FireWire).
+# NOTE: PCIe & FireWire paths are NOT lab-certified yet (simulation-tested only).
+olms_list_audio_cards() {
+    local detector=""
+    local ms_dir
+    ms_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${ms_dir}/audio-detect.py" ]]; then
+        detector="${ms_dir}/audio-detect.py"
+    elif [[ -f "/usr/lib/olms/audio-detect.py" ]]; then
+        detector="/usr/lib/olms/audio-detect.py"
+    fi
+    if [[ -n "${detector}" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 "${detector}" card-numbers --bus all 2>/dev/null && return 0
+    fi
+    olms_list_usb_cards
+}
+
+olms_alsa_find_audio_card() {
     local preferred="${1:-}"
     if [[ -n "${preferred}" ]]; then
         if [[ "${preferred}" =~ ^hw:([0-9]+) ]]; then
@@ -137,12 +155,17 @@ olms_alsa_find_usb_card() {
         fi
     fi
     local first
-    first="$(olms_list_usb_cards | head -n 1 || true)"
+    first="$(olms_list_audio_cards | head -n 1 || true)"
     if [[ -n "${first}" ]]; then
         echo "${first}"
         return 0
     fi
     return 1
+}
+
+# Backward-compatible alias (returns USB, pro PCIe, or FireWire card number).
+olms_alsa_find_usb_card() {
+    olms_alsa_find_audio_card "$@"
 }
 
 # Converter-nearest ALSA playback mute + 100% (0 dB) unity gain.

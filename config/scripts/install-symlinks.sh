@@ -150,6 +150,7 @@ LIB_EXEC_FILES=(
     "rt-tuning.sh"
     "cpu-dma-hold.py"
     "irq-pinning.sh"
+    "audio-detect.py"
     "audio-prep.sh"
     "jack-start.sh"
     "engine-check.sh"

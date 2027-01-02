@@ -17,7 +17,8 @@
 
 # Audio hardware preparation (runs as root before JACK starts).
 # - Cleanly stops user PipeWire/WirePlumber via systemd --machine=<user>@.host
-# - Verifies /etc/olms/hardware-profile.json (dsp-node skips USB; console waits cleanly)
+# - Verifies /etc/olms/hardware-profile.json (USB/PCIe/FireWire; dsp-node skips local audio)
+#   NOTE: PCIe & FireWire paths are NOT lab-certified yet (no physical lab hardware).
 # - Applies converter-nearest ALSA mute + 100% unity gain
 
 set -euo pipefail
@@ -32,7 +33,7 @@ BACKEND="${1:-alsa}"
 WAIT_STOP=0
 trap 'WAIT_STOP=1' TERM INT
 
-olms_update_status phase=00 ready=false missing_usb="" message="Preparing audio hardware..."
+olms_update_status phase=00 ready=false missing_usb="" missing_audio="" message="Preparing audio hardware..."
 
 # 1. Stop desktop audio daemons cleanly without bare systemctl --user
 stop_desktop_audio_daemons() {
@@ -75,77 +76,66 @@ print("console")
 EOF_PY
 }
 
-check_expected_usb() {
-    python3 - "${OLMS_HW_PROFILE_FILE}" <<'EOF_PY'
+AUDIO_DETECT="${SCRIPT_DIR}/audio-detect.py"
+
+check_expected_audio() {
+    python3 "${AUDIO_DETECT}" check-expected "${OLMS_HW_PROFILE_FILE}"
+}
+
+log_audio_warnings() {
+    local cards_json
+    cards_json="$(python3 "${AUDIO_DETECT}" list --bus all --json 2>/dev/null || echo '[]')"
+    while IFS= read -r wline; do
+        [[ -n "${wline}" ]] && log_warn "${wline}"
+    done < <(python3 - "${cards_json}" <<'EOF_PY'
 import json, sys
-from pathlib import Path
-
-asound = Path("/proc/asound")
-present_ids = {}
-for d in sorted(asound.glob("card*")):
-    usbid_file = d / "usbid"
-    if not usbid_file.is_file():
-        continue
-    vid_pid = usbid_file.read_text(encoding="utf-8").strip().lower()
-    name = ""
-    id_file = d / "id"
-    if id_file.is_file():
-        name = id_file.read_text(encoding="utf-8").strip()
-    present_ids.setdefault(vid_pid, []).append(name)
-
-p = Path(sys.argv[1])
-if not p.is_file():
-    if present_ids:
-        print("OK")
-    else:
-        print("MISSING:any-usb-audio")
-    raise SystemExit(0)
-
-data = json.loads(p.read_text(encoding="utf-8"))
-expected = data.get("expected_usb", [])
-if not expected:
-    print("OK" if present_ids else "MISSING:any-usb-audio")
-    raise SystemExit(0)
-
-missing = []
-for item in expected:
-    vp = str(item.get("vid_pid", "")).lower()
-    if vp and vp not in present_ids:
-        label = item.get("name") or vp
-        missing.append(f"{label} ({vp})")
-
-if missing:
-    print("MISSING:" + ",".join(missing))
-else:
-    print("OK")
+for c in json.loads(sys.argv[1]):
+    for w in c.get("warnings", []):
+        print(f"card {c['card']} [{c['bus'].upper()} {c['name']}] ({w['code']}): {w['message']}")
 EOF_PY
+)
 }
 
 auto_init_manifest_if_absent() {
     [[ -f "${OLMS_HW_PROFILE_FILE}" ]] && return 0
-    python3 - "${OLMS_HW_PROFILE_FILE}" <<'EOF_PY'
-import json, os, tempfile
+    local cards_json
+    cards_json="$(python3 "${AUDIO_DETECT}" list --bus all --json 2>/dev/null || echo '[]')"
+    python3 - "${OLMS_HW_PROFILE_FILE}" "${cards_json}" <<'EOF_PY'
+import json, os, tempfile, sys
 from pathlib import Path
-import sys
 
 target = Path(sys.argv[1])
-asound = Path("/proc/asound")
-usb_list = []
-for d in sorted(asound.glob("card*")):
-    usbid_file = d / "usbid"
-    if not usbid_file.is_file():
-        continue
-    vid_pid = usbid_file.read_text(encoding="utf-8").strip().lower()
-    name = (d / "id").read_text(encoding="utf-8").strip() if (d / "id").is_file() else "USB Audio"
-    usb_list.append({"vid_pid": vid_pid, "name": name, "capture_ch": 2, "playback_ch": 2})
-
-if not usb_list:
+cards = json.loads(sys.argv[2])
+if not cards:
     raise SystemExit(0)
+
+expected_audio = []
+expected_usb = []
+for c in cards:
+    item = {
+        "bus": c["bus"],
+        "id": c["id"],
+        "driver": c["driver"],
+        "name": c["name"],
+        "capture_ch": c.get("capture_ch", 2),
+        "playback_ch": c.get("playback_ch", 2),
+    }
+    if c["bus"] == "firewire":
+        item["ti_ohci_verified"] = bool(c.get("ti_ohci_verified", False))
+    expected_audio.append(item)
+    if c["bus"] == "usb" and c.get("vid_pid"):
+        expected_usb.append({
+            "vid_pid": c["vid_pid"],
+            "name": c["name"],
+            "capture_ch": c.get("capture_ch", 2),
+            "playback_ch": c.get("playback_ch", 2),
+        })
 
 manifest = {
     "role": "console",
-    "expected_usb": usb_list,
-    "active_profile": {"tier": 8, "buffer": "64:3", "sample_rate": 48000, "bit_depth": 16},
+    "expected_usb": expected_usb,
+    "expected_audio": expected_audio,
+    "active_profile": {"tier": 8, "buffer": "64:3", "sample_rate": 48000, "bit_depth": cards[0].get("recommended_bit_depth", 16)},
     "storage_mount": "/mnt/olms-rec",
 }
 target.parent.mkdir(parents=True, exist_ok=True)
@@ -166,32 +156,33 @@ fi
 
 LAST_MSG=""
 while (( ! WAIT_STOP )); do
-    result="$(check_expected_usb)"
+    result="$(check_expected_audio)"
     if [[ "${result}" == "OK" ]]; then
         break
     fi
     missing_csv="${result#MISSING:}"
-    msg="Waiting for expected USB audio interface: ${missing_csv}. Connect the USB interface to resume boot automatically."
+    msg="Waiting for expected audio interface (USB/PCIe/FireWire): ${missing_csv}. Connect the interface to resume boot automatically."
     if [[ "${msg}" != "${LAST_MSG}" ]]; then
         log_warn "${msg}"
-        olms_update_status phase=waiting_usb ready=false missing_usb="${missing_csv}" message="${msg}"
+        olms_update_status phase=waiting_audio ready=false missing_usb="${missing_csv}" missing_audio="${missing_csv}" message="${msg}"
         LAST_MSG="${msg}"
     fi
     sleep 2
 done
 
 if (( WAIT_STOP )); then
-    olms_update_status phase=idle ready=false missing_usb="" message="Stopped while waiting for USB audio."
+    olms_update_status phase=idle ready=false missing_usb="" missing_audio="" message="Stopped while waiting for audio hardware."
     exit 0
 fi
 
 auto_init_manifest_if_absent
+log_audio_warnings
 
 # 3. Converter-nearest startup mute + 100% (0 dB) unity gain
-USB_CARD="$(olms_alsa_find_usb_card || true)"
-if [[ -n "${USB_CARD}" ]]; then
-    olms_alsa_mute_and_unity "${USB_CARD}"
-    log_info "Muted ALSA playback controls and locked unity gain (100%) on card ${USB_CARD}."
+AUDIO_CARD="$(olms_alsa_find_audio_card || true)"
+if [[ -n "${AUDIO_CARD}" ]]; then
+    olms_alsa_mute_and_unity "${AUDIO_CARD}"
+    log_info "Muted ALSA playback controls and locked unity gain (100%) on card ${AUDIO_CARD}."
 fi
 
-olms_update_status phase=02 ready=false missing_usb="" message="Audio hardware verified and safely muted."
+olms_update_status phase=02 ready=false missing_usb="" missing_audio="" message="Audio hardware verified and safely muted."

@@ -71,9 +71,9 @@ case "${BACKEND}" in
     alsa)
         DEVICE="${OLMS_AUDIO_DEVICE:-}"
         if [[ -z "${DEVICE}" ]]; then
-            CARD="$(olms_alsa_find_usb_card || true)"
+            CARD="$(olms_alsa_find_audio_card || true)"
             if [[ -z "${CARD}" ]]; then
-                log_err "No USB ALSA audio device found for backend 'alsa'."
+                log_err "No supported ALSA audio device (USB/PCIe/FireWire) found for backend 'alsa'."
                 exit 1
             fi
             DEVICE="hw:${CARD},0"

@@ -35,12 +35,104 @@ else
     source /usr/lib/olms/mode-state.sh
 fi
 
+AUDIO_DETECT="/usr/lib/olms/audio-detect.py"
+if [[ -f "${SCRIPT_DIR}/../lib/olms/audio-detect.py" ]]; then
+    AUDIO_DETECT="${SCRIPT_DIR}/../lib/olms/audio-detect.py"
+fi
+
 usage() {
     cat <<USAGE
 Usage:
+  $(basename "$0") probe-audio [--test-jack] [--buffer 64:3] [--sample-rate 48000] [--json]
   $(basename "$0") probe-usb [--test-jack] [--buffer 64:3] [--sample-rate 48000] [--json]
   $(basename "$0") set-profile --tier 8|16|24|32|40|48 --buffer F:P [--bit-depth 32|24|16] [--sample-rate 48000] [--role console|dsp-node] [--apply]
 USAGE
+}
+
+detect_audio_json() {
+    local bus="${1:-all}"
+    python3 "${AUDIO_DETECT}" list --bus "${bus}" --json
+}
+
+run_jack_sanity_check() {
+    local cards_json="$1"
+    local buffer="$2"
+    local rate="$3"
+    local first_card first_depth
+    read -r first_card first_depth < <(python3 - "${cards_json}" <<'EOF_PY'
+import json, sys
+cards = json.loads(sys.argv[1])
+if not cards:
+    print("NONE 16")
+else:
+    print(f"{cards[0]['card']} {cards[0]['recommended_bit_depth']}")
+EOF_PY
+)
+    if [[ "${first_card}" == "NONE" ]]; then
+        log_warn "No supported audio card available for JACK sanity check."
+        return 1
+    fi
+    local frames="${buffer%%:*}"
+    local periods="${buffer##*:}"
+    local sflag=()
+    [[ "${first_depth}" == "16" ]] && sflag=(-S)
+    local test_srv="olms-probe-$$"
+    log_info "Running 3 s JACK sanity check on hw:${first_card},0 (${frames}:${periods} @ ${rate} Hz, ${first_depth}-bit)..."
+    JACK_DEFAULT_SERVER="${test_srv}" JACK_NO_AUDIO_RESERVATION=1 \
+        jackd -n "${test_srv}" -d alsa -d "hw:${first_card},0" -r "${rate}" -p "${frames}" -n "${periods}" "${sflag[@]}" >/tmp/olms-probe-jack.log 2>&1 &
+    local jpid=$!
+    sleep 3
+    if kill -0 "${jpid}" 2>/dev/null; then
+        kill -TERM "${jpid}" 2>/dev/null || true
+        wait "${jpid}" 2>/dev/null || true
+        log_info "JACK sanity check PASS (${frames}:${periods} @ ${rate} Hz)."
+    else
+        wait "${jpid}" 2>/dev/null || true
+        log_err "JACK sanity check FAILED. See /tmp/olms-probe-jack.log"
+        tail -n 10 /tmp/olms-probe-jack.log >&2 || true
+        return 1
+    fi
+}
+
+cmd_probe_audio() {
+    local test_jack=0
+    local buffer="64:3"
+    local rate="48000"
+    local as_json=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --test-jack)   test_jack=1; shift ;;
+            --buffer)      buffer="$2"; shift 2 ;;
+            --sample-rate) rate="$2"; shift 2 ;;
+            --json)        as_json=1; shift ;;
+            -h|--help)     usage; exit 0 ;;
+            *) log_err "Unknown option: $1"; usage; exit 1 ;;
+        esac
+    done
+
+    local cards_json fw_json
+    cards_json="$(detect_audio_json all)"
+    fw_json="$(python3 "${AUDIO_DETECT}" fw-status --json)"
+
+    if (( as_json )); then
+        python3 - "${cards_json}" "${fw_json}" <<'EOF_PY'
+import json, sys
+print(json.dumps({
+    "cards": json.loads(sys.argv[1]),
+    "firewire": json.loads(sys.argv[2]),
+    "pcie_firewire_lab_certified": False,
+}, indent=2))
+EOF_PY
+    else
+        python3 "${AUDIO_DETECT}" list --bus all
+        echo ""
+        python3 "${AUDIO_DETECT}" fw-status
+    fi
+
+    if (( test_jack )); then
+        run_jack_sanity_check "${cards_json}" "${buffer}" "${rate}"
+    fi
 }
 
 detect_usb_json() {
@@ -247,7 +339,7 @@ EOF_PREV
     fi
 
     local cards_json
-    cards_json="$(detect_usb_json)"
+    cards_json="$(detect_audio_json all)"
     if [[ -z "${bit_depth}" ]]; then
         bit_depth="$(python3 - "${cards_json}" <<'EOF_PY'
 import json, sys
@@ -327,19 +419,32 @@ if target.is_file():
     except Exception:
         existing = {}
 
-expected_usb = [
-    {
-        "vid_pid": c["vid_pid"],
+expected_audio = []
+expected_usb = []
+for c in cards:
+    item = {
+        "bus": c["bus"],
+        "id": c["id"],
+        "driver": c["driver"],
         "name": c["name"],
         "capture_ch": c["capture_ch"],
         "playback_ch": c["playback_ch"],
     }
-    for c in cards
-]
+    if c["bus"] == "firewire":
+        item["ti_ohci_verified"] = bool(c.get("ti_ohci_verified", False))
+    expected_audio.append(item)
+    if c["bus"] == "usb" and c.get("vid_pid"):
+        expected_usb.append({
+            "vid_pid": c["vid_pid"],
+            "name": c["name"],
+            "capture_ch": c["capture_ch"],
+            "playback_ch": c["playback_ch"],
+        })
 
 manifest = {
     "role": role,
     "expected_usb": expected_usb if expected_usb else existing.get("expected_usb", []),
+    "expected_audio": expected_audio if expected_audio else existing.get("expected_audio", []),
     "active_profile": {
         "tier": tier,
         "buffer": buf,
@@ -398,6 +503,7 @@ EOF_PY
 }
 
 case "${1:-}" in
+    probe-audio) shift; cmd_probe_audio "$@" ;;
     probe-usb)   shift; cmd_probe_usb "$@" ;;
     set-profile) shift; cmd_set_profile "$@" ;;
     -h|--help|"") usage; exit 0 ;;
