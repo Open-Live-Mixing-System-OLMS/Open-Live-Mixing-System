@@ -36,6 +36,15 @@ struct ProcessBuffers {
     float* monitor_out[2]{};
     float* aux_out[16]{};
     float* matrix_out[16]{}; // 8 stereo L/R pairs: [2*m], [2*m+1]
+
+    // Optional P3-01 DSP Farm stereo network insert pairs (0..8)
+    static constexpr uint32_t kMaxNetInserts = 8;
+    float* net_ins_send[kMaxNetInserts][2]{};
+    const float* net_ins_ret_pri[kMaxNetInserts][2]{};
+    const float* net_ins_ret_stb[kMaxNetInserts][2]{};
+    uint32_t net_ins_pri_conn_mask{0};
+    uint32_t net_ins_stb_conn_mask{0};
+    uint32_t net_insert_count{0};
 };
 
 struct SpikeSample {

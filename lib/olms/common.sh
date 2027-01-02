@@ -42,6 +42,7 @@ OLMS_METER_SHM="${OLMS_METER_SHM:-/olms-meters}"
 OLMS_CONTROL_HUB_CONF="${OLMS_CONTROL_HUB_CONF:-/etc/olms/control-hub.conf}"
 OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
 OLMS_NETWORK_CONF="${OLMS_NETWORK_CONF:-/etc/olms/network.conf}"
+OLMS_NODES_FILE="${OLMS_NODES_FILE:-/run/olms/nodes.json}"
 OLMS_NETWORK_RUN_FILE="${OLMS_NETWORK_RUN_FILE:-/run/olms/network.json}"
 
 export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"
@@ -118,6 +119,18 @@ resolve_olms_control_hub_bin() {
     fi
     if [[ -n "${OLMS_REPO_ROOT:-}" && -x "${OLMS_REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub" ]]; then
         echo "${OLMS_REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub"
+        return 0
+    fi
+    return 1
+}
+
+resolve_olms_dsp_node_bin() {
+    if [[ -x /usr/lib/olms/olms-dsp-node ]]; then
+        echo "/usr/lib/olms/olms-dsp-node"
+        return 0
+    fi
+    if [[ -n "${OLMS_REPO_ROOT:-}" && -x "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-dsp-node" ]]; then
+        echo "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-dsp-node"
         return 0
     fi
     return 1
@@ -332,6 +345,20 @@ olms_load_network_conf() {
     OLMS_NET_PTP_MODE="${OLMS_NET_PTP_MODE:-auto}"
     OLMS_NET_COALESCE_USECS="${OLMS_NET_COALESCE_USECS:-auto}"
     OLMS_NET_LAB_ALLOW_100M="${OLMS_NET_LAB_ALLOW_100M:-0}"
+    OLMS_NET_TRANSPORT="${OLMS_NET_TRANSPORT:-auto}"
+    OLMS_NET_MASTER_IP="${OLMS_NET_MASTER_IP:-}"
+    OLMS_NET_NETJACK_PORT="${OLMS_NET_NETJACK_PORT:-19000}"
+    OLMS_NET_NETJACK_LATENCY="${OLMS_NET_NETJACK_LATENCY:-1}"
+    OLMS_NET_NETJACK_CHANNELS="${OLMS_NET_NETJACK_CHANNELS:-8}"
+    OLMS_NET_ZITA_BASE_PORT="${OLMS_NET_ZITA_BASE_PORT:-20000}"
+    OLMS_NET_ZITA_BUFF_MS="${OLMS_NET_ZITA_BUFF_MS:-4}"
+    OLMS_NET_ZITA_CHANNELS_UP="${OLMS_NET_ZITA_CHANNELS_UP:-8}"
+    OLMS_NET_ZITA_CHANNELS_DOWN="${OLMS_NET_ZITA_CHANNELS_DOWN:-2}"
+    OLMS_NET_SLAVE_LOCAL_CHANNELS="${OLMS_NET_SLAVE_LOCAL_CHANNELS:-}"
+    OLMS_NET_SLAVE_RETURN_AUX="${OLMS_NET_SLAVE_RETURN_AUX:-1}"
+    OLMS_NET_INSERT_SLOTS="${OLMS_NET_INSERT_SLOTS:-4}"
+    OLMS_NET_TELEMETRY_PORT="${OLMS_NET_TELEMETRY_PORT:-8095}"
+    OLMS_NET_USB_SECONDARY_CARDS="${OLMS_NET_USB_SECONDARY_CARDS:-}"
     if [[ -r "${OLMS_NETWORK_CONF}" ]]; then
         # shellcheck disable=SC1090
         source "${OLMS_NETWORK_CONF}"

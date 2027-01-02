@@ -165,6 +165,9 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     matrix_.init(matrix::layout::kNumDst, routing, true);
 
     if (!fx_rack_.init(sr)) return false;
+    for (uint32_t f = 0; f < kNumFx; ++f) {
+        net_inserts_[f].configure(cfg_.sample_rate, 5, 16);
+    }
     if (!recorder_.init(cfg_.sample_rate)) return false;
     if (!vsc_player_.init(cfg_.sample_rate)) return false;
 
@@ -714,6 +717,25 @@ void MixerEngine::run_fx_range(uint32_t begin, uint32_t end, uint32_t nframes) n
             fx_in_[f * 2], fx_in_[f * 2 + 1],
             fx_out_[f * 2], fx_out_[f * 2 + 1],
             nframes);
+        if (__builtin_expect(net_inserts_[f].enabled.load(std::memory_order_relaxed), 0) &&
+            cur_bufs_ && f < cur_bufs_->net_insert_count) {
+            float* send_l = cur_bufs_->net_ins_send[f][0];
+            float* send_r = cur_bufs_->net_ins_send[f][1];
+            if (send_l && send_r) {
+                std::memcpy(send_l, fx_in_[f * 2], nframes * sizeof(float));
+                std::memcpy(send_r, fx_in_[f * 2 + 1], nframes * sizeof(float));
+            }
+            const bool pri_conn = (cur_bufs_->net_ins_pri_conn_mask & (1u << f)) != 0u;
+            const bool stb_conn = (cur_bufs_->net_ins_stb_conn_mask & (1u << f)) != 0u;
+            net_inserts_[f].primary_connected.store(pri_conn, std::memory_order_relaxed);
+            net_inserts_[f].standby_connected.store(stb_conn, std::memory_order_relaxed);
+            net_inserts_[f].process(
+                fx_out_[f * 2], fx_out_[f * 2 + 1],
+                cur_bufs_->net_ins_ret_pri[f][0], cur_bufs_->net_ins_ret_pri[f][1],
+                cur_bufs_->net_ins_ret_stb[f][0], cur_bufs_->net_ins_ret_stb[f][1],
+                fx_out_[f * 2], fx_out_[f * 2 + 1],
+                nframes);
+        }
         fx_post_insert_[f].invoke(fx_out_[f * 2], fx_out_[f * 2 + 1], nframes);
     }
 }

@@ -45,13 +45,17 @@ JackBackend::JackBackend(std::string server_name,
                          bool scene_churn,
                          int cb_core,
                          int io_core,
-                         bool auto_connect) noexcept
+                         bool auto_connect,
+                         uint32_t net_insert_slots) noexcept
     : server_name_(std::move(server_name)),
       duration_sec_(duration_sec),
       scene_churn_(scene_churn),
       cb_core_target_(cb_core),
       io_core_target_(io_core),
-      auto_connect_(auto_connect) {}
+      auto_connect_(auto_connect),
+      net_insert_slots_(net_insert_slots <= ProcessBuffers::kMaxNetInserts
+                            ? net_insert_slots
+                            : ProcessBuffers::kMaxNetInserts) {}
 
 JackBackend::~JackBackend() {
     if (client_) {
@@ -71,6 +75,31 @@ int JackBackend::xrun_cb(void* arg) noexcept {
 void JackBackend::shutdown_cb(void* arg) noexcept {
     auto* self = static_cast<JackBackend*>(arg);
     self->server_gone_.store(true, std::memory_order_release);
+}
+
+void JackBackend::refresh_net_insert_conn_masks() noexcept {
+    if (!client_ || net_insert_slots_ == 0) return;
+    uint32_t pri_mask = 0;
+    uint32_t stb_mask = 0;
+    for (uint32_t s = 0; s < net_insert_slots_; ++s) {
+        if (net_ins_ret_pri_[s][0] && net_ins_ret_pri_[s][1] &&
+            jack_port_connected(net_ins_ret_pri_[s][0]) > 0 &&
+            jack_port_connected(net_ins_ret_pri_[s][1]) > 0) {
+            pri_mask |= (1u << s);
+        }
+        if (net_ins_ret_stb_[s][0] && net_ins_ret_stb_[s][1] &&
+            jack_port_connected(net_ins_ret_stb_[s][0]) > 0 &&
+            jack_port_connected(net_ins_ret_stb_[s][1]) > 0) {
+            stb_mask |= (1u << s);
+        }
+    }
+    net_ins_pri_conn_mask_.store(pri_mask, std::memory_order_release);
+    net_ins_stb_conn_mask_.store(stb_mask, std::memory_order_release);
+}
+
+void JackBackend::port_connect_cb(jack_port_id_t, jack_port_id_t, int, void* arg) noexcept {
+    auto* self = static_cast<JackBackend*>(arg);
+    self->refresh_net_insert_conn_masks();
 }
 
 int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
@@ -116,6 +145,17 @@ int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
     }
     for (uint32_t m = 0; m < 16; ++m) {
         bufs.matrix_out[m] = static_cast<float*>(jack_port_get_buffer(self->matrix_out_[m], nframes));
+    }
+    bufs.net_insert_count = self->net_insert_slots_;
+    bufs.net_ins_pri_conn_mask = self->net_ins_pri_conn_mask_.load(std::memory_order_relaxed);
+    bufs.net_ins_stb_conn_mask = self->net_ins_stb_conn_mask_.load(std::memory_order_relaxed);
+    for (uint32_t s = 0; s < self->net_insert_slots_; ++s) {
+        bufs.net_ins_send[s][0] = static_cast<float*>(jack_port_get_buffer(self->net_ins_send_[s][0], nframes));
+        bufs.net_ins_send[s][1] = static_cast<float*>(jack_port_get_buffer(self->net_ins_send_[s][1], nframes));
+        bufs.net_ins_ret_pri[s][0] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_pri_[s][0], nframes));
+        bufs.net_ins_ret_pri[s][1] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_pri_[s][1], nframes));
+        bufs.net_ins_ret_stb[s][0] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_stb_[s][0], nframes));
+        bufs.net_ins_ret_stb[s][1] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_stb_[s][1], nframes));
     }
 
     const uint64_t t0 = rt::monotonic_ns();
@@ -219,9 +259,33 @@ bool JackBackend::run(graph::MixerEngine& engine,
         if (!matrix_out_[m * 2] || !matrix_out_[m * 2 + 1]) return false;
     }
 
+    for (uint32_t s = 0; s < net_insert_slots_; ++s) {
+        char n[32];
+        std::snprintf(n, sizeof(n), "net_ins_%u_send_L", s + 1);
+        net_ins_send_[s][0] = reg(n, JackPortIsOutput);
+        std::snprintf(n, sizeof(n), "net_ins_%u_send_R", s + 1);
+        net_ins_send_[s][1] = reg(n, JackPortIsOutput);
+        std::snprintf(n, sizeof(n), "net_ins_%u_ret_L", s + 1);
+        net_ins_ret_pri_[s][0] = reg(n, JackPortIsInput);
+        std::snprintf(n, sizeof(n), "net_ins_%u_ret_R", s + 1);
+        net_ins_ret_pri_[s][1] = reg(n, JackPortIsInput);
+        std::snprintf(n, sizeof(n), "net_ins_%u_stb_L", s + 1);
+        net_ins_ret_stb_[s][0] = reg(n, JackPortIsInput);
+        std::snprintf(n, sizeof(n), "net_ins_%u_stb_R", s + 1);
+        net_ins_ret_stb_[s][1] = reg(n, JackPortIsInput);
+        if (!net_ins_send_[s][0] || !net_ins_send_[s][1] ||
+            !net_ins_ret_pri_[s][0] || !net_ins_ret_pri_[s][1] ||
+            !net_ins_ret_stb_[s][0] || !net_ins_ret_stb_[s][1]) {
+            return false;
+        }
+    }
+
     jack_set_process_callback(client_, &JackBackend::process_cb, this);
     jack_set_xrun_callback(client_, &JackBackend::xrun_cb, this);
     jack_on_shutdown(client_, &JackBackend::shutdown_cb, this);
+    if (net_insert_slots_ > 0) {
+        jack_set_port_connect_callback(client_, &JackBackend::port_connect_cb, this);
+    }
 
     if (jack_activate(client_) != 0) {
         std::fprintf(stderr, "ERROR: jack_activate failed\n");

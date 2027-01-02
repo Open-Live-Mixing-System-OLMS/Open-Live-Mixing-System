@@ -86,7 +86,49 @@ case "${BACKEND}" in
         JACK_CMD+=(-d dummy -r "${SAMPLE_RATE}" -p "${FRAMES}")
         ;;
     net)
-        JACK_CMD+=(-d net)
+        olms_load_network_conf
+        MASTER_IP="${OLMS_NET_MASTER_IP:-}"
+        if [[ -z "${MASTER_IP}" ]]; then
+            log_info "Discovering OLMS master IP via Avahi (_olms._tcp) on ${OLMS_NET_AUDIO_NIC:-any}..."
+            MASTER_IP="$(python3 - "${OLMS_NET_AUDIO_NIC:-}" <<'EOF_AV'
+import subprocess, sys, time
+nic = sys.argv[1]
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    try:
+        out = subprocess.check_output(
+            ["avahi-browse", "-r", "-p", "-t", "_olms._tcp"],
+            stderr=subprocess.DEVNULL, text=True, timeout=5
+        )
+        for line in out.splitlines():
+            if not line.startswith("="):
+                continue
+            parts = line.split(";")
+            if len(parts) < 10 or parts[2] != "IPv4":
+                continue
+            iface, ip, txt = parts[1], parts[7], parts[9]
+            if nic and iface != nic:
+                continue
+            if "role=master" in txt:
+                print(ip)
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(1.0)
+sys.exit(1)
+EOF_AV
+)" || true
+        fi
+        if [[ -z "${MASTER_IP}" ]]; then
+            log_err "Could not discover OLMS Master unicast IP via Avahi (set OLMS_NET_MASTER_IP or start Master)."
+            exit 1
+        fi
+        NJ_PORT="${OLMS_NET_NETJACK_PORT:-19000}"
+        NJ_LAT="${OLMS_NET_NETJACK_LATENCY:-1}"
+        NJ_CH="${OLMS_NET_NETJACK_CHANNELS:-8}"
+        NODE_NAME="$(uname -n 2>/dev/null || echo olms-dsp-node)"
+        NODE_NAME="${NODE_NAME%%.*}"
+        JACK_CMD+=(-d net -a "${MASTER_IP}" -p "${NJ_PORT}" -C "${NJ_CH}" -P "${NJ_CH}" -l "${NJ_LAT}" -n "${NODE_NAME}")
         ;;
     *)
         log_err "Unsupported JACK backend: ${BACKEND} (expected alsa|aloop|dummy|net)"

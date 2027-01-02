@@ -131,6 +131,9 @@ SYSTEMD_UNITS=(
     "olms-controllers.service"
     "olms-media-gateway.service"
     "olms-player.service"
+    "olms-dsp-node.target"
+    "olms-dsp-node.service"
+    "olms-aoip-bridge.service"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -156,6 +159,9 @@ LIB_EXEC_FILES=(
     "media-gateway-start.sh"
     "player-start.sh"
     "net-setup.sh"
+    "dsp-node-start.sh"
+    "aoip-check.sh"
+    "aoip-bridge.py"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755
@@ -183,6 +189,9 @@ if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-engine" ]]; then
 fi
 if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" ]]; then
     install_item "${REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" "/usr/lib/olms/olms-plugin-sandbox" 0755
+fi
+if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-dsp-node" ]]; then
+    install_item "${REPO_ROOT}/src/olms-engine/build-release/olms-dsp-node" "/usr/lib/olms/olms-dsp-node" 0755
 fi
 if [[ -x "${REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub" ]]; then
     install_item "${REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub" "/usr/lib/olms/olms-control-hub" 0755

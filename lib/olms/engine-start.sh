@@ -57,6 +57,10 @@ cmd_start() {
     if [[ -n "${sandbox_bin}" ]]; then
         extra_args+=(--sandbox-bin "${sandbox_bin}")
     fi
+    olms_load_network_conf
+    if [[ "${OLMS_NET_AOIP_ACTIVE}" == "1" && "${OLMS_NET_NODE_ROLE}" == "master" && "${OLMS_NET_INSERT_SLOTS:-0}" -gt 0 ]]; then
+        extra_args+=(--net-inserts "${OLMS_NET_INSERT_SLOTS}")
+    fi
 
     export JACK_DEFAULT_SERVER="olms"
     export JACK_PROMISCUOUS_SERVER="audio"

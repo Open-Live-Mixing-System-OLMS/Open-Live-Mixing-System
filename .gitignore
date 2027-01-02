@@ -29,6 +29,7 @@ src/olms-engine/build/
 src/olms-engine/build-*/
 src/olms-engine/olms-engine
 src/olms-engine/olms-plugin-sandbox
+src/olms-engine/olms-dsp-node
 src/olms-engine/test_*
 src/olms-engine/*.o
 src/olms-engine/*.a
@@ -41,3 +42,7 @@ src/olms-control-hub/.cargo/config.toml
 src/media-player/olms-player
 src/media-player/*.o
 src/media-player/test_*
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -1,0 +1,39 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+[Unit]
+Description=OLMS Headless AoIP Auto-Patcher, Dual-Profile Bridge & 1 Hz Telemetry (Core 0)
+PartOf=olms-prod.target olms-dsp-node.target
+After=olms-jack@alsa.service olms-jack@net.service olms-jack@dummy.service olms-engine.service olms-dsp-node.service
+
+[Service]
+Type=simple
+User=olms
+Group=audio
+SupplementaryGroups=realtime
+Slice=system.slice
+AllowedCPUs=0
+LimitRTPRIO=75
+LimitMEMLOCK=infinity
+Environment=JACK_DEFAULT_SERVER=olms
+Environment=JACK_PROMISCUOUS_SERVER=audio
+Environment=JACK_NO_AUDIO_RESERVATION=1
+ExecCondition=/usr/lib/olms/aoip-check.sh
+ExecStart=/usr/bin/python3 /usr/lib/olms/aoip-bridge.py
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Restart=always
+RestartSec=2

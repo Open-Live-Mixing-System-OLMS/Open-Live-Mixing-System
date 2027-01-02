@@ -332,3 +332,24 @@ add_executable(test_gate3_control tests/test_gate3_control.cpp)
 target_compile_options(test_gate3_control PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(test_gate3_control PRIVATE olms_engine_core)
 add_dependencies(test_gate3_control olms-plugin-sandbox olms_test_gain)
+
+# P3-01 lean --dsp-node remote insert worker (zero Ardour, zero 48ch mixer)
+add_executable(olms-dsp-node src/dsp_node_main.cpp)
+target_include_directories(olms-dsp-node PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TP_DIR}/clap/include"
+    "${TP_DIR}/readerwriterqueue"
+)
+target_compile_options(olms-dsp-node PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(olms-dsp-node PRIVATE
+    olms_plugin_hosts
+    olms_engine_core
+    PkgConfig::JACK
+    Threads::Threads
+)
+add_dependencies(olms-dsp-node olms-plugin-sandbox)
+
+# P3-01 NetInsertGuard unit + RTSan test
+add_executable(test_p3_net_insert tests/test_p3_net_insert.cpp)
+target_include_directories(test_p3_net_insert PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_p3_net_insert PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)

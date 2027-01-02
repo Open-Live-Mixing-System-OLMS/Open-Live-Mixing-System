@@ -30,6 +30,7 @@
 #include "dsp/bus_strip.hpp"
 #include "dsp/channel_strip.hpp"
 #include "dsp/insert_point.hpp"
+#include "dsp/net_insert_guard.hpp"
 #include "fx/stereo_fx_rack.hpp"
 #include "graph/futex_worker.hpp"
 #include "matrix/sparse_matrix.hpp"
@@ -157,6 +158,23 @@ public:
                                       void* ctx,
                                       uint32_t latency_samples = 0) noexcept;
     control::ErrorCode detach_insert(dsp::InsertPointId id, uint32_t index = 0) noexcept;
+
+    // P3-01 DSP Farm network insert guard API (maps slots 0..7 to FX 1..8)
+    void set_net_insert_enabled(uint32_t slot, bool enabled) noexcept {
+        if (slot < kNumFx) net_inserts_[slot].enabled.store(enabled, std::memory_order_release);
+    }
+    void set_net_insert_health(uint32_t slot, bool primary_ok, bool standby_ok) noexcept {
+        if (slot < kNumFx) {
+            net_inserts_[slot].primary_healthy.store(primary_ok, std::memory_order_release);
+            net_inserts_[slot].standby_healthy.store(standby_ok, std::memory_order_release);
+        }
+    }
+    uint8_t net_insert_route(uint32_t slot) const noexcept {
+        return (slot < kNumFx) ? net_inserts_[slot].active_route.load(std::memory_order_relaxed) : 0u;
+    }
+    uint32_t net_insert_fallback_events(uint32_t slot) const noexcept {
+        return (slot < kNumFx) ? net_inserts_[slot].fallback_events.load(std::memory_order_relaxed) : 0u;
+    }
 
     bool is_main_stage_pdc_active() const noexcept { return stage_main_pdc_active_; }
     uint32_t main_stage_max_latency() const noexcept { return main_stage_max_lat_; }
@@ -305,6 +323,7 @@ private:
 
     std::array<dsp::StereoInsertSlot, kNumFx> fx_pre_insert_{};
     std::array<dsp::StereoInsertSlot, kNumFx> fx_post_insert_{};
+    std::array<dsp::NetInsertGuard, kNumFx> net_inserts_{};
 
     // Stage-level PDC state (0 cycles when inactive)
     bool stage_main_pdc_active_{false};

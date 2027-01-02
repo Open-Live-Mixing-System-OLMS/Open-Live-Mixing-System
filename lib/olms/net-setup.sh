@@ -34,12 +34,21 @@ Usage: olms net-setup [options]
 
 Options:
   --topology <A|B|C|D>         Stage topology (A=Solo, B=2-PC direct, C=Simple switch, D=AES67/Managed)
-  --role <master|dsp-node|plugin-rack>
+  --role <master|dsp-node|slave-stagebox|plugin-rack>
                                Node role advertised over Avahi (_olms._tcp)
   --audio-nic <iface>          Dedicated Ethernet NIC for AoIP/DSP Farm (never Wi-Fi)
   --control-nic <iface>        Separate NIC/Wi-Fi interface for tablet/browser control
   --aoip <on|off>              Enable/disable AoIP runtime tuning & Core 1 NIC IRQ pinning
   --audio-dhcp <on|off>        Topology C optional DHCP bound strictly to audio-nic
+  --transport <auto|netjack2|zita-njbridge>
+                               ADR-015 OLMS<->OLMS transport profile
+  --master-ip <ipv4>           Optional unicast Master IP override (default: Avahi)
+  --netjack-latency <0|1|2>    NetJACK2 latency cycles for --dsp-node (default: 1)
+  --zita-buff <2|4|6>          zita-njbridge buffer ms for local-audio Slaves (default: 4)
+  --insert-slots <0..8>        DSP Farm stereo insert slots (default: 4)
+  --local-channels <range>     Slave local channels excluded from Master Mix-Minus
+  --return-aux <1..15>         Master Aux index for Slave Band Mix return
+  --usb-secondary <cards>      Local secondary ALSA cards for zita-ajbridge (-Q 48)
   --ptp <off|auto|strict>      PTPv2 verification policy for net-check
   --preserve-ip                Keep current IPv4 address on audio-nic when applying
   --apply                      Save /etc/olms/network.conf AND apply runtime settings
@@ -60,6 +69,14 @@ CLI_CONTROL_NIC=""
 CLI_AOIP=""
 CLI_AUDIO_DHCP=""
 CLI_PTP=""
+CLI_TRANSPORT=""
+CLI_MASTER_IP=""
+CLI_NJ_LAT=""
+CLI_ZITA_BUFF=""
+CLI_INSERT_SLOTS=""
+CLI_LOCAL_CH=""
+CLI_RET_AUX=""
+CLI_USB_SEC="" 
 CLI_PRESERVE_IP=0
 DO_APPLY=0
 DO_EMERGENCY=0
@@ -92,6 +109,38 @@ while [[ $# -gt 0 ]]; do
             ;;
         --audio-dhcp)
             CLI_AUDIO_DHCP="${2,,}"
+            shift 2
+            ;;
+        --transport)
+            CLI_TRANSPORT="${2,,}"
+            shift 2
+            ;;
+        --master-ip)
+            CLI_MASTER_IP="$2"
+            shift 2
+            ;;
+        --netjack-latency)
+            CLI_NJ_LAT="$2"
+            shift 2
+            ;;
+        --zita-buff)
+            CLI_ZITA_BUFF="$2"
+            shift 2
+            ;;
+        --insert-slots)
+            CLI_INSERT_SLOTS="$2"
+            shift 2
+            ;;
+        --local-channels)
+            CLI_LOCAL_CH="$2"
+            shift 2
+            ;;
+        --return-aux)
+            CLI_RET_AUX="$2"
+            shift 2
+            ;;
+        --usb-secondary)
+            CLI_USB_SEC="$2"
             shift 2
             ;;
         --ptp)
@@ -217,6 +266,14 @@ fi
 [[ -n "${CLI_AUDIO_NIC}" ]] && OLMS_NET_AUDIO_NIC="${CLI_AUDIO_NIC}"
 [[ -n "${CLI_CONTROL_NIC}" ]] && OLMS_NET_CONTROL_NIC="${CLI_CONTROL_NIC}"
 [[ -n "${CLI_PTP}" ]] && OLMS_NET_PTP_MODE="${CLI_PTP}"
+[[ -n "${CLI_TRANSPORT}" ]] && OLMS_NET_TRANSPORT="${CLI_TRANSPORT}"
+[[ -n "${CLI_MASTER_IP}" ]] && OLMS_NET_MASTER_IP="${CLI_MASTER_IP}"
+[[ -n "${CLI_NJ_LAT}" ]] && OLMS_NET_NETJACK_LATENCY="${CLI_NJ_LAT}"
+[[ -n "${CLI_ZITA_BUFF}" ]] && OLMS_NET_ZITA_BUFF_MS="${CLI_ZITA_BUFF}"
+[[ -n "${CLI_INSERT_SLOTS}" ]] && OLMS_NET_INSERT_SLOTS="${CLI_INSERT_SLOTS}"
+[[ -n "${CLI_LOCAL_CH}" ]] && OLMS_NET_SLAVE_LOCAL_CHANNELS="${CLI_LOCAL_CH}"
+[[ -n "${CLI_RET_AUX}" ]] && OLMS_NET_SLAVE_RETURN_AUX="${CLI_RET_AUX}"
+[[ -n "${CLI_USB_SEC}" ]] && OLMS_NET_USB_SECONDARY_CARDS="${CLI_USB_SEC}" 
 if [[ -n "${CLI_AOIP}" ]]; then
     case "${CLI_AOIP}" in
         on|1|true|yes)  OLMS_NET_AOIP_ACTIVE="1" ;;
@@ -241,8 +298,8 @@ case "${OLMS_NET_TOPOLOGY}" in
     *) log_err "Invalid topology '${OLMS_NET_TOPOLOGY}' (expected A|B|C|D)"; exit 1 ;;
 esac
 case "${OLMS_NET_NODE_ROLE}" in
-    master|dsp-node|plugin-rack) ;;
-    *) log_err "Invalid role '${OLMS_NET_NODE_ROLE}' (expected master|dsp-node|plugin-rack)"; exit 1 ;;
+    master|dsp-node|slave-stagebox|plugin-rack) ;;
+    *) log_err "Invalid role '${OLMS_NET_NODE_ROLE}' (expected master|dsp-node|slave-stagebox|plugin-rack)"; exit 1 ;;
 esac
 case "${OLMS_NET_PTP_MODE}" in
     off|auto|strict) ;;
@@ -358,6 +415,20 @@ OLMS_NET_AUDIO_PRESERVE_IP="${OLMS_NET_AUDIO_PRESERVE_IP}"
 OLMS_NET_PTP_MODE="${OLMS_NET_PTP_MODE}"
 OLMS_NET_COALESCE_USECS="${OLMS_NET_COALESCE_USECS}"
 OLMS_NET_LAB_ALLOW_100M="${OLMS_NET_LAB_ALLOW_100M}"
+OLMS_NET_TRANSPORT="${OLMS_NET_TRANSPORT}"
+OLMS_NET_MASTER_IP="${OLMS_NET_MASTER_IP}"
+OLMS_NET_NETJACK_PORT="${OLMS_NET_NETJACK_PORT}"
+OLMS_NET_NETJACK_LATENCY="${OLMS_NET_NETJACK_LATENCY}"
+OLMS_NET_NETJACK_CHANNELS="${OLMS_NET_NETJACK_CHANNELS}"
+OLMS_NET_ZITA_BASE_PORT="${OLMS_NET_ZITA_BASE_PORT}"
+OLMS_NET_ZITA_BUFF_MS="${OLMS_NET_ZITA_BUFF_MS}"
+OLMS_NET_ZITA_CHANNELS_UP="${OLMS_NET_ZITA_CHANNELS_UP}"
+OLMS_NET_ZITA_CHANNELS_DOWN="${OLMS_NET_ZITA_CHANNELS_DOWN}"
+OLMS_NET_SLAVE_LOCAL_CHANNELS="${OLMS_NET_SLAVE_LOCAL_CHANNELS}"
+OLMS_NET_SLAVE_RETURN_AUX="${OLMS_NET_SLAVE_RETURN_AUX}"
+OLMS_NET_INSERT_SLOTS="${OLMS_NET_INSERT_SLOTS}"
+OLMS_NET_TELEMETRY_PORT="${OLMS_NET_TELEMETRY_PORT}"
+OLMS_NET_USB_SECONDARY_CARDS="${OLMS_NET_USB_SECONDARY_CARDS}" 
 EOF_CONF
 )"
     if (( DRY_RUN )); then
@@ -493,6 +564,16 @@ write_avahi_service() {
     <txt-record>role=${OLMS_NET_NODE_ROLE}</txt-record>
     <txt-record>topology=${OLMS_NET_TOPOLOGY}</txt-record>
     <txt-record>audio_nic=${nic}</txt-record>
+    <txt-record>transport=${OLMS_NET_TRANSPORT}</txt-record>
+    <txt-record>has_local_audio=$([[ "${OLMS_NET_NODE_ROLE}" == "dsp-node" ]] && echo 0 || echo 1)</txt-record>
+    <txt-record>insert_slots=${OLMS_NET_INSERT_SLOTS}</txt-record>
+    <txt-record>ch_up=${OLMS_NET_ZITA_CHANNELS_UP}</txt-record>
+    <txt-record>ch_down=${OLMS_NET_ZITA_CHANNELS_DOWN}</txt-record>
+    <txt-record>netjack_port=${OLMS_NET_NETJACK_PORT}</txt-record>
+    <txt-record>zita_base_port=${OLMS_NET_ZITA_BASE_PORT}</txt-record>
+    <txt-record>local_channels=${OLMS_NET_SLAVE_LOCAL_CHANNELS}</txt-record>
+    <txt-record>return_aux=${OLMS_NET_SLAVE_RETURN_AUX}</txt-record>
+    <txt-record>telemetry_port=${OLMS_NET_TELEMETRY_PORT}</txt-record>
     <txt-record>version=${OLMS_VERSION}</txt-record>
   </service>
 </service-group>

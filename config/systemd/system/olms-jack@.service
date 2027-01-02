@@ -35,7 +35,7 @@ Environment=JACK_DEFAULT_SERVER=olms
 Environment=JACK_PROMISCUOUS_SERVER=audio
 Environment=JACK_NO_AUDIO_RESERVATION=1
 ExecStart=/usr/lib/olms/jack-start.sh %i
-ExecStartPost=/usr/bin/jack_wait -s olms -w -t 15
+ExecStartPost=/usr/bin/jack_wait -w -t 15
 KillSignal=SIGTERM
 TimeoutStopSec=10
 Restart=on-failure

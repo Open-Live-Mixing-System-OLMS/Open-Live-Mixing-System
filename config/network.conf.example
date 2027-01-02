@@ -28,7 +28,7 @@ OLMS_NET_TOPOLOGY="A"
 # Keeping "0" leaves Phase 1-2 USB-only irq-pinning.sh and NIC behavior untouched.
 OLMS_NET_AOIP_ACTIVE="0"
 
-# Node role advertised over Avahi (_olms._tcp): master | dsp-node | plugin-rack
+# Node role advertised over Avahi (_olms._tcp): master | dsp-node | slave-stagebox | plugin-rack
 OLMS_NET_NODE_ROLE="master"
 
 # Dedicated Ethernet interface for AoIP / DSP Farm audio (never wireless, never bridged to Wi-Fi).
@@ -62,3 +62,37 @@ OLMS_NET_COALESCE_USECS="auto"
 
 # Lab-only override: downgrade 100Mb/s Full Duplex from RED to YELLOW (never for live stage).
 OLMS_NET_LAB_ALLOW_100M="0"
+
+# ADR-015 hybrid transport profile: auto | netjack2 | zita-njbridge
+#   auto resolves: dsp-node -> netjack2, slave-stagebox -> zita-njbridge, master -> hybrid
+OLMS_NET_TRANSPORT="auto"
+
+# Optional unicast Master IP override (leave empty for automatic Avahi _olms._tcp discovery).
+OLMS_NET_MASTER_IP=""
+
+# Profile 1 (NetJACK2) defaults for USB-less --dsp-node (2.67 ms @ 64 fr, -l 1).
+OLMS_NET_NETJACK_PORT="19000"
+OLMS_NET_NETJACK_LATENCY="1"
+OLMS_NET_NETJACK_CHANNELS="8"
+
+# Profile 2 (zita-njbridge) defaults for local-audio stagebox Slaves (~8.19 ms @ --buff 4).
+OLMS_NET_ZITA_BASE_PORT="20000"
+OLMS_NET_ZITA_BUFF_MS="4"
+OLMS_NET_ZITA_CHANNELS_UP="8"
+OLMS_NET_ZITA_CHANNELS_DOWN="2"
+
+# Slave local channel range excluded from Master Mix-Minus return (e.g. "1-8" or "1,2,3,4").
+OLMS_NET_SLAVE_LOCAL_CHANNELS=""
+
+# Starting Aux index (1-based) on Master for this Slave's stereo Band Mix return.
+OLMS_NET_SLAVE_RETURN_AUX="1"
+
+# Number of stereo DSP Farm network insert slots (0..8) mapped to FX 1..8.
+OLMS_NET_INSERT_SLOTS="4"
+
+# UDP port for 1 Hz remote node telemetry (/run/olms/nodes.json).
+OLMS_NET_TELEMETRY_PORT="8095"
+
+# Optional comma-separated secondary local ALSA cards (e.g. "hw:2,0") bridged via
+# zita-a2j/zita-j2a (-Q 48). Strictly confined to local USB nodes (ignored on --dsp-node).
+OLMS_NET_USB_SECONDARY_CARDS=""

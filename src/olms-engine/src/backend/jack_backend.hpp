@@ -38,7 +38,8 @@ public:
                 bool scene_churn = false,
                 int cb_core = 2,
                 int io_core = 0,
-                bool auto_connect = false) noexcept;
+                bool auto_connect = false,
+                uint32_t net_insert_slots = 0) noexcept;
     ~JackBackend() override;
 
     bool run(graph::MixerEngine& engine,
@@ -49,6 +50,8 @@ private:
     static int process_cb(jack_nframes_t nframes, void* arg) noexcept;
     static int xrun_cb(void* arg) noexcept;
     static void shutdown_cb(void* arg) noexcept;
+    static void port_connect_cb(jack_port_id_t a, jack_port_id_t b, int connect, void* arg) noexcept;
+    void refresh_net_insert_conn_masks() noexcept;
 
     std::string server_name_;
     uint32_t duration_sec_{60};
@@ -56,6 +59,7 @@ private:
     int cb_core_target_{2};
     int io_core_target_{0};
     bool auto_connect_{false};
+    uint32_t net_insert_slots_{0};
 
     jack_client_t* client_{nullptr};
     graph::MixerEngine* engine_{nullptr};
@@ -71,6 +75,11 @@ private:
     jack_port_t* monitor_out_[2]{};
     jack_port_t* aux_out_[16]{};
     jack_port_t* matrix_out_[16]{};
+    jack_port_t* net_ins_send_[ProcessBuffers::kMaxNetInserts][2]{};
+    jack_port_t* net_ins_ret_pri_[ProcessBuffers::kMaxNetInserts][2]{};
+    jack_port_t* net_ins_ret_stb_[ProcessBuffers::kMaxNetInserts][2]{};
+    std::atomic<uint32_t> net_ins_pri_conn_mask_{0};
+    std::atomic<uint32_t> net_ins_stb_conn_mask_{0};
 
     alignas(64) std::atomic<uint64_t> blocks_{0};
     alignas(64) std::atomic<uint64_t> xruns_{0};

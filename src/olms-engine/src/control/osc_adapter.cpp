@@ -757,6 +757,23 @@ void OscAdapter::handle_message(const char* path,
         }
         return;
     }
+    if (std::strcmp(path, "/olms/net_insert/enable") == 0 && argc >= 2) {
+        const int slot = arg_as_int(types, argv, 0);
+        const bool en = (arg_as_int(types, argv, 1) != 0);
+        if (slot >= 0 && slot < static_cast<int>(graph::MixerEngine::kNumFx)) {
+            engine_.set_net_insert_enabled(static_cast<uint32_t>(slot), en);
+        }
+        return;
+    }
+    if (std::strcmp(path, "/olms/net_insert/health") == 0 && argc >= 3) {
+        const int slot = arg_as_int(types, argv, 0);
+        const bool pri_ok = (arg_as_int(types, argv, 1) != 0);
+        const bool stb_ok = (arg_as_int(types, argv, 2) != 0);
+        if (slot >= 0 && slot < static_cast<int>(graph::MixerEngine::kNumFx)) {
+            engine_.set_net_insert_health(static_cast<uint32_t>(slot), pri_ok, stb_ok);
+        }
+        return;
+    }
     if (std::strcmp(path, "/strip/plugin/activate") == 0 ||
         std::strcmp(path, "/strip/plugin/deactivate") == 0) {
         return;

@@ -166,6 +166,24 @@ while not stop_flag:
     elif rec_free is not None and rec_free <= disk_warn:
         status = "warn"
 
+    aoip_nodes = None
+    nodes_path = Path("/run/olms/nodes.json")
+    if nodes_path.is_file():
+        try:
+            nd = json.loads(nodes_path.read_text(encoding="utf-8"))
+            age = time.time() - float(nd.get("updated_at", 0.0))
+            if age < 5.0:
+                peers = nd.get("nodes", [])
+                online = sum(1 for n in peers if n.get("state") == "online")
+                aoip_nodes = {
+                    "count": len(peers),
+                    "online": online,
+                    "age_sec": round(max(0.0, age), 1),
+                    "nodes": peers,
+                }
+        except Exception:
+            aoip_nodes = None
+
     payload = {
         "cpu_temp_c": cpu_temp,
         "thermal_throttle": throttle,
@@ -176,6 +194,7 @@ while not stop_flag:
         "rec_free_pct": rec_free,
         "ac_online": ac_online,
         "smart_ok": smart_ok,
+        "aoip_nodes": aoip_nodes,
         "updated_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
     }
 

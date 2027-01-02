@@ -88,6 +88,10 @@ Networking (AoIP / DSP Farm):
   net-setup [args]        Configure NIC roles, EEE/FC off, IPv4LL, DHCP & --emergency-direct
   net-check [args]        Run 6-check Network Doctor (/run/olms/network.json GREEN/YELLOW/RED)
   net-guide [args]        Generate offline checklists, OpenWrt UCI & switch reference cards
+  dsp-node                Start headless USB-less DSP Farm node (--dsp-node, zero Ardour)
+  slave                   Start local-audio stagebox Slave (zita-njbridge + Mix-Minus)
+  aoip <action>           Control Core 0 AoIP auto-patcher (start|stop|status)
+  nodes [--json]          Show 1 Hz AoIP DSP Farm & stagebox node telemetry
 
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
@@ -256,7 +260,7 @@ cmd_virtual() {
 cmd_idle() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-controllers.service olms-control-hub.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-dsp-node.target olms-dsp-node.service olms-aoip-bridge.service olms-controllers.service olms-control-hub.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     run_ctl restart olms-webui.service
     log_info "OLMS audio engine stopped (idle). Web UI active at $(olms_get_webui_url idle)."
@@ -265,7 +269,7 @@ cmd_idle() {
 cmd_stop() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-prod.target olms-player.service olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-dsp-node.target olms-prod.target olms-dsp-node.service olms-aoip-bridge.service olms-player.service olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     log_info "OLMS stopped cleanly (all services including Web UI)."
 }
@@ -466,7 +470,73 @@ EOF_EC
     esac
 }
 
+cmd_dsp_node() {
+    olms_load_network_conf
+    if [[ "${OLMS_NET_AOIP_ACTIVE}" != "1" ]]; then
+        log_err "AoIP is disabled in ${OLMS_NETWORK_CONF}. Run: olms net-setup --topology B --role dsp-node --audio-nic <nic> --aoip on --apply"
+        exit 1
+    fi
+    run_ctl stop olms-prod.target olms-webui.service olms-player.service olms-media-gateway.service olms-engine.service olms-ardour.service "olms-jack@alsa.service" "olms-jack@dummy.service" "olms-jack@aloop.service" || true
+    olms_update_status mode=dsp-node engine=dsp-node phase=03 ready=false message="Starting headless DSP Farm node..."
+    run_ctl start olms-dsp-node.target
+    log_info "OLMS --dsp-node active (zero Ardour, zero USB). Check telemetry: olms nodes"
+}
+
+cmd_slave() {
+    olms_load_network_conf
+    if [[ "${OLMS_NET_AOIP_ACTIVE}" != "1" ]]; then
+        log_err "AoIP is disabled in ${OLMS_NETWORK_CONF}. Run: olms net-setup --topology B --role slave-stagebox --audio-nic <nic> --aoip on --local-channels 1-8 --apply"
+        exit 1
+    fi
+    run_ctl stop olms-dsp-node.target olms-dsp-node.service "olms-jack@net.service" || true
+    ensure_prod_target_mode prod "$(olms_get_webui_port)"
+    run_ctl start olms-aoip-bridge.service
+    log_info "OLMS stagebox Slave active (zita-njbridge, independent local IEM clock)."
+}
+
+cmd_aoip() {
+    local action="${1:-status}"
+    case "${action}" in
+        start|stop|restart) run_ctl "${action}" olms-aoip-bridge.service ;;
+        status) systemctl status olms-aoip-bridge.service --no-pager || true ;;
+        *) log_err "Usage: olms aoip {start|stop|restart|status}"; exit 1 ;;
+    esac
+}
+
+cmd_nodes() {
+    if [[ ! -f "${OLMS_NODES_FILE}" ]]; then
+        echo "No AoIP node telemetry yet (${OLMS_NODES_FILE}). Start AoIP with: olms aoip start"
+        return 0
+    fi
+    if [[ "${1:-}" == "--json" ]]; then
+        cat "${OLMS_NODES_FILE}"
+        return 0
+    fi
+    python3 - "${OLMS_NODES_FILE}" <<'EOF_ND'
+import json, sys
+from pathlib import Path
+d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(f"OLMS AoIP Farm (self={d.get('self_node_id')}, role={d.get('self_role')})")
+print(f"{'NODE':<18} {'ROLE':<15} {'TRANSPORT':<14} {'IP':<16} {'STATE':<10} {'CPU%':>5} {'XRUN':>5} {'LAT(ms/m)':>14} {'ASRC':>10}")
+for n in d.get("nodes", []):
+    lat = f"{n.get('est_latency_ms', 0):.2f}ms/{n.get('est_air_meters', 0):.2f}m"
+    asrc = f"{n['asrc_ratio']:.6f}" if n.get("asrc_ratio") is not None else "-"
+    print(f"{n.get('node_id','?'):<18} {n.get('role','?'):<15} {n.get('transport','?'):<14} {n.get('ip',''):<16} {n.get('state','?'):<10} {n.get('cpu_pct',0):>5.1f} {n.get('xruns',0):>5} {lat:>14} {asrc:>10}")
+    mm = n.get("mix_minus_excluded")
+    if isinstance(mm, list) and mm:
+        print(f"   -> Mix-Minus excluded local ch: {mm}")
+    elif isinstance(mm, dict) and mm:
+        for peer, chs in mm.items():
+            if chs:
+                print(f"   -> Mix-Minus ({peer}) excluded local ch: {chs}")
+EOF_ND
+}
+
 case "${1:-}" in
+    dsp-node|--dsp-node) shift; cmd_dsp_node "$@" ;;
+    slave)        shift; cmd_slave "$@" ;;
+    aoip)         shift; cmd_aoip "$@" ;;
+    nodes)        shift; cmd_nodes "$@" ;;
     engine)       shift; cmd_engine "$@" ;;
     prod)         shift; cmd_prod "$@" ;;
     local)        shift; cmd_local "$@" ;;
