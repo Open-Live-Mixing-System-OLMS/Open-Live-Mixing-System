@@ -84,6 +84,40 @@ def _pin_affinity(cpus: Optional[Set[int]]) -> None:
         pass
 
 
+def _tune_zita_threads(pid: int, rt_cpus: Set[int], io_cpus: Optional[Set[int]] = None, net_prio: int = 65) -> Optional[Set[int]]:
+    """Keep zita JACK callback RT threads on rt_cpus (FF 75) while isolating
+    UDP net threads (demoted from FF 80 -> net_prio) and TS threads onto io_cpus ({0})."""
+    if io_cpus is None:
+        io_cpus = {0}
+    task_dir = Path(f"/proc/{pid}/task")
+    if not task_dir.is_dir():
+        return None
+    try:
+        tids = {int(e.name) for e in task_dir.iterdir() if e.name.isdigit()}
+    except OSError:
+        return None
+    has_sched = hasattr(os, "sched_getscheduler") and hasattr(os, "sched_setscheduler") and hasattr(os, "sched_param")
+    for tid in tids:
+        try:
+            if not has_sched:
+                continue
+            pol = os.sched_getscheduler(tid)
+            prio = os.sched_getparam(tid).sched_priority
+            if pol == os.SCHED_FIFO:
+                if prio > 75:
+                    os.sched_setscheduler(tid, os.SCHED_FIFO, os.sched_param(net_prio))
+                    os.sched_setaffinity(tid, io_cpus)
+                elif 68 <= prio <= 75:
+                    os.sched_setaffinity(tid, rt_cpus)
+                else:
+                    os.sched_setaffinity(tid, io_cpus)
+            else:
+                os.sched_setaffinity(tid, io_cpus)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+    return tids
+
+
 def _handle_sig(_sig, _frame):
     global g_stop
     g_stop = True
@@ -418,15 +452,37 @@ class ManagedProc:
         self.last_start = 0.0
         self.asrc_ratio: Optional[float] = None
         self.recent_lines: collections.deque = collections.deque(maxlen=20)
+        self._tuned_tids: Set[int] = set()
+        self._last_tune_ts = 0.0
+
+    def _maybe_tune_threads(self, force: bool = False) -> None:
+        if self.proc is None or not self.key.startswith("zita_") or not self.cpu_affinity:
+            return
+        now = time.monotonic()
+        if not force and (now - self.last_start) >= 4.0 and (now - self._last_tune_ts) < 1.0:
+            return
+        task_dir = Path(f"/proc/{self.proc.pid}/task")
+        try:
+            cur_tids = {int(e.name) for e in task_dir.iterdir() if e.name.isdigit()}
+        except OSError:
+            return
+        if force or cur_tids != self._tuned_tids or (now - self.last_start) < 4.0:
+            res = _tune_zita_threads(self.proc.pid, self.cpu_affinity, {0}, net_prio=65)
+            if res is not None:
+                self._tuned_tids = res
+                self._last_tune_ts = now
 
     def ensure_running(self) -> bool:
         if self.proc is not None and self.proc.poll() is None:
             self._drain_output()
+            self._maybe_tune_threads()
             return True
         now = time.monotonic()
         if now - self.last_start < 1.5:
             return False
         self.last_start = now
+        self._tuned_tids = set()
+        self._last_tune_ts = 0.0
         try:
             aff = self.cpu_affinity
             preexec = (lambda: _pin_affinity(aff)) if aff else None
@@ -443,6 +499,7 @@ class ManagedProc:
                 fd = self.proc.stdout.fileno()
                 flags = fcntl.fcntl(fd, fcntl.F_GETFL)
                 fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            self._maybe_tune_threads(force=True)
             return True
         except Exception as exc:
             self.recent_lines.append(f"spawn failed: {exc}")
