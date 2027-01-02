@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "dsp/insert_point.hpp"
+
 namespace olms::matrix {
 
 // Canonical 48ch/48bus source index layout (151 sources):
@@ -62,13 +64,15 @@ constexpr uint32_t kDstMainR        = 81;
 constexpr uint32_t kNumDst          = 82;
 } // namespace layout
 
-// Output-pull sparse ramped summing matrix powered by Google Highway runtime SIMD dispatch.
+// Output-pull sparse ramped summing matrix powered by Google Highway runtime SIMD dispatch
+// with internal float64 AVX2 FMA bus accumulation and zero-cost INS-SUM-01/02 hooks.
 // Entries are stored in CSR order grouped by destination buffer (zero write contention
 // across worker threads). Structural isolation invariants (TalkBack/Media/Aux/Matrix)
 // are enforced strictly inside is_route_allowed() and init().
 class SparseMatrix {
 public:
     static constexpr uint32_t kDefaultRampSamples = 240; // 5 ms @ 48 kHz
+    static constexpr uint32_t kMaxBlock = 256;
     static constexpr uint32_t kInvalidIndex = 0xFFFFFFFFu;
 
     struct SendSpec {
@@ -88,13 +92,22 @@ public:
     void init(uint32_t num_dst, const std::vector<SendSpec>& specs,
               bool enforce_isolation = true) noexcept;
 
-    // Pulls active sends into destination buffers [dst_begin, dst_end).
+    // Pulls active sends into destination buffers [dst_begin, dst_end) using float64 accumulation.
     // Strictly zero-allocation RT path.
     void pull_range(const float* const* src_ptrs,
                     float* const* dst_ptrs,
                     uint32_t dst_begin,
                     uint32_t dst_end,
                     uint32_t nframes) noexcept;
+
+    // Zero-cost coded summing boundary hooks (INS-SUM-01 per source, INS-SUM-02 per destination bus).
+    // Non-const direct accessors conservatively mark the active flag; prefer set_sum_*_slot().
+    dsp::SumEncSlot& sum_enc_slot(uint32_t src_idx) noexcept { has_any_sum_enc_ = true; return sum_enc_[src_idx]; }
+    const dsp::SumEncSlot& sum_enc_slot(uint32_t src_idx) const noexcept { return sum_enc_[src_idx]; }
+    dsp::SumDecSlot& sum_dec_slot(uint32_t dst_idx) noexcept { has_any_sum_dec_ = true; return sum_dec_[dst_idx]; }
+    const dsp::SumDecSlot& sum_dec_slot(uint32_t dst_idx) const noexcept { return sum_dec_[dst_idx]; }
+    void set_sum_enc_slot(uint32_t src_idx, dsp::SumEncFn fn, void* ctx) noexcept;
+    void set_sum_dec_slot(uint32_t dst_idx, dsp::SumDecFn fn, void* ctx) noexcept;
 
     // Arms a click-free linear gain ramp for a single CSR send index (RT-safe).
     void set_send_target(size_t send_idx, float target_gain, uint32_t ramp_samples) noexcept;
@@ -132,6 +145,12 @@ private:
     std::vector<float> target_gain_;
     std::vector<float> ramp_step_;
     std::vector<uint32_t> ramp_remaining_;
+
+    // Coded summing boundary insert slots (empty = zero cost)
+    std::vector<dsp::SumEncSlot> sum_enc_;
+    std::vector<dsp::SumDecSlot> sum_dec_;
+    bool has_any_sum_enc_{false};
+    bool has_any_sum_dec_{false};
 };
 
 } // namespace olms::matrix

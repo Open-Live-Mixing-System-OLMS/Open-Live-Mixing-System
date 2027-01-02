@@ -16,6 +16,7 @@
 
 #include "dsp/channel_strip.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -27,6 +28,16 @@ namespace {
 
 constexpr float kHalfPi = 1.5707963267948966f;
 
+// 0 = Gate, 1 = EQ (8-band TPT SVF f64), 2 = Compressor
+constexpr uint8_t kOrderTable[6][3] = {
+    {0, 1, 2}, // GEC
+    {0, 2, 1}, // GCE
+    {1, 0, 2}, // EGC
+    {1, 2, 0}, // ECG
+    {2, 0, 1}, // CGE
+    {2, 1, 0}, // CEG
+};
+
 inline float clamp_pan(float p) noexcept {
     if (p < -1.0f) return -1.0f;
     if (p > 1.0f) return 1.0f;
@@ -36,14 +47,34 @@ inline float clamp_pan(float p) noexcept {
 } // namespace
 
 void ChannelStrip::update_pan_gains() noexcept {
-    // Equal-power (-3 dB center) pan law
-    const float angle = (pan_cur_ + 1.0f) * 0.5f * kHalfPi;
-    pan_l_ = std::cos(angle);
-    pan_r_ = std::sin(angle);
+    const float p_norm = (pan_cur_ + 1.0f) * 0.5f;
+    const float theta = p_norm * kHalfPi;
+    switch (pan_law_) {
+        case control::PanLaw::Neg3_0dB:
+            pan_l_ = std::cos(theta);
+            pan_r_ = std::sin(theta);
+            break;
+        case control::PanLaw::Neg4_5dB:
+            pan_l_ = std::sqrt(std::max(0.0f, std::cos(theta) * (1.0f - p_norm)));
+            pan_r_ = std::sqrt(std::max(0.0f, std::sin(theta) * p_norm));
+            break;
+        case control::PanLaw::Neg6_0dB:
+            pan_l_ = 1.0f - p_norm;
+            pan_r_ = p_norm;
+            break;
+    }
+}
+
+void ChannelStrip::set_pan_law(control::PanLaw law) noexcept {
+    if (pan_law_ != law) {
+        pan_law_ = law;
+        update_pan_gains();
+    }
 }
 
 bool ChannelStrip::init(double sample_rate) noexcept {
     const size_t sr = static_cast<size_t>(sample_rate);
+    order_half_samples_ = static_cast<uint32_t>(std::max(60.0, sample_rate * 0.0025));
 
     // 1. Gate: live vocal/instrument gate with hysteresis & hold
     gate_.set_sample_rate(sr);
@@ -58,29 +89,29 @@ bool ChannelStrip::init(double sample_rate) noexcept {
     gate_.set_release(120.0f);
     gate_.update_settings();
 
-    // 2. 8-band IIR Equalizer (strictly 0-sample algorithmic latency)
-    if (!eq_.init(kEqBands, 0, nullptr)) {
-        return false;
-    }
-    eq_.set_sample_rate(sr);
-    eq_.set_mode(lsp::dspu::EQM_IIR);
-    eq_.set_smooth(false);
+    // 2. Fixed dedicated HPF/LPF (Cytomic TPT SVF float64, strictly 0-sample latency)
+    hpf_lpf_.init(sample_rate);
+    cur_hpf_lpf_ = control::HpfLpfConfig{};
+    hpf_lpf_.set_hpf(cur_hpf_lpf_.hpf_enabled, cur_hpf_lpf_.hpf_freq, cur_hpf_lpf_.hpf_slope, 0);
+    hpf_lpf_.set_lpf(cur_hpf_lpf_.lpf_enabled, cur_hpf_lpf_.lpf_freq, cur_hpf_lpf_.lpf_slope, 0);
 
+    // 3. 8-band Cytomic TPT SVF float64 Parametric EQ (strictly 0-sample latency)
+    eq_.init(sample_rate);
     const EqBandParams bands[kEqBands] = {
-        {lsp::dspu::FLT_BT_BWC_HIPASS,  2, 80.0f,    0.0f,  0.707f, true},
-        {lsp::dspu::FLT_MT_RLC_LOSHELF, 1, 120.0f,   0.5f,  0.707f, true},
-        {lsp::dspu::FLT_MT_RLC_BELL,    1, 280.0f,  -1.5f,  1.2f,   true},
-        {lsp::dspu::FLT_MT_RLC_BELL,    1, 800.0f,   0.0f,  1.0f,   true},
-        {lsp::dspu::FLT_MT_RLC_BELL,    1, 2500.0f,  1.2f,  1.1f,   true},
-        {lsp::dspu::FLT_MT_RLC_BELL,    1, 5000.0f,  0.8f,  1.0f,   true},
-        {lsp::dspu::FLT_MT_RLC_HISHELF, 1, 10000.0f, 1.0f,  0.707f, true},
-        {lsp::dspu::FLT_BT_BWC_LOPASS,  2, 18000.0f, 0.0f,  0.707f, true},
+        {SvfMode::LowShelf,  1, 90.0f,    0.0f,  0.707f, true},
+        {SvfMode::Bell,      1, 180.0f,   0.5f,  1.0f,   true},
+        {SvfMode::Bell,      1, 280.0f,  -1.5f,  1.2f,   true},
+        {SvfMode::Bell,      1, 800.0f,   0.0f,  1.0f,   true},
+        {SvfMode::Bell,      1, 2500.0f,  1.2f,  1.1f,   true},
+        {SvfMode::Bell,      1, 5000.0f,  0.8f,  1.0f,   true},
+        {SvfMode::HighShelf, 1, 10000.0f, 1.0f,  0.707f, true},
+        {SvfMode::Bell,      1, 14000.0f, 0.0f,  1.0f,   true},
     };
     for (uint32_t i = 0; i < kEqBands; ++i) {
-        set_eq_band(i, bands[i]);
+        set_eq_band(i, bands[i], 0);
     }
 
-    // 3. Compressor: downward 3:1 with soft knee (strictly 0-sample latency)
+    // 4. Compressor: downward 3:1 with soft knee (strictly 0-sample latency)
     comp_.set_sample_rate(sr);
     comp_.set_mode(lsp::dspu::CM_DOWNWARD);
     comp_.set_threshold(
@@ -94,6 +125,17 @@ bool ChannelStrip::init(double sample_rate) noexcept {
     comp_.set_hold(0.0f);
     comp_.update_settings();
 
+    for (uint32_t i = 0; i < kNumInserts; ++i) {
+        ins_ch_[i].clear();
+    }
+
+    active_order_ = control::StripOrder::GEC;
+    target_order_ = control::StripOrder::GEC;
+    order_phase_ = OrderSwapPhase::Idle;
+    order_env_ = 1.0f;
+    order_step_ = 0.0f;
+    order_rem_ = 0;
+
     trim_ramp_ = {1.0f, 1.0f, 0.0f, 0};
     fader_ramp_ = {1.0f, 1.0f, 0.0f, 0};
     pan_ramp_ = {0.0f, 0.0f, 0.0f, 0};
@@ -102,6 +144,7 @@ bool ChannelStrip::init(double sample_rate) noexcept {
     fader_tgt_ = 1.0f;
     last_unmuted_gain_ = 1.0f;
     pan_cur_ = 0.0f;
+    pan_law_ = control::PanLaw::Neg4_5dB;
     update_pan_gains();
     polarity_ = 1.0f;
     muted_ = false;
@@ -114,31 +157,42 @@ bool ChannelStrip::init(double sample_rate) noexcept {
     comp_gr_ = 1.0f;
 
     std::memset(scratch_a_, 0, sizeof(scratch_a_));
-    std::memset(scratch_b_, 0, sizeof(scratch_b_));
     std::memset(gr_buf_, 0, sizeof(gr_buf_));
     std::memset(env_buf_, 0, sizeof(env_buf_));
     std::memset(sc_buf_, 0, sizeof(sc_buf_));
-    return eq_.get_latency() == 0;
+    return true;
 }
 
 void ChannelStrip::destroy() noexcept {
-    eq_.destroy();
     gate_.destroy();
     comp_.destroy();
 }
 
-void ChannelStrip::set_eq_band(uint32_t band, const EqBandParams& params) noexcept {
+void ChannelStrip::set_eq_band(uint32_t band,
+                               const EqBandParams& params,
+                               uint32_t smooth_samples) noexcept {
     if (band >= kEqBands) {
         return;
     }
-    lsp::dspu::filter_params_t fp{};
-    fp.nType = params.enabled ? params.type : lsp::dspu::FLT_NONE;
-    fp.nSlope = params.slope;
-    fp.fFreq = params.freq;
-    fp.fFreq2 = params.freq;
-    fp.fGain = lsp::dspu::db_to_gain(params.gain_db);
-    fp.fQuality = params.q;
-    eq_.set_params(band, &fp);
+    eq_.set_band(band, params, smooth_samples);
+}
+
+void ChannelStrip::set_hpf_lpf(const control::HpfLpfConfig& cfg,
+                               uint32_t smooth_samples) noexcept {
+    if (cfg == cur_hpf_lpf_) {
+        return;
+    }
+    if (cfg.hpf_enabled != cur_hpf_lpf_.hpf_enabled ||
+        cfg.hpf_freq != cur_hpf_lpf_.hpf_freq ||
+        cfg.hpf_slope != cur_hpf_lpf_.hpf_slope) {
+        hpf_lpf_.set_hpf(cfg.hpf_enabled, cfg.hpf_freq, cfg.hpf_slope, smooth_samples);
+    }
+    if (cfg.lpf_enabled != cur_hpf_lpf_.lpf_enabled ||
+        cfg.lpf_freq != cur_hpf_lpf_.lpf_freq ||
+        cfg.lpf_slope != cur_hpf_lpf_.lpf_slope) {
+        hpf_lpf_.set_lpf(cfg.lpf_enabled, cfg.lpf_freq, cfg.lpf_slope, smooth_samples);
+    }
+    cur_hpf_lpf_ = cfg;
 }
 
 void ChannelStrip::set_gate(float open_db, float close_db, float reduction_db,
@@ -162,6 +216,86 @@ void ChannelStrip::set_comp(float thresh_db, float knee_db, float ratio,
     comp_.update_settings();
 }
 
+void ChannelStrip::set_order(control::StripOrder order) noexcept {
+    const uint8_t idx = static_cast<uint8_t>(order);
+    if (idx > 5) return;
+
+    if (order == active_order_) {
+        target_order_ = order;
+        if (order_phase_ == OrderSwapPhase::FadeOut) {
+            // Smoothly fade back in on current active order
+            order_phase_ = OrderSwapPhase::FadeIn;
+            order_rem_ = order_half_samples_;
+            order_step_ = (1.0f - order_env_) / static_cast<float>(order_rem_);
+        }
+        return;
+    }
+
+    if (order == target_order_ && order_phase_ != OrderSwapPhase::Idle) {
+        return;
+    }
+
+    target_order_ = order;
+    if (order_phase_ == OrderSwapPhase::Idle || order_phase_ == OrderSwapPhase::FadeIn) {
+        order_phase_ = OrderSwapPhase::FadeOut;
+        order_rem_ = order_half_samples_;
+        order_step_ = -order_env_ / static_cast<float>(order_rem_);
+    }
+}
+
+void ChannelStrip::apply_order_swap_env(float* buf_l, float* buf_r, uint32_t nframes) noexcept {
+    if (__builtin_expect(order_phase_ == OrderSwapPhase::Idle, 1)) {
+        return;
+    }
+
+    float g = order_env_;
+    float step = order_step_;
+    uint32_t rem = order_rem_;
+
+    if (order_phase_ == OrderSwapPhase::FadeOut) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            if (rem > 0) {
+                g += step;
+                --rem;
+                if (rem == 0) g = 0.0f;
+            }
+            buf_l[i] *= g;
+            if (buf_r) buf_r[i] *= g;
+        }
+        if (rem == 0) {
+            active_order_ = target_order_;
+            order_phase_ = OrderSwapPhase::FadeIn;
+            order_env_ = 0.0f;
+            order_rem_ = order_half_samples_;
+            order_step_ = 1.0f / static_cast<float>(order_half_samples_);
+        } else {
+            order_env_ = g;
+            order_rem_ = rem;
+        }
+        return;
+    }
+
+    // OrderSwapPhase::FadeIn
+    for (uint32_t i = 0; i < nframes; ++i) {
+        if (rem > 0) {
+            g += step;
+            --rem;
+            if (rem == 0) g = 1.0f;
+        }
+        buf_l[i] *= g;
+        if (buf_r) buf_r[i] *= g;
+    }
+    if (rem == 0) {
+        order_phase_ = OrderSwapPhase::Idle;
+        order_env_ = 1.0f;
+        order_step_ = 0.0f;
+        order_rem_ = 0;
+    } else {
+        order_env_ = g;
+        order_rem_ = rem;
+    }
+}
+
 void ChannelStrip::set_gain(float linear_gain, uint32_t ramp_samples) noexcept {
     last_unmuted_gain_ = linear_gain;
     if (!muted_) {
@@ -183,6 +317,10 @@ void ChannelStrip::set_mute(bool muted, uint32_t ramp_samples) noexcept {
 
 void ChannelStrip::set_pan(float pan, uint32_t ramp_samples) noexcept {
     pan_ramp_.set(clamp_pan(pan), ramp_samples);
+    if (ramp_samples == 0) {
+        pan_cur_ = pan_ramp_.cur;
+        update_pan_gains();
+    }
 }
 
 void ChannelStrip::apply_targets(float trim_linear,
@@ -191,19 +329,27 @@ void ChannelStrip::apply_targets(float trim_linear,
                                  float pan,
                                  bool solo_pfl,
                                  bool solo_afl,
+                                 control::StripOrder order,
+                                 const control::HpfLpfConfig& hpf_lpf,
+                                 control::PanLaw pan_law,
                                  uint32_t ramp_samples) noexcept {
     trim_ramp_.set(trim_linear, ramp_samples);
     polarity_ = polarity_invert ? -1.0f : 1.0f;
     fader_tgt_ = effective_post_gain;
     fader_ramp_.set(effective_post_gain, ramp_samples);
     muted_ = (effective_post_gain == 0.0f);
+    pan_law_ = pan_law;
     pan_ramp_.set(clamp_pan(pan), ramp_samples);
+    if (ramp_samples == 0) pan_cur_ = pan_ramp_.cur;
+    update_pan_gains();
     solo_pfl_ = solo_pfl;
     solo_afl_ = solo_afl;
+    set_order(order);
+    set_hpf_lpf(hpf_lpf, ramp_samples);
 }
 
 void ChannelStrip::process(const float* in, float* out, uint32_t nframes) noexcept {
-    process_pre_post(in, scratch_b_, out, nframes);
+    process_pre_post(in, sc_buf_, out, nframes);
 }
 
 void ChannelStrip::process_pre_post(const float* in,
@@ -214,51 +360,88 @@ void ChannelStrip::process_pre_post(const float* in,
         return;
     }
 
-    // 1. Input trim + polarity invert (smoothed)
+    // 1. INS-CH-01 (Post-VSC / Pre-Trim) — zero cost when empty
+    const float* src_in = in;
+    if (ins_ch_[0].is_active()) {
+        std::memcpy(scratch_a_, in, sizeof(float) * nframes);
+        ins_ch_[0].invoke(scratch_a_, nframes);
+        src_in = scratch_a_;
+    }
+
+    // 2. Input trim + polarity invert (smoothed)
     const float pol = polarity_;
     if (trim_ramp_.rem == 0) {
         const float tg = trim_ramp_.cur * pol;
         for (uint32_t i = 0; i < nframes; ++i) {
-            scratch_a_[i] = in[i] * tg;
+            scratch_a_[i] = src_in[i] * tg;
         }
         trim_cur_ = trim_ramp_.cur;
     } else {
         for (uint32_t i = 0; i < nframes; ++i) {
             const float tr = trim_ramp_.next();
-            scratch_a_[i] = in[i] * tr * pol;
+            scratch_a_[i] = src_in[i] * tr * pol;
         }
         trim_cur_ = trim_ramp_.cur;
     }
 
-    // 2. Gate (returns VCA gain curve in gr_buf_; apply multiplicatively)
-    gate_.process(gr_buf_, env_buf_, scratch_a_, nframes);
-    float min_gate_gr = 1.0f;
-    for (uint32_t i = 0; i < nframes; ++i) {
-        const float gr = gr_buf_[i];
-        scratch_a_[i] *= gr;
-        if (gr < min_gate_gr) min_gate_gr = gr;
+    // 3. Fixed dedicated HPF/LPF (Cytomic TPT SVF float64)
+    hpf_lpf_.process_in_place(scratch_a_, nframes);
+
+    // 4. INS-CH-02 (Post-HPF/LPF, Pre-DSP Slot 1)
+    ins_ch_[1].invoke(scratch_a_, nframes);
+
+    // 5. Dynamic 3-slot loop over 6 permutations of {Gate, EQ, Comp}
+    const uint8_t* ord = kOrderTable[static_cast<uint8_t>(active_order_)];
+    for (uint32_t s = 0; s < 3; ++s) {
+        switch (ord[s]) {
+            case 0: { // Gate
+                gate_.process(gr_buf_, env_buf_, scratch_a_, nframes);
+                float min_gate_gr = 1.0f;
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    const float gr = gr_buf_[i];
+                    scratch_a_[i] *= gr;
+                    if (gr < min_gate_gr) min_gate_gr = gr;
+                }
+                gate_gr_ = min_gate_gr;
+                break;
+            }
+            case 1: { // 8-band Cytomic TPT SVF float64 EQ
+                eq_.process_in_place(scratch_a_, nframes);
+                break;
+            }
+            case 2: { // Compressor
+                comp_.process(gr_buf_, env_buf_, scratch_a_, nframes);
+                float min_comp_gr = 1.0f;
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    const float gr = gr_buf_[i];
+                    scratch_a_[i] *= gr;
+                    if (gr < min_comp_gr) min_comp_gr = gr;
+                }
+                comp_gr_ = min_comp_gr;
+                break;
+            }
+        }
+        if (s == 0) ins_ch_[2].invoke(scratch_a_, nframes); // INS-CH-03 (MID_12)
+        if (s == 1) ins_ch_[3].invoke(scratch_a_, nframes); // INS-CH-04 (MID_23)
     }
-    gate_gr_ = min_gate_gr;
 
-    // 3. 8-band IIR Equalizer (0-sample algorithmic latency)
-    eq_.process(scratch_b_, scratch_a_, nframes);
+    // 6. Click-free 5 ms live SHOW MODE order-swap envelope (zero cost when Idle)
+    apply_order_swap_env(scratch_a_, nullptr, nframes);
 
-    // 4. Compressor (returns VCA gain curve in gr_buf_; apply multiplicatively -> pre-fader tap)
-    comp_.process(gr_buf_, env_buf_, scratch_b_, nframes);
-    float min_comp_gr = 1.0f;
+    // 7. INS-CH-05 (Post-DSP Slot 3, Pre-Fader)
+    ins_ch_[4].invoke(scratch_a_, nframes);
+
+    // 8. Pre-fader tap + metering
     float pre_pk = 0.0f;
     for (uint32_t i = 0; i < nframes; ++i) {
-        const float gr = gr_buf_[i];
-        const float s = scratch_b_[i] * gr;
+        const float s = scratch_a_[i];
         out_pre[i] = s;
-        if (gr < min_comp_gr) min_comp_gr = gr;
         const float a = std::fabs(s);
         if (a > pre_pk) pre_pk = a;
     }
-    comp_gr_ = min_comp_gr;
     pre_peak_ = pre_pk;
 
-    // 5. Update pan ramp
+    // 9. Update pan ramp
     if (pan_ramp_.rem > 0) {
         for (uint32_t i = 0; i < nframes; ++i) {
             pan_cur_ = pan_ramp_.next();
@@ -266,35 +449,40 @@ void ChannelStrip::process_pre_post(const float* in,
         update_pan_gains();
     }
 
-    // 6. Post-fader smoothed gain (includes Mute / VCA / Mute Group) + metering
-    float pk = 0.0f;
-    float sum_sq = 0.0f;
+    // 10. Post-fader smoothed gain (includes Mute / VCA / Mute Group)
+    const bool has_post_ins = ins_ch_[5].is_active();
     if (fader_ramp_.rem == 0) {
         const float g = fader_ramp_.cur;
         fader_cur_ = g;
-        if (g == 0.0f) {
+        if (g == 0.0f && !has_post_ins) {
             std::memset(out_post, 0, sizeof(float) * nframes);
             peak_ = 0.0f;
             rms_ = 0.0f;
             return;
         }
         for (uint32_t i = 0; i < nframes; ++i) {
-            const float s = out_pre[i] * g;
-            out_post[i] = s;
-            const float a = std::fabs(s);
-            if (a > pk) pk = a;
-            sum_sq += s * s;
+            out_post[i] = out_pre[i] * g;
         }
     } else {
         for (uint32_t i = 0; i < nframes; ++i) {
-            const float g = fader_ramp_.next();
-            const float s = out_pre[i] * g;
-            out_post[i] = s;
-            const float a = std::fabs(s);
-            if (a > pk) pk = a;
-            sum_sq += s * s;
+            out_post[i] = out_pre[i] * fader_ramp_.next();
         }
         fader_cur_ = fader_ramp_.cur;
+    }
+
+    // 11. INS-CH-06 (Post-Fader, Pre-Matrix Sends)
+    if (has_post_ins) {
+        ins_ch_[5].invoke(out_post, nframes);
+    }
+
+    // 12. Post-fader metering
+    float pk = 0.0f;
+    float sum_sq = 0.0f;
+    for (uint32_t i = 0; i < nframes; ++i) {
+        const float s = out_post[i];
+        const float a = std::fabs(s);
+        if (a > pk) pk = a;
+        sum_sq += s * s;
     }
     peak_ = pk;
     rms_ = std::sqrt(sum_sq / static_cast<float>(nframes));
@@ -313,63 +501,119 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
         return;
     }
 
-    // 1. Trim + polarity on L and R
+    // 1. INS-CH-01 on L and R
+    const float* src_l = in_l;
+    const float* src_r = in_r;
+    if (left.ins_ch_[0].is_active()) {
+        std::memcpy(left.scratch_a_, in_l, sizeof(float) * nframes);
+        left.ins_ch_[0].invoke(left.scratch_a_, nframes);
+        src_l = left.scratch_a_;
+    }
+    if (right.ins_ch_[0].is_active()) {
+        std::memcpy(right.scratch_a_, in_r, sizeof(float) * nframes);
+        right.ins_ch_[0].invoke(right.scratch_a_, nframes);
+        src_r = right.scratch_a_;
+    }
+
+    // 2. Trim + polarity on L and R
     const float pol_l = left.polarity_;
     const float pol_r = right.polarity_;
     for (uint32_t i = 0; i < nframes; ++i) {
-        left.scratch_a_[i] = in_l[i] * left.trim_ramp_.next() * pol_l;
-        right.scratch_a_[i] = in_r[i] * right.trim_ramp_.next() * pol_r;
-        const float al = std::fabs(left.scratch_a_[i]);
-        const float ar = std::fabs(right.scratch_a_[i]);
-        left.sc_buf_[i] = (al > ar) ? al : ar;
+        left.scratch_a_[i] = src_l[i] * left.trim_ramp_.next() * pol_l;
+        right.scratch_a_[i] = src_r[i] * right.trim_ramp_.next() * pol_r;
     }
     left.trim_cur_ = left.trim_ramp_.cur;
     right.trim_cur_ = right.trim_ramp_.cur;
 
-    // 2. Stereo-linked Gate (shared max(|L|, |R|) sidechain detector)
-    left.gate_.process(left.gr_buf_, left.env_buf_, left.sc_buf_, nframes);
-    float min_gate_gr = 1.0f;
-    for (uint32_t i = 0; i < nframes; ++i) {
-        const float gr = left.gr_buf_[i];
-        left.scratch_a_[i] *= gr;
-        right.scratch_a_[i] *= gr;
-        if (gr < min_gate_gr) min_gate_gr = gr;
-    }
-    left.gate_gr_ = min_gate_gr;
-    right.gate_gr_ = min_gate_gr;
+    // 3. Fixed dedicated HPF/LPF (mirrored config)
+    left.hpf_lpf_.process_in_place(left.scratch_a_, nframes);
+    right.hpf_lpf_.process_in_place(right.scratch_a_, nframes);
 
-    // 3. Independent L/R 8-band IIR EQ (mirrored params set off-RT)
-    left.eq_.process(left.scratch_b_, left.scratch_a_, nframes);
-    right.eq_.process(right.scratch_b_, right.scratch_a_, nframes);
+    // 4. INS-CH-02
+    left.ins_ch_[1].invoke(left.scratch_a_, nframes);
+    right.ins_ch_[1].invoke(right.scratch_a_, nframes);
 
-    // 4. Stereo-linked Compressor (shared max(|L|, |R|) sidechain detector)
-    for (uint32_t i = 0; i < nframes; ++i) {
-        const float al = std::fabs(left.scratch_b_[i]);
-        const float ar = std::fabs(right.scratch_b_[i]);
-        left.sc_buf_[i] = (al > ar) ? al : ar;
+    // 5. Dynamic 3-slot loop (lockstep using left active_order_)
+    const uint8_t* ord = kOrderTable[static_cast<uint8_t>(left.active_order_)];
+    for (uint32_t s = 0; s < 3; ++s) {
+        switch (ord[s]) {
+            case 0: { // Stereo-linked Gate
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    const float al = std::fabs(left.scratch_a_[i]);
+                    const float ar = std::fabs(right.scratch_a_[i]);
+                    left.sc_buf_[i] = (al > ar) ? al : ar;
+                }
+                left.gate_.process(left.gr_buf_, left.env_buf_, left.sc_buf_, nframes);
+                float min_gate_gr = 1.0f;
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    const float gr = left.gr_buf_[i];
+                    left.scratch_a_[i] *= gr;
+                    right.scratch_a_[i] *= gr;
+                    if (gr < min_gate_gr) min_gate_gr = gr;
+                }
+                left.gate_gr_ = min_gate_gr;
+                right.gate_gr_ = min_gate_gr;
+                break;
+            }
+            case 1: { // Independent L/R 8-band TPT SVF float64 EQ
+                left.eq_.process_in_place(left.scratch_a_, nframes);
+                right.eq_.process_in_place(right.scratch_a_, nframes);
+                break;
+            }
+            case 2: { // Stereo-linked Compressor
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    const float al = std::fabs(left.scratch_a_[i]);
+                    const float ar = std::fabs(right.scratch_a_[i]);
+                    left.sc_buf_[i] = (al > ar) ? al : ar;
+                }
+                left.comp_.process(left.gr_buf_, left.env_buf_, left.sc_buf_, nframes);
+                float min_comp_gr = 1.0f;
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    const float gr = left.gr_buf_[i];
+                    left.scratch_a_[i] *= gr;
+                    right.scratch_a_[i] *= gr;
+                    if (gr < min_comp_gr) min_comp_gr = gr;
+                }
+                left.comp_gr_ = min_comp_gr;
+                right.comp_gr_ = min_comp_gr;
+                break;
+            }
+        }
+        if (s == 0) {
+            left.ins_ch_[2].invoke(left.scratch_a_, nframes);
+            right.ins_ch_[2].invoke(right.scratch_a_, nframes);
+        }
+        if (s == 1) {
+            left.ins_ch_[3].invoke(left.scratch_a_, nframes);
+            right.ins_ch_[3].invoke(right.scratch_a_, nframes);
+        }
     }
-    left.comp_.process(left.gr_buf_, left.env_buf_, left.sc_buf_, nframes);
-    float min_comp_gr = 1.0f;
+
+    // 6. Lockstep order-swap anti-click envelope
+    left.apply_order_swap_env(left.scratch_a_, right.scratch_a_, nframes);
+    right.active_order_ = left.active_order_;
+
+    // 7. INS-CH-05 (Pre-Fader)
+    left.ins_ch_[4].invoke(left.scratch_a_, nframes);
+    right.ins_ch_[4].invoke(right.scratch_a_, nframes);
+
+    // 8. Pre-fader tap + metering
     float pre_pk_l = 0.0f;
     float pre_pk_r = 0.0f;
     for (uint32_t i = 0; i < nframes; ++i) {
-        const float gr = left.gr_buf_[i];
-        const float sl = left.scratch_b_[i] * gr;
-        const float sr = right.scratch_b_[i] * gr;
+        const float sl = left.scratch_a_[i];
+        const float sr = right.scratch_a_[i];
         pre_l[i] = sl;
         pre_r[i] = sr;
-        if (gr < min_comp_gr) min_comp_gr = gr;
         const float al = std::fabs(sl);
         const float ar = std::fabs(sr);
         if (al > pre_pk_l) pre_pk_l = al;
         if (ar > pre_pk_r) pre_pk_r = ar;
     }
-    left.comp_gr_ = min_comp_gr;
-    right.comp_gr_ = min_comp_gr;
     left.pre_peak_ = pre_pk_l;
     right.pre_peak_ = pre_pk_r;
 
-    // 5. Pan ramps
+    // 9. Pan ramps
     if (left.pan_ramp_.rem > 0) {
         for (uint32_t i = 0; i < nframes; ++i) left.pan_cur_ = left.pan_ramp_.next();
         left.update_pan_gains();
@@ -379,19 +623,21 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
         right.update_pan_gains();
     }
 
-    // 6. Post-fader smoothed gain + metering
+    // 10-12. Post-fader gain + INS-CH-06 + metering
     auto apply_post = [&](ChannelStrip& st, const float* pre, float* post) noexcept {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            post[i] = pre[i] * st.fader_ramp_.next();
+        }
+        st.fader_cur_ = st.fader_ramp_.cur;
+        st.ins_ch_[5].invoke(post, nframes);
         float pk = 0.0f;
         float sum_sq = 0.0f;
         for (uint32_t i = 0; i < nframes; ++i) {
-            const float g = st.fader_ramp_.next();
-            const float s = pre[i] * g;
-            post[i] = s;
+            const float s = post[i];
             const float a = std::fabs(s);
             if (a > pk) pk = a;
             sum_sq += s * s;
         }
-        st.fader_cur_ = st.fader_ramp_.cur;
         st.peak_ = pk;
         st.rms_ = std::sqrt(sum_sq / static_cast<float>(nframes));
     };

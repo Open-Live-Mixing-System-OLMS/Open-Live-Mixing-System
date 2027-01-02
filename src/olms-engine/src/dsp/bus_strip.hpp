@@ -19,28 +19,31 @@
 
 #include <cstdint>
 
-#include "dsp/channel_strip.hpp"
-#include <lsp-plug.in/dsp-units/filters/Equalizer.h>
+#include "dsp/insert_point.hpp"
+#include "dsp/tpt_svf.hpp"
 
 namespace olms::dsp {
 
 // Lightweight zero-latency mono or stereo bus strip (Aux, Group, Matrix, Main Mix,
-// Master, TalkBack, Monitor/Solo, Media A/B).
-//   - Optional bypassed-by-default 8-band IIR PEQ (used on Media A/B per ADR-012;
-//     zero Gate/Comp on Media A/B).
+// Master, TalkBack, Monitor/Solo, Media A/B) with zero-cost coded pre/post inserts.
+//   - Optional bypassed-by-default 8-band Cytomic TPT SVF float64 PEQ (Media A/B
+//     per ADR-012; zero Gate/Comp on Media A/B).
 //   - Optional strictly 0-sample-latency brickwall safety limiter (instant attack,
 //     exponential release + hard ceiling clamp).
+//   - On Master (`is_master=true`), `pre_insert_stereo_` executes immediately before
+//     the limiter (INS-MST-01) and `post_insert_stereo_` immediately after (INS-MST-02).
 //   - Inactive buses skip DSP and clear output buffers with zero runtime graph edits.
 class BusStrip {
 public:
     static constexpr uint32_t kMaxBlock = 256;
-    static constexpr uint32_t kEqBands = 8;
+    static constexpr uint32_t kEqBands = TptSvfEq8::kNumBands;
     static constexpr uint32_t kDefaultRampSamples = 240; // 5 ms @ 48 kHz
 
     bool init(double sample_rate,
               bool stereo,
               bool with_eq = false,
-              bool active_default = true) noexcept;
+              bool active_default = true,
+              bool is_master = false) noexcept;
     void destroy() noexcept;
 
     // Mono processing (Aux 1..16, TalkBack). Strictly zero-alloc RT path.
@@ -58,10 +61,23 @@ public:
 
     void set_eq_bypass(bool bypass) noexcept { eq_bypass_ = bypass; }
     bool is_eq_bypassed() const noexcept { return eq_bypass_; }
-    void set_eq_band(uint32_t band, const EqBandParams& params) noexcept;
+    void set_eq_band(uint32_t band,
+                     const EqBandParams& params,
+                     uint32_t smooth_samples = kDefaultRampSamples) noexcept;
 
     void set_limiter(bool enabled, float ceiling_linear = 0.9885531f, float release_ms = 60.0f) noexcept;
-    size_t latency_samples() noexcept { return eq_allocated_ ? (eq_l_.get_latency() + eq_r_.get_latency()) : 0; }
+    static constexpr size_t latency_samples() noexcept { return 0; }
+
+    // Coded zero-cost insert slot accessors
+    MonoInsertSlot& pre_insert_mono() noexcept { return pre_insert_mono_; }
+    const MonoInsertSlot& pre_insert_mono() const noexcept { return pre_insert_mono_; }
+    MonoInsertSlot& post_insert_mono() noexcept { return post_insert_mono_; }
+    const MonoInsertSlot& post_insert_mono() const noexcept { return post_insert_mono_; }
+
+    StereoInsertSlot& pre_insert_stereo() noexcept { return pre_insert_stereo_; }
+    const StereoInsertSlot& pre_insert_stereo() const noexcept { return pre_insert_stereo_; }
+    StereoInsertSlot& post_insert_stereo() noexcept { return post_insert_stereo_; }
+    const StereoInsertSlot& post_insert_stereo() const noexcept { return post_insert_stereo_; }
 
     void apply_targets(float trim_linear,
                        float effective_gain,
@@ -132,6 +148,7 @@ private:
 
     double sample_rate_{48000.0};
     bool stereo_{false};
+    bool is_master_{false};
     bool active_{true};
     bool eq_allocated_{false};
     bool eq_bypass_{true};
@@ -159,8 +176,13 @@ private:
     float rms_l_{0.0f};
     float rms_r_{0.0f};
 
-    lsp::dspu::Equalizer eq_l_;
-    lsp::dspu::Equalizer eq_r_;
+    MonoInsertSlot pre_insert_mono_{};
+    MonoInsertSlot post_insert_mono_{};
+    StereoInsertSlot pre_insert_stereo_{};
+    StereoInsertSlot post_insert_stereo_{};
+
+    TptSvfEq8 eq_l_{};
+    TptSvfEq8 eq_r_{};
 
     alignas(64) float scratch_l_[kMaxBlock]{};
     alignas(64) float scratch_r_[kMaxBlock]{};

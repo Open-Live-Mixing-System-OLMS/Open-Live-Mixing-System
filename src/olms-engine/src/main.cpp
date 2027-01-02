@@ -53,9 +53,10 @@ void print_usage(const char* argv0) {
                  "  --mode <show|config>    Initial structural lock mode (default: show)\n"
                  "  --scene-churn           Commit periodic test scenes during JACK run\n"
                  "  --passthrough-ch0       Pass input ch_01 directly to master_L (RTL test)\n"
+                 "  --cb-core <id>          Pin JACK RT callback to CPU core (default: 2)\n"
                  "  --worker-core <id>      Pin RT worker to CPU core (default: 3)\n"
                  "  --worker-prio <prio>    RT worker SCHED_FIFO priority (default: 70)\n"
-                 "  --io-core <id>          Pin RF64 I/O thread to CPU core (default: 0)\n"
+                 "  --io-core <id>          Pin main/RF64 I/O thread to CPU core (default: 0)\n"
                  "  --no-mlock              Skip mlockall (for unprivileged CI)\n",
                  argv0);
 }
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
     bool passthrough_ch0 = false;
     bool scene_churn = false;
     bool mlock_enabled = true;
+    int cb_core = 2;
     int worker_core = 3;
     int worker_prio = 70;
     int io_core = 0;
@@ -106,6 +108,8 @@ int main(int argc, char** argv) {
             scene_churn = true;
         } else if (std::strcmp(a, "--passthrough-ch0") == 0) {
             passthrough_ch0 = true;
+        } else if (std::strcmp(a, "--cb-core") == 0 && i + 1 < argc) {
+            cb_core = std::atoi(argv[++i]);
         } else if (std::strcmp(a, "--worker-core") == 0 && i + 1 < argc) {
             worker_core = std::atoi(argv[++i]);
         } else if (std::strcmp(a, "--worker-prio") == 0 && i + 1 < argc) {
@@ -133,10 +137,6 @@ int main(int argc, char** argv) {
     cfg.passthrough_ch0 = passthrough_ch0;
     cfg.buses_active_default = true;
     cfg.initial_mode = init_mode;
-
-    if (use_jack && !olms::rt::pin_thread_to_core(io_core)) {
-        std::fprintf(stderr, "WARN: could not pin main thread to core %d\n", io_core);
-    }
 
     olms::graph::MixerEngine engine;
     if (!engine.init(cfg)) {
@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
     olms::backend::BackendStats stats{};
     bool ok = false;
     if (use_jack) {
-        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn);
+        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn, cb_core, io_core);
         ok = jack.run(engine, g_stop, stats);
     } else {
         olms::backend::DummyBackend dummy(cfg.sample_rate, cfg.max_block, num_blocks);
@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
     const char* wk_pol = (wi.policy == SCHED_FIFO) ? "FF" : (wi.policy == SCHED_RR ? "RR" : "TS");
 
     std::fprintf(stdout,
-                 "\n=== OLMS-ENGINE GATE 2 SUMMARY ===\n"
+                 "\n=== OLMS-ENGINE GATE 2.5 SUMMARY ===\n"
                  "mode:                   %s (%s, %s)\n"
                  "threads:                main=cpu%d jack_cb=cpu%d(%s:%d) worker=cpu%d(%s:%d) rf64_io=cpu%d\n"
                  "routing_logical_sends:  %zu\n"

@@ -40,11 +40,16 @@ inline size_t hist_bucket(uint64_t dt_ns) noexcept {
 
 } // namespace
 
-JackBackend::JackBackend(std::string server_name, uint32_t duration_sec,
-                         bool scene_churn) noexcept
+JackBackend::JackBackend(std::string server_name,
+                         uint32_t duration_sec,
+                         bool scene_churn,
+                         int cb_core,
+                         int io_core) noexcept
     : server_name_(std::move(server_name)),
       duration_sec_(duration_sec),
-      scene_churn_(scene_churn) {}
+      scene_churn_(scene_churn),
+      cb_core_target_(cb_core),
+      io_core_target_(io_core) {}
 
 JackBackend::~JackBackend() {
     if (client_) {
@@ -71,6 +76,10 @@ int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
     if (!self->first_rt_init_.load(std::memory_order_relaxed)) {
         rt::enable_ftz_daz();
         rt::prefault_stack_64kb();
+        // Pin JACK RT callback explicitly to Core 2 (so Core 0 handles I/O only)
+        if (self->cb_core_target_ >= 0) {
+            rt::pin_thread_to_core(self->cb_core_target_);
+        }
         self->cb_core_.store(sched_getcpu(), std::memory_order_relaxed);
         int policy = 0;
         sched_param sp{};
@@ -213,6 +222,12 @@ bool JackBackend::run(graph::MixerEngine& engine,
         return false;
     }
 
+    // Pin main() thread to io_core AFTER jack_activate() so libjack's RT thread
+    // never inherits Core 0 affinity.
+    if (io_core_target_ >= 0 && !rt::pin_thread_to_core(io_core_target_)) {
+        std::fprintf(stderr, "WARN: could not pin main thread to core %d\n", io_core_target_);
+    }
+
     // 250 ms warm-up before arming steady-state measurement
     ::usleep(250000);
     blocks_.store(0, std::memory_order_relaxed);
@@ -252,6 +267,7 @@ bool JackBackend::run(graph::MixerEngine& engine,
             sc.active_mute_groups = churn_toggle ? 0x0001u : 0x0000u;
             sc.ch[0].vca_mask = 0x0001u;
             sc.ch[1].mg_mask = 0x0001u;
+            sc.ch[0].order = churn_toggle ? control::StripOrder::CEG : control::StripOrder::GEC;
             sc.ramp_samples = 320;
             engine.commit_scene(true);
             last_churn_ns = now_ns;

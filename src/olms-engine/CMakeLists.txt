@@ -15,7 +15,7 @@
 # Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
 cmake_minimum_required(VERSION 3.22)
-project(olms-engine VERSION 0.2.0 LANGUAGES C CXX)
+project(olms-engine VERSION 0.2.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -179,6 +179,7 @@ target_compile_options(olms_fx_rack PRIVATE -O3 -fPIC -fno-rtti -w)
 add_library(olms_engine_core STATIC
     src/graph/futex_worker.cpp
     src/control/console_state.cpp
+    src/dsp/tpt_svf.cpp
     src/dsp/channel_strip.cpp
     src/dsp/bus_strip.cpp
     src/matrix/sparse_matrix.cpp
@@ -235,3 +236,7 @@ target_link_libraries(test_concurrency PRIVATE olms_engine_core PkgConfig::SNDFI
 add_executable(test_gate2_console tests/test_gate2_console.cpp)
 target_compile_options(test_gate2_console PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(test_gate2_console PRIVATE olms_engine_core PkgConfig::SNDFILE)
+
+add_executable(test_gate25_topology tests/test_gate25_topology.cpp)
+target_compile_options(test_gate25_topology PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_gate25_topology PRIVATE olms_engine_core PkgConfig::SNDFILE)

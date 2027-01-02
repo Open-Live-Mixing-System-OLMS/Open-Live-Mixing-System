@@ -19,30 +19,27 @@
 
 #include <cstdint>
 
+#include "control/console_state.hpp"
+#include "dsp/insert_point.hpp"
+#include "dsp/tpt_svf.hpp"
+
 #include <lsp-plug.in/dsp-units/dynamics/Compressor.h>
 #include <lsp-plug.in/dsp-units/dynamics/Gate.h>
-#include <lsp-plug.in/dsp-units/filters/Equalizer.h>
 
 namespace olms::dsp {
 
-struct EqBandParams {
-    uint32_t type{0};
-    uint32_t slope{1};
-    float freq{1000.0f};
-    float gain_db{0.0f};
-    float q{1.0f};
-    bool enabled{true};
-};
-
-// Zero-latency mono channel strip backed by lsp-dsp-units:
-//   Trim * Polarity -> Gate (hysteresis/hold/range) -> 8-band IIR PEQ -> Compressor
-//   -> Pre-fader tap -> Smoothed Fader * Mute (with VCA/MG folded in) -> Post-fader tap.
-// Supports click-free linear ramping and stereo-linked sidechain dynamics.
+// Zero-latency mono channel strip with reorderable DSP topology & 6 coded inserts:
+//   INS-CH-01 -> Trim*Polarity -> Fixed HPF/LPF (TPT SVF f64) -> INS-CH-02
+//   -> Slot 1 -> INS-CH-03 -> Slot 2 -> INS-CH-04 -> Slot 3 (6 perms of {Gate,EQ,Comp})
+//   -> Order-Swap Anti-Click Envelope -> INS-CH-05 -> Pre-Fader Tap
+//   -> Smoothed Fader (with VCA/MG folded in) -> INS-CH-06 -> Post-Fader Tap.
 class ChannelStrip {
 public:
     static constexpr uint32_t kMaxBlock = 256;
-    static constexpr uint32_t kEqBands = 8;
+    static constexpr uint32_t kEqBands = TptSvfEq8::kNumBands;
+    static constexpr uint32_t kNumInserts = 6;
     static constexpr uint32_t kDefaultRampSamples = 240; // 5 ms @ 48 kHz
+    static constexpr uint32_t kDefaultOrderHalfSamples = 120; // 2.5 ms out + 2.5 ms in = 5 ms
 
     bool init(double sample_rate) noexcept;
     void destroy() noexcept;
@@ -57,7 +54,7 @@ public:
                           uint32_t nframes) noexcept;
 
     // Stereo-linked pair processing: L/R share max(|L|, |R|) sidechain detector
-    // for both Gate and Compressor while keeping independent EQ and fader ramps.
+    // for both Gate and Compressor while keeping independent EQ/HPF/LPF and fader ramps.
     static void process_stereo_linked(ChannelStrip& left,
                                       ChannelStrip& right,
                                       const float* in_l,
@@ -68,14 +65,27 @@ public:
                                       float* post_r,
                                       uint32_t nframes) noexcept;
 
-    size_t latency_samples() noexcept { return eq_.get_latency(); }
+    static constexpr size_t latency_samples() noexcept { return 0; }
 
-    // Off-RT parameter configuration (EQ / Gate / Compressor).
-    void set_eq_band(uint32_t band, const EqBandParams& params) noexcept;
+    // Off-RT / RT-safe parameter configuration (EQ / HPF-LPF / Gate / Compressor).
+    void set_eq_band(uint32_t band,
+                     const EqBandParams& params,
+                     uint32_t smooth_samples = kDefaultRampSamples) noexcept;
+    void set_hpf_lpf(const control::HpfLpfConfig& cfg,
+                     uint32_t smooth_samples = kDefaultRampSamples) noexcept;
     void set_gate(float open_db, float close_db, float reduction_db,
                   float attack_ms, float hold_ms, float release_ms) noexcept;
     void set_comp(float thresh_db, float knee_db, float ratio,
                   float attack_ms, float release_ms, float hold_ms) noexcept;
+
+    // Reorderable {Gate, EQ, Comp} topology (click-free 5 ms live SHOW MODE swap).
+    void set_order(control::StripOrder order) noexcept;
+    control::StripOrder active_order() const noexcept { return active_order_; }
+    control::StripOrder target_order() const noexcept { return target_order_; }
+
+    // Zero-cost coded insert slots (0..5 = INS-CH-01..06).
+    MonoInsertSlot& insert_slot(uint32_t idx) noexcept { return ins_ch_[idx]; }
+    const MonoInsertSlot& insert_slot(uint32_t idx) const noexcept { return ins_ch_[idx]; }
 
     // RT-safe smoothed target updates (click-free linear ramps).
     void set_gain(float linear_gain, uint32_t ramp_samples = kDefaultRampSamples) noexcept;
@@ -83,24 +93,29 @@ public:
     void set_polarity_invert(bool invert) noexcept { polarity_ = invert ? -1.0f : 1.0f; }
     void set_mute(bool muted, uint32_t ramp_samples = kDefaultRampSamples) noexcept;
     void set_pan(float pan, uint32_t ramp_samples = kDefaultRampSamples) noexcept;
+    void set_pan_law(control::PanLaw law) noexcept;
     void set_solo(bool pfl, bool afl) noexcept {
         solo_pfl_ = pfl;
         solo_afl_ = afl;
     }
 
-    // Atomic scene-commit helper applying all strip gain targets synchronously.
+    // Atomic scene-commit helper applying all strip gain & topology targets synchronously.
     void apply_targets(float trim_linear,
                        bool polarity_invert,
                        float effective_post_gain,
                        float pan,
                        bool solo_pfl,
                        bool solo_afl,
+                       control::StripOrder order,
+                       const control::HpfLpfConfig& hpf_lpf,
+                       control::PanLaw pan_law,
                        uint32_t ramp_samples) noexcept;
 
     float current_gain() const noexcept { return fader_cur_; }
     float target_gain() const noexcept { return fader_tgt_; }
     float current_trim() const noexcept { return trim_cur_; }
     float pan() const noexcept { return pan_cur_; }
+    control::PanLaw pan_law() const noexcept { return pan_law_; }
     float pan_l() const noexcept { return pan_l_; }
     float pan_r() const noexcept { return pan_r_; }
     bool is_muted() const noexcept { return muted_; }
@@ -114,6 +129,12 @@ public:
     float comp_gr() const noexcept { return comp_gr_; }
 
 private:
+    enum class OrderSwapPhase : uint8_t {
+        Idle = 0,
+        FadeOut = 1,
+        FadeIn = 2,
+    };
+
     struct RampState {
         float cur{1.0f};
         float tgt{1.0f};
@@ -156,10 +177,23 @@ private:
     };
 
     void update_pan_gains() noexcept;
+    void apply_order_swap_env(float* buf_l, float* buf_r, uint32_t nframes) noexcept;
 
     lsp::dspu::Gate gate_;
-    lsp::dspu::Equalizer eq_;
+    TptSvfHpfLpf hpf_lpf_{};
+    TptSvfEq8 eq_{};
     lsp::dspu::Compressor comp_;
+
+    MonoInsertSlot ins_ch_[kNumInserts]{};
+    control::HpfLpfConfig cur_hpf_lpf_{};
+
+    control::StripOrder active_order_{control::StripOrder::GEC};
+    control::StripOrder target_order_{control::StripOrder::GEC};
+    OrderSwapPhase order_phase_{OrderSwapPhase::Idle};
+    float order_env_{1.0f};
+    float order_step_{0.0f};
+    uint32_t order_rem_{0};
+    uint32_t order_half_samples_{kDefaultOrderHalfSamples};
 
     RampState trim_ramp_{};
     RampState fader_ramp_{};
@@ -169,8 +203,9 @@ private:
     float fader_cur_{1.0f};
     float fader_tgt_{1.0f};
     float pan_cur_{0.0f};
-    float pan_l_{0.70710678f};
-    float pan_r_{0.70710678f};
+    control::PanLaw pan_law_{control::PanLaw::Neg4_5dB};
+    float pan_l_{0.59460356f};
+    float pan_r_{0.59460356f};
     float polarity_{1.0f};
     float last_unmuted_gain_{1.0f};
     bool muted_{false};
@@ -184,7 +219,6 @@ private:
     float comp_gr_{1.0f};
 
     alignas(64) float scratch_a_[kMaxBlock]{};
-    alignas(64) float scratch_b_[kMaxBlock]{};
     alignas(64) float gr_buf_[kMaxBlock]{};
     alignas(64) float env_buf_[kMaxBlock]{};
     alignas(64) float sc_buf_[kMaxBlock]{};

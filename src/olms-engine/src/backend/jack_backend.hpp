@@ -33,8 +33,11 @@ namespace olms::backend {
 // from JACK server name "olms") with JackNoStartServer.
 class JackBackend final : public AudioBackend {
 public:
-    JackBackend(std::string server_name, uint32_t duration_sec,
-                bool scene_churn = false) noexcept;
+    JackBackend(std::string server_name,
+                uint32_t duration_sec,
+                bool scene_churn = false,
+                int cb_core = 2,
+                int io_core = 0) noexcept;
     ~JackBackend() override;
 
     bool run(graph::MixerEngine& engine,
@@ -49,6 +52,8 @@ private:
     std::string server_name_;
     uint32_t duration_sec_{60};
     bool scene_churn_{false};
+    int cb_core_target_{2};
+    int io_core_target_{0};
 
     jack_client_t* client_{nullptr};
     graph::MixerEngine* engine_{nullptr};

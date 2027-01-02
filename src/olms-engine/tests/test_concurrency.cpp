@@ -85,21 +85,33 @@ int main() {
     });
 
     // Concurrent off-RT COMMIT_SCENE writer thread (single producer per SceneStaging contract)
+    // Exercises StripOrder swaps on Core 2 (ch 0, 1) and Core 3 (ch 24), HPF sweeps, and PanLaw.
     std::atomic<uint64_t> commits_ok{0};
     std::thread ctrl_writer([&]() {
-        bool toggle = false;
+        uint32_t step = 0;
         while (!stop_threads.load(std::memory_order_acquire)) {
             auto& sc = engine.stage_scene();
-            toggle = !toggle;
+            const bool toggle = (step & 1u) != 0;
+            const auto order = static_cast<olms::control::StripOrder>(step % 6);
+            const auto law = static_cast<olms::control::PanLaw>(step % 3);
+            const float hpf_f = 30.0f + 27.0f * static_cast<float>(step % 11);
+
             sc.vca[0].gain = toggle ? 0.5f : 1.0f;
             sc.active_mute_groups = toggle ? 0x0001u : 0x0000u;
             sc.ch_stereo_link = toggle ? 0x00000001u : 0x00000000u;
             sc.ch[0].vca_mask = 0x0001u;
             sc.ch[2].mg_mask = 0x0001u;
             sc.ch[4].vsc_playback = toggle;
+            sc.ch[0].order = order;
+            sc.ch[1].order = order;
+            sc.ch[24].order = order;
+            sc.ch[0].hpf_lpf.hpf_freq = hpf_f;
+            sc.ch[24].hpf_lpf.hpf_freq = hpf_f;
+            sc.global_pan_law = law;
             sc.ramp_samples = 240;
             engine.commit_scene(true);
             commits_ok.fetch_add(1, std::memory_order_relaxed);
+            ++step;
             ::usleep(500);
         }
     });
@@ -151,7 +163,7 @@ int main() {
         return 1;
     }
     std::fprintf(stdout,
-                 "[PASS] test_concurrency: %u blocks dual-core + RF64 rec/play + SeqLock (%llu reads) + COMMIT_SCENE (%llu commits), dropped=0\n",
+                 "[PASS] test_concurrency: %u blocks dual-core + StripOrder/HPF/PanLaw + RF64 rec/play + SeqLock (%llu reads) + COMMIT_SCENE (%llu commits), dropped=0\n",
                  kBlocks,
                  static_cast<unsigned long long>(reads_ok.load()),
                  static_cast<unsigned long long>(commits_ok.load()));

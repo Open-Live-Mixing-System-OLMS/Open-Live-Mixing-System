@@ -28,22 +28,59 @@ namespace olms::matrix::HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-static void MacConstKernel(const float* HWY_RESTRICT src,
-                           float* HWY_RESTRICT dst,
-                           float gain,
-                           uint32_t nframes) {
-    const hn::ScalableTag<float> d;
-    const auto vg = hn::Set(d, gain);
-    const size_t lanes = hn::Lanes(d);
+static void MacConstKernelF64(const float* HWY_RESTRICT src,
+                              double* HWY_RESTRICT acc,
+                              double gain,
+                              uint32_t nframes) {
+#if HWY_HAVE_FLOAT64
+    const hn::ScalableTag<double> d64;
+    const hn::Rebind<float, decltype(d64)> df32;
+    const auto vg = hn::Set(d64, gain);
+    const size_t lanes = hn::Lanes(d64);
     size_t i = 0;
+    for (; i + 2 * lanes <= nframes; i += 2 * lanes) {
+        const auto vs0 = hn::PromoteTo(d64, hn::LoadU(df32, src + i));
+        const auto vs1 = hn::PromoteTo(d64, hn::LoadU(df32, src + i + lanes));
+        const auto va0 = hn::LoadU(d64, acc + i);
+        const auto va1 = hn::LoadU(d64, acc + i + lanes);
+        hn::StoreU(hn::MulAdd(vs0, vg, va0), d64, acc + i);
+        hn::StoreU(hn::MulAdd(vs1, vg, va1), d64, acc + i + lanes);
+    }
     for (; i + lanes <= nframes; i += lanes) {
-        const auto vs = hn::LoadU(d, src + i);
-        const auto vd = hn::LoadU(d, dst + i);
-        hn::StoreU(hn::MulAdd(vs, vg, vd), d, dst + i);
+        const auto vs = hn::PromoteTo(d64, hn::LoadU(df32, src + i));
+        const auto va = hn::LoadU(d64, acc + i);
+        hn::StoreU(hn::MulAdd(vs, vg, va), d64, acc + i);
     }
     for (; i < nframes; ++i) {
-        dst[i] += src[i] * gain;
+        acc[i] += static_cast<double>(src[i]) * gain;
     }
+#else
+    for (uint32_t i = 0; i < nframes; ++i) {
+        acc[i] += static_cast<double>(src[i]) * gain;
+    }
+#endif
+}
+
+static void ConvertF64ToF32Kernel(const double* HWY_RESTRICT acc,
+                                  float* HWY_RESTRICT dst,
+                                  uint32_t nframes) {
+#if HWY_HAVE_FLOAT64
+    const hn::ScalableTag<double> d64;
+    const hn::Rebind<float, decltype(d64)> df32;
+    const size_t lanes = hn::Lanes(d64);
+    size_t i = 0;
+    for (; i + lanes <= nframes; i += lanes) {
+        const auto va = hn::LoadU(d64, acc + i);
+        hn::StoreU(hn::DemoteTo(df32, va), df32, dst + i);
+    }
+    for (; i < nframes; ++i) {
+        dst[i] = static_cast<float>(acc[i]);
+    }
+#else
+    for (uint32_t i = 0; i < nframes; ++i) {
+        dst[i] = static_cast<float>(acc[i]);
+    }
+#endif
 }
 
 } // namespace olms::matrix::HWY_NAMESPACE
@@ -53,7 +90,8 @@ HWY_AFTER_NAMESPACE();
 
 namespace olms::matrix {
 
-HWY_EXPORT(MacConstKernel);
+HWY_EXPORT(MacConstKernelF64);
+HWY_EXPORT(ConvertF64ToF32Kernel);
 
 bool SparseMatrix::is_route_allowed(uint32_t src_idx, uint32_t dst_idx) noexcept {
     using namespace layout;
@@ -111,12 +149,16 @@ void SparseMatrix::init(uint32_t num_dst,
     num_dst_ = num_dst;
     dst_offsets_.assign(num_dst + 1, 0);
 
+    uint32_t max_src = layout::kNumSrc;
     for (const auto& s : specs) {
         if (s.dst_idx >= num_dst) {
             continue;
         }
         if (enforce_isolation && !is_route_allowed(s.src_idx, s.dst_idx)) {
             continue;
+        }
+        if (s.src_idx + 1 > max_src) {
+            max_src = s.src_idx + 1;
         }
         dst_offsets_[s.dst_idx + 1]++;
     }
@@ -131,6 +173,11 @@ void SparseMatrix::init(uint32_t num_dst,
     ramp_step_.assign(total, 0.0f);
     ramp_remaining_.assign(total, 0);
 
+    sum_enc_.assign(max_src, dsp::SumEncSlot{});
+    sum_dec_.assign(num_dst, dsp::SumDecSlot{});
+    has_any_sum_enc_ = false;
+    has_any_sum_dec_ = false;
+
     std::vector<uint32_t> write_pos = dst_offsets_;
     for (const auto& s : specs) {
         if (s.dst_idx >= num_dst) {
@@ -144,6 +191,33 @@ void SparseMatrix::init(uint32_t num_dst,
         current_gain_[idx] = s.gain;
         target_gain_[idx] = s.gain;
     }
+}
+
+
+void SparseMatrix::set_sum_enc_slot(uint32_t src_idx, dsp::SumEncFn fn, void* ctx) noexcept {
+    if (src_idx >= sum_enc_.size()) return;
+    sum_enc_[src_idx].fn = fn;
+    sum_enc_[src_idx].ctx = ctx;
+    sum_enc_[src_idx].latency_samples = 0;
+    sum_enc_[src_idx].enabled = (fn != nullptr);
+    bool any = false;
+    for (const auto& s : sum_enc_) {
+        if (s.fn != nullptr && s.enabled) { any = true; break; }
+    }
+    has_any_sum_enc_ = any;
+}
+
+void SparseMatrix::set_sum_dec_slot(uint32_t dst_idx, dsp::SumDecFn fn, void* ctx) noexcept {
+    if (dst_idx >= sum_dec_.size()) return;
+    sum_dec_[dst_idx].fn = fn;
+    sum_dec_[dst_idx].ctx = ctx;
+    sum_dec_[dst_idx].latency_samples = 0;
+    sum_dec_[dst_idx].enabled = (fn != nullptr);
+    bool any = false;
+    for (const auto& s : sum_dec_) {
+        if (s.fn != nullptr && s.enabled) { any = true; break; }
+    }
+    has_any_sum_dec_ = any;
 }
 
 void SparseMatrix::set_send_target(size_t send_idx,
@@ -218,32 +292,50 @@ void SparseMatrix::pull_range(const float* const* src_ptrs,
                               uint32_t dst_begin,
                               uint32_t dst_end,
                               uint32_t nframes) noexcept {
+    if (nframes == 0 || nframes > kMaxBlock) {
+        return;
+    }
     if (dst_end > num_dst_) {
         dst_end = num_dst_;
     }
-    auto mac_fn = HWY_DYNAMIC_POINTER(MacConstKernel);
+
+    auto mac_f64_fn = HWY_DYNAMIC_POINTER(MacConstKernelF64);
+    auto conv_fn = HWY_DYNAMIC_POINTER(ConvertF64ToF32Kernel);
+
+    // Thread-local stack accumulators (100% TSan-safe across Core 2 & Core 3)
+    alignas(64) double acc[kMaxBlock];
+    alignas(64) float enc_scratch[kMaxBlock];
 
     for (uint32_t d = dst_begin; d < dst_end; ++d) {
-        float* dst = dst_ptrs[d];
-        std::memset(dst, 0, sizeof(float) * nframes);
+        std::memset(acc, 0, sizeof(double) * nframes);
 
         const uint32_t begin = dst_offsets_[d];
         const uint32_t end = dst_offsets_[d + 1];
         for (uint32_t k = begin; k < end; ++k) {
-            const float* src = src_ptrs[src_idx_[k]];
             const uint32_t rem = ramp_remaining_[k];
             if (rem == 0) {
                 const float g = current_gain_[k];
-                if (g != 0.0f) {
-                    mac_fn(src, dst, g, nframes);
+                if (g == 0.0f) {
+                    continue; // Zero-cost skip
                 }
+                const uint32_t s_idx = src_idx_[k];
+                const float* src = src_ptrs[s_idx];
+                if (__builtin_expect(has_any_sum_enc_, 0) && s_idx < sum_enc_.size()) {
+                    src = sum_enc_[s_idx].invoke(src, enc_scratch, nframes);
+                }
+                mac_f64_fn(src, acc, static_cast<double>(g), nframes);
             } else {
+                const uint32_t s_idx = src_idx_[k];
+                const float* src = src_ptrs[s_idx];
+                if (__builtin_expect(has_any_sum_enc_, 0) && s_idx < sum_enc_.size()) {
+                    src = sum_enc_[s_idx].invoke(src, enc_scratch, nframes);
+                }
                 float g = current_gain_[k];
                 const float step = ramp_step_[k];
                 const uint32_t ramp_n = (rem < nframes) ? rem : nframes;
                 for (uint32_t i = 0; i < ramp_n; ++i) {
                     g += step;
-                    dst[i] += src[i] * g;
+                    acc[i] += static_cast<double>(src[i]) * static_cast<double>(g);
                 }
                 const uint32_t left = rem - ramp_n;
                 ramp_remaining_[k] = left;
@@ -252,13 +344,20 @@ void SparseMatrix::pull_range(const float* const* src_ptrs,
                     current_gain_[k] = g;
                     ramp_step_[k] = 0.0f;
                     if (ramp_n < nframes && g != 0.0f) {
-                        mac_fn(src + ramp_n, dst + ramp_n, g, nframes - ramp_n);
+                        mac_f64_fn(src + ramp_n, acc + ramp_n, static_cast<double>(g), nframes - ramp_n);
                     }
                 } else {
                     current_gain_[k] = g;
                 }
             }
         }
+
+        // INS-SUM-02 (per-bus post-summing decode / Console Glue) — zero cost when empty
+        if (__builtin_expect(has_any_sum_dec_, 0) && d < sum_dec_.size()) {
+            sum_dec_[d].invoke(acc, nframes);
+        }
+
+        conv_fn(acc, dst_ptrs[d], nframes);
     }
 }
 

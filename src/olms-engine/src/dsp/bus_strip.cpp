@@ -19,8 +19,6 @@
 #include <cmath>
 #include <cstring>
 
-#include <lsp-plug.in/dsp-units/units.h>
-
 namespace olms::dsp {
 
 namespace {
@@ -49,15 +47,22 @@ void BusStrip::update_balance() noexcept {
 bool BusStrip::init(double sample_rate,
                     bool stereo,
                     bool with_eq,
-                    bool active_default) noexcept {
+                    bool active_default,
+                    bool is_master) noexcept {
     sample_rate_ = (sample_rate > 0.0) ? sample_rate : 48000.0;
     stereo_ = stereo;
+    is_master_ = is_master;
     active_ = active_default;
     eq_bypass_ = true; // bypassed by default (e.g. Media A/B per ADR-012)
     eq_allocated_ = false;
     limiter_enabled_ = false;
     limiter_env_gr_ = 1.0f;
     limiter_gr_ = 1.0f;
+
+    pre_insert_mono_.clear();
+    post_insert_mono_.clear();
+    pre_insert_stereo_.clear();
+    post_insert_stereo_.clear();
 
     trim_ramp_ = {1.0f, 1.0f, 0.0f, 0};
     gain_ramp_ = {1.0f, 1.0f, 0.0f, 0};
@@ -74,41 +79,23 @@ bool BusStrip::init(double sample_rate,
     set_limiter(false, 0.9885531f, 60.0f);
 
     if (with_eq) {
-        const size_t sr = static_cast<size_t>(sample_rate_);
-        if (!eq_l_.init(kEqBands, 0, nullptr)) {
-            return false;
-        }
-        eq_l_.set_sample_rate(sr);
-        eq_l_.set_mode(lsp::dspu::EQM_IIR);
-        eq_l_.set_smooth(false);
-
+        eq_l_.init(sample_rate_);
         if (stereo_) {
-            if (!eq_r_.init(kEqBands, 0, nullptr)) {
-                eq_l_.destroy();
-                return false;
-            }
-            eq_r_.set_sample_rate(sr);
-            eq_r_.set_mode(lsp::dspu::EQM_IIR);
-            eq_r_.set_smooth(false);
+            eq_r_.init(sample_rate_);
         }
-
         const EqBandParams defaults[kEqBands] = {
-            {lsp::dspu::FLT_BT_BWC_HIPASS,  2, 30.0f,    0.0f, 0.707f, false},
-            {lsp::dspu::FLT_MT_RLC_LOSHELF, 1, 100.0f,   0.0f, 0.707f, true},
-            {lsp::dspu::FLT_MT_RLC_BELL,    1, 250.0f,   0.0f, 1.0f,   true},
-            {lsp::dspu::FLT_MT_RLC_BELL,    1, 700.0f,   0.0f, 1.0f,   true},
-            {lsp::dspu::FLT_MT_RLC_BELL,    1, 2000.0f,  0.0f, 1.0f,   true},
-            {lsp::dspu::FLT_MT_RLC_BELL,    1, 5000.0f,  0.0f, 1.0f,   true},
-            {lsp::dspu::FLT_MT_RLC_HISHELF, 1, 10000.0f, 0.0f, 0.707f, true},
-            {lsp::dspu::FLT_BT_BWC_LOPASS,  2, 20000.0f, 0.0f, 0.707f, false},
+            {SvfMode::HighPass,  2, 30.0f,    0.0f, 0.707f, false},
+            {SvfMode::LowShelf,  1, 100.0f,   0.0f, 0.707f, true},
+            {SvfMode::Bell,      1, 250.0f,   0.0f, 1.0f,   true},
+            {SvfMode::Bell,      1, 700.0f,   0.0f, 1.0f,   true},
+            {SvfMode::Bell,      1, 2000.0f,  0.0f, 1.0f,   true},
+            {SvfMode::Bell,      1, 5000.0f,  0.0f, 1.0f,   true},
+            {SvfMode::HighShelf, 1, 10000.0f, 0.0f, 0.707f, true},
+            {SvfMode::LowPass,   2, 20000.0f, 0.0f, 0.707f, false},
         };
         eq_allocated_ = true;
         for (uint32_t i = 0; i < kEqBands; ++i) {
-            set_eq_band(i, defaults[i]);
-        }
-        if (eq_l_.get_latency() != 0 || (stereo_ && eq_r_.get_latency() != 0)) {
-            destroy();
-            return false;
+            set_eq_band(i, defaults[i], 0);
         }
     }
 
@@ -118,29 +105,22 @@ bool BusStrip::init(double sample_rate,
 }
 
 void BusStrip::destroy() noexcept {
-    if (eq_allocated_) {
-        eq_l_.destroy();
-        if (stereo_) {
-            eq_r_.destroy();
-        }
-        eq_allocated_ = false;
-    }
+    pre_insert_mono_.clear();
+    post_insert_mono_.clear();
+    pre_insert_stereo_.clear();
+    post_insert_stereo_.clear();
+    eq_allocated_ = false;
 }
 
-void BusStrip::set_eq_band(uint32_t band, const EqBandParams& params) noexcept {
+void BusStrip::set_eq_band(uint32_t band,
+                           const EqBandParams& params,
+                           uint32_t smooth_samples) noexcept {
     if (!eq_allocated_ || band >= kEqBands) {
         return;
     }
-    lsp::dspu::filter_params_t fp{};
-    fp.nType = params.enabled ? params.type : lsp::dspu::FLT_NONE;
-    fp.nSlope = params.slope;
-    fp.fFreq = params.freq;
-    fp.fFreq2 = params.freq;
-    fp.fGain = lsp::dspu::db_to_gain(params.gain_db);
-    fp.fQuality = params.q;
-    eq_l_.set_params(band, &fp);
+    eq_l_.set_band(band, params, smooth_samples);
     if (stereo_) {
-        eq_r_.set_params(band, &fp);
+        eq_r_.set_band(band, params, smooth_samples);
     }
 }
 
@@ -204,31 +184,59 @@ void BusStrip::process_mono(const float* in, float* out, uint32_t nframes) noexc
     }
 
     const float* src = in;
-    if (eq_allocated_ && !eq_bypass_) {
+    const bool do_eq = eq_allocated_ && !eq_bypass_;
+    const bool do_pre = pre_insert_mono_.is_active();
+    const bool trimmed = do_eq || do_pre;
+
+    if (trimmed) {
         for (uint32_t i = 0; i < nframes; ++i) {
             scratch_l_[i] = in[i] * trim_ramp_.next();
         }
-        eq_l_.process(out, scratch_l_, nframes);
-        src = out;
+        if (do_eq) {
+            eq_l_.process_in_place(scratch_l_, nframes);
+        }
+        if (do_pre) {
+            pre_insert_mono_.invoke(scratch_l_, nframes);
+        }
+        src = scratch_l_;
     }
 
+    float min_gr = 1.0f;
+    const bool use_trim = !trimmed;
+    const bool use_lim = limiter_enabled_;
     float pk = 0.0f;
     float sum_sq = 0.0f;
-    float min_gr = 1.0f;
-    const bool use_trim = !(eq_allocated_ && !eq_bypass_);
-    const bool use_lim = limiter_enabled_;
 
-    for (uint32_t i = 0; i < nframes; ++i) {
-        const float tr = use_trim ? trim_ramp_.next() : 1.0f;
-        const float g = gain_ramp_.next() * dim_ramp_.next();
-        float s = src[i] * tr * g;
-        if (use_lim) {
-            s = limit_sample_zero_lat(s, min_gr);
+    if (!post_insert_mono_.is_active()) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            const float tr = use_trim ? trim_ramp_.next() : 1.0f;
+            const float g = gain_ramp_.next() * dim_ramp_.next();
+            float s = src[i] * tr * g;
+            if (use_lim) {
+                s = limit_sample_zero_lat(s, min_gr);
+            }
+            out[i] = s;
+            const float a = std::fabs(s);
+            if (a > pk) pk = a;
+            sum_sq += s * s;
         }
-        out[i] = s;
-        const float a = std::fabs(s);
-        if (a > pk) pk = a;
-        sum_sq += s * s;
+    } else {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            const float tr = use_trim ? trim_ramp_.next() : 1.0f;
+            const float g = gain_ramp_.next() * dim_ramp_.next();
+            float s = src[i] * tr * g;
+            if (use_lim) {
+                s = limit_sample_zero_lat(s, min_gr);
+            }
+            out[i] = s;
+        }
+        post_insert_mono_.invoke(out, nframes);
+        for (uint32_t i = 0; i < nframes; ++i) {
+            const float s = out[i];
+            const float a = std::fabs(s);
+            if (a > pk) pk = a;
+            sum_sq += s * s;
+        }
     }
     peak_l_ = peak_r_ = pk;
     rms_l_ = rms_r_ = std::sqrt(sum_sq / static_cast<float>(nframes));
@@ -255,65 +263,130 @@ void BusStrip::process_stereo(const float* in_l,
     const float* src_l = in_l;
     const float* src_r = in_r;
     const bool do_eq = eq_allocated_ && !eq_bypass_ && stereo_;
-    if (do_eq) {
+    const bool do_pre_non_master = !is_master_ && pre_insert_stereo_.is_active();
+    const bool trimmed = do_eq || do_pre_non_master;
+
+    if (trimmed) {
         for (uint32_t i = 0; i < nframes; ++i) {
             const float tr = trim_ramp_.next();
             scratch_l_[i] = in_l[i] * tr;
             scratch_r_[i] = in_r[i] * tr;
         }
-        eq_l_.process(out_l, scratch_l_, nframes);
-        eq_r_.process(out_r, scratch_r_, nframes);
-        src_l = out_l;
-        src_r = out_r;
+        if (do_eq) {
+            eq_l_.process_in_place(scratch_l_, nframes);
+            eq_r_.process_in_place(scratch_r_, nframes);
+        }
+        if (do_pre_non_master) {
+            pre_insert_stereo_.invoke(scratch_l_, scratch_r_, nframes);
+        }
+        src_l = scratch_l_;
+        src_r = scratch_r_;
     }
 
+    const bool use_trim = !trimmed;
+    const bool use_lim = limiter_enabled_;
+    const bool has_master_pre = is_master_ && pre_insert_stereo_.is_active();
+    const bool has_post = post_insert_stereo_.is_active();
+    float min_gr = 1.0f;
     float pkl = 0.0f;
     float pkr = 0.0f;
     float sql = 0.0f;
     float sqr = 0.0f;
-    float min_gr = 1.0f;
-    const bool use_trim = !do_eq;
-    const bool use_lim = limiter_enabled_;
 
-    for (uint32_t i = 0; i < nframes; ++i) {
-        if (pan_ramp_.rem > 0) {
-            pan_cur_ = pan_ramp_.next();
-            update_balance();
-        }
-        const float tr = use_trim ? trim_ramp_.next() : 1.0f;
-        const float g = gain_ramp_.next() * dim_ramp_.next();
-        float sl = src_l[i] * tr * g * bal_l_;
-        float sr = src_r[i] * tr * g * bal_r_;
-        if (use_lim) {
-            // Stereo-linked 0-latency peak detector
+    if (!has_master_pre && !has_post) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            if (pan_ramp_.rem > 0) {
+                pan_cur_ = pan_ramp_.next();
+                update_balance();
+            }
+            const float tr = use_trim ? trim_ramp_.next() : 1.0f;
+            const float g = gain_ramp_.next() * dim_ramp_.next();
+            float sl = src_l[i] * tr * g * bal_l_;
+            float sr = src_r[i] * tr * g * bal_r_;
+            if (use_lim) {
+                const float al0 = std::fabs(sl);
+                const float ar0 = std::fabs(sr);
+                const float peak = (al0 > ar0) ? al0 : ar0;
+                const float target_gr = (peak > limiter_ceiling_) ? (limiter_ceiling_ / peak) : 1.0f;
+                if (target_gr < limiter_env_gr_) {
+                    limiter_env_gr_ = target_gr;
+                } else {
+                    limiter_env_gr_ = limiter_release_coeff_ * limiter_env_gr_ +
+                                      (1.0f - limiter_release_coeff_) * target_gr;
+                }
+                if (limiter_env_gr_ < min_gr) {
+                    min_gr = limiter_env_gr_;
+                }
+                sl *= limiter_env_gr_;
+                sr *= limiter_env_gr_;
+                if (sl > limiter_ceiling_) sl = limiter_ceiling_;
+                else if (sl < -limiter_ceiling_) sl = -limiter_ceiling_;
+                if (sr > limiter_ceiling_) sr = limiter_ceiling_;
+                else if (sr < -limiter_ceiling_) sr = -limiter_ceiling_;
+            }
+            out_l[i] = sl;
+            out_r[i] = sr;
             const float al = std::fabs(sl);
             const float ar = std::fabs(sr);
-            const float peak = (al > ar) ? al : ar;
-            const float target_gr = (peak > limiter_ceiling_) ? (limiter_ceiling_ / peak) : 1.0f;
-            if (target_gr < limiter_env_gr_) {
-                limiter_env_gr_ = target_gr;
-            } else {
-                limiter_env_gr_ = limiter_release_coeff_ * limiter_env_gr_ +
-                                  (1.0f - limiter_release_coeff_) * target_gr;
-            }
-            if (limiter_env_gr_ < min_gr) {
-                min_gr = limiter_env_gr_;
-            }
-            sl *= limiter_env_gr_;
-            sr *= limiter_env_gr_;
-            if (sl > limiter_ceiling_) sl = limiter_ceiling_;
-            else if (sl < -limiter_ceiling_) sl = -limiter_ceiling_;
-            if (sr > limiter_ceiling_) sr = limiter_ceiling_;
-            else if (sr < -limiter_ceiling_) sr = -limiter_ceiling_;
+            if (al > pkl) pkl = al;
+            if (ar > pkr) pkr = ar;
+            sql += sl * sl;
+            sqr += sr * sr;
         }
-        out_l[i] = sl;
-        out_r[i] = sr;
-        const float al = std::fabs(sl);
-        const float ar = std::fabs(sr);
-        if (al > pkl) pkl = al;
-        if (ar > pkr) pkr = ar;
-        sql += sl * sl;
-        sqr += sr * sr;
+    } else {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            if (pan_ramp_.rem > 0) {
+                pan_cur_ = pan_ramp_.next();
+                update_balance();
+            }
+            const float tr = use_trim ? trim_ramp_.next() : 1.0f;
+            const float g = gain_ramp_.next() * dim_ramp_.next();
+            out_l[i] = src_l[i] * tr * g * bal_l_;
+            out_r[i] = src_r[i] * tr * g * bal_r_;
+        }
+        if (has_master_pre) {
+            pre_insert_stereo_.invoke(out_l, out_r, nframes);
+        }
+        if (use_lim) {
+            for (uint32_t i = 0; i < nframes; ++i) {
+                float sl = out_l[i];
+                float sr = out_r[i];
+                const float al = std::fabs(sl);
+                const float ar = std::fabs(sr);
+                const float peak = (al > ar) ? al : ar;
+                const float target_gr = (peak > limiter_ceiling_) ? (limiter_ceiling_ / peak) : 1.0f;
+                if (target_gr < limiter_env_gr_) {
+                    limiter_env_gr_ = target_gr;
+                } else {
+                    limiter_env_gr_ = limiter_release_coeff_ * limiter_env_gr_ +
+                                      (1.0f - limiter_release_coeff_) * target_gr;
+                }
+                if (limiter_env_gr_ < min_gr) {
+                    min_gr = limiter_env_gr_;
+                }
+                sl *= limiter_env_gr_;
+                sr *= limiter_env_gr_;
+                if (sl > limiter_ceiling_) sl = limiter_ceiling_;
+                else if (sl < -limiter_ceiling_) sl = -limiter_ceiling_;
+                if (sr > limiter_ceiling_) sr = limiter_ceiling_;
+                else if (sr < -limiter_ceiling_) sr = -limiter_ceiling_;
+                out_l[i] = sl;
+                out_r[i] = sr;
+            }
+        }
+        if (has_post) {
+            post_insert_stereo_.invoke(out_l, out_r, nframes);
+        }
+        for (uint32_t i = 0; i < nframes; ++i) {
+            const float sl = out_l[i];
+            const float sr = out_r[i];
+            const float al = std::fabs(sl);
+            const float ar = std::fabs(sr);
+            if (al > pkl) pkl = al;
+            if (ar > pkr) pkr = ar;
+            sql += sl * sl;
+            sqr += sr * sr;
+        }
     }
 
     peak_l_ = pkl;

@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -99,7 +100,8 @@ bool test_talkback_isolation() {
     olms::graph::EngineConfig cfg;
     cfg.dual_core = false;
     cfg.buses_active_default = true;
-    olms::graph::MixerEngine eng;
+    auto eng_ptr = std::make_unique<olms::graph::MixerEngine>();
+    auto& eng = *eng_ptr;
     if (!eng.init(cfg)) return fail("TB init");
 
     using namespace olms::matrix::layout;
@@ -153,7 +155,8 @@ bool test_media_ab_routing() {
     olms::graph::EngineConfig cfg;
     cfg.dual_core = false;
     cfg.buses_active_default = true;
-    olms::graph::MixerEngine eng;
+    auto eng_ptr = std::make_unique<olms::graph::MixerEngine>();
+    auto& eng = *eng_ptr;
     if (!eng.init(cfg)) return fail("Media init");
 
     // Fire ALL 12 Mute Groups simultaneously — Media A/B must remain audible!
@@ -211,7 +214,8 @@ bool test_monitor_solo() {
     olms::graph::EngineConfig cfg;
     cfg.dual_core = false;
     cfg.buses_active_default = true;
-    olms::graph::MixerEngine eng;
+    auto eng_ptr = std::make_unique<olms::graph::MixerEngine>();
+    auto& eng = *eng_ptr;
     if (!eng.init(cfg)) return fail("Solo init");
 
     TestIO io;
@@ -264,7 +268,8 @@ bool test_vca_mg_link_and_commit_scene() {
     olms::graph::EngineConfig cfg;
     cfg.dual_core = false;
     cfg.buses_active_default = true;
-    olms::graph::MixerEngine eng;
+    auto eng_ptr = std::make_unique<olms::graph::MixerEngine>();
+    auto& eng = *eng_ptr;
     if (!eng.init(cfg)) return fail("VCA/MG init");
 
     // Test 12 VCA multiplication + VCA mute + Mono->Stereo Link + 12 MG
@@ -442,7 +447,8 @@ bool test_vsc_crossfade() {
     olms::graph::EngineConfig cfg;
     cfg.dual_core = false;
     cfg.buses_active_default = true;
-    olms::graph::MixerEngine eng;
+    auto eng_ptr = std::make_unique<olms::graph::MixerEngine>();
+    auto& eng = *eng_ptr;
     if (!eng.init(cfg)) return fail("VSC engine init");
     eng.set_vsc_ramp_samples(384); // 8 ms
     if (!eng.open_vsc(vsc_path, true)) return fail("open_vsc failed");
@@ -492,7 +498,8 @@ bool test_show_config_locks() {
     cfg.dual_core = false;
     cfg.buses_active_default = false;
     cfg.initial_mode = olms::control::EngineMode::SHOW;
-    olms::graph::MixerEngine eng;
+    auto eng_ptr = std::make_unique<olms::graph::MixerEngine>();
+    auto& eng = *eng_ptr;
     if (!eng.init(cfg)) return fail("SHOW/CONFIG init");
 
     // In SHOW mode all structural edits must be rejected

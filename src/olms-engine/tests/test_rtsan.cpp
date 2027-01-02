@@ -19,9 +19,34 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
+
+void mock_mono_gain(void*, float* buf, uint32_t nframes) noexcept {
+    for (uint32_t i = 0; i < nframes; ++i) buf[i] *= 0.99f;
+}
+
+void mock_stereo_gain(void*, float* l, float* r, uint32_t nframes) noexcept {
+    for (uint32_t i = 0; i < nframes; ++i) {
+        l[i] *= 0.99f;
+        r[i] *= 0.99f;
+    }
+}
+
+void mock_sum_enc(void*, const float* in, float* out, uint32_t nframes) noexcept {
+    for (uint32_t i = 0; i < nframes; ++i) out[i] = std::sin(in[i] * 0.5f);
+}
+
+void mock_sum_dec(void*, double* bus_acc, uint32_t nframes) noexcept {
+    for (uint32_t i = 0; i < nframes; ++i) {
+        double x = bus_acc[i];
+        if (x > 0.999) x = 0.999;
+        else if (x < -0.999) x = -0.999;
+        bus_acc[i] = 2.0 * std::asin(x);
+    }
+}
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -68,6 +93,21 @@ int main() {
         std::fprintf(stderr, "FAIL: MixerEngine::init failed\n");
         return 1;
     }
+
+    // Attach mock zero-latency hooks on INS-CH-01..06, INS-SUM-01/02, INS-MAIN-01/02, INS-MST-01/02
+    using ID = olms::dsp::InsertPointId;
+    engine.attach_mono_insert(ID::CH_01, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_mono_insert(ID::CH_02, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_mono_insert(ID::CH_03, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_mono_insert(ID::CH_04, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_mono_insert(ID::CH_05, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_mono_insert(ID::CH_06, 0, mock_mono_gain, nullptr, 0);
+    engine.attach_sum_enc(olms::matrix::layout::kSrcChPostBase + 0, mock_sum_enc, nullptr, 0);
+    engine.attach_sum_dec(olms::matrix::layout::kDstMainL, mock_sum_dec, nullptr, 0);
+    engine.attach_stereo_insert(ID::MAIN_01, 0, mock_stereo_gain, nullptr, 0);
+    engine.attach_stereo_insert(ID::MAIN_02, 0, mock_stereo_gain, nullptr, 0);
+    engine.attach_stereo_insert(ID::MST_01, 0, mock_stereo_gain, nullptr, 0);
+    engine.attach_stereo_insert(ID::MST_02, 0, mock_stereo_gain, nullptr, 0);
 
     // Enable Media A/B EQ, stereo link, VCA, MG, TalkBack, and Solo so every RT branch executes
     {
@@ -127,6 +167,16 @@ int main() {
     for (uint32_t m = 0; m < 16; ++m) bufs.matrix_out[m] = mtx_out[m].data();
 
     for (uint32_t b = 0; b < kBlocks; ++b) {
+        // Cycle all 6 StripOrder permutations, sweep TPT SVF HPF 30->300 Hz, and switch PanLaw
+        if (b > 0 && (b % 100) == 0) {
+            auto& sc = engine.stage_scene();
+            const uint8_t perm = static_cast<uint8_t>((b / 100) % 6);
+            sc.ch[0].order = static_cast<olms::control::StripOrder>(perm);
+            sc.ch[5].order = static_cast<olms::control::StripOrder>(perm);
+            sc.ch[5].hpf_lpf.hpf_freq = 30.0f + 27.0f * static_cast<float>((b / 100) % 11);
+            sc.global_pan_law = static_cast<olms::control::PanLaw>((b / 100) % 3);
+            engine.commit_scene(false);
+        }
         if (b == 300) {
             auto& sc = engine.stage_scene();
             sc.active_mute_groups = 0x0001u;
@@ -148,7 +198,7 @@ int main() {
     std::remove(vsc_path);
 
     std::fprintf(stdout,
-                 "[PASS] test_rtsan: %u blocks audited (full Gate 2 graph + Media A/B EQ + TB + Monitor + VCA/MG + StereoLink + COMMIT_SCENE + VSC + RF64 + graceful mute), dropped=%llu\n",
+                 "[PASS] test_rtsan: %u blocks audited (Gate 2.5 graph + 6-perm orders + TPT SVF f64 sweep + PanLaw + f64 summing + mock INS-* hooks + VSC + RF64 + graceful mute), dropped=%llu\n",
                  kBlocks,
                  static_cast<unsigned long long>(engine.recorder_dropped_blocks()));
     return 0;

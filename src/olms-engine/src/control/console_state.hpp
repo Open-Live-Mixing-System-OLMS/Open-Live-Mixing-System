@@ -46,6 +46,33 @@ enum class ErrorCode : uint8_t {
     InvalidArgument = 2,
     NotInitialized = 3,
     IoError = 4,
+    LatencyNotAllowed = 5,
+};
+
+enum class StripOrder : uint8_t {
+    GEC = 0,
+    GCE = 1,
+    EGC = 2,
+    ECG = 3,
+    CGE = 4,
+    CEG = 5,
+};
+
+enum class PanLaw : uint8_t {
+    Neg3_0dB = 0,
+    Neg4_5dB = 1, // default analog-style compromise
+    Neg6_0dB = 2,
+};
+
+struct HpfLpfConfig {
+    float hpf_freq{80.0f};
+    uint8_t hpf_slope{2}; // 1=12 dB/oct, 2=24 dB/oct
+    bool hpf_enabled{true};
+    float lpf_freq{18000.0f};
+    uint8_t lpf_slope{1}; // 1=12 dB/oct, 2=24 dB/oct
+    bool lpf_enabled{false};
+
+    bool operator==(const HpfLpfConfig& o) const noexcept = default;
 };
 
 struct ChannelConfig {
@@ -54,6 +81,8 @@ struct ChannelConfig {
     float pan{0.0f};             // [-1.0, +1.0]
     uint16_t vca_mask{0};        // 12-bit mask (VCA 0..11)
     uint16_t mg_mask{0};         // 12-bit mask (Mute Group 0..11)
+    StripOrder order{StripOrder::GEC};
+    HpfLpfConfig hpf_lpf{};
     bool polarity_invert{false};
     bool mute{false};
     bool solo_pfl{false};
@@ -102,6 +131,7 @@ struct ConsoleScene {
     uint16_t active_mute_groups{0}; // 12-bit mask
     uint32_t ch_stereo_link{0};     // 24-bit mask: bit p links ch (2p, 2p+1)
     uint8_t aux_stereo_link{0};     // 8-bit mask: bit p links aux (2p, 2p+1)
+    PanLaw global_pan_law{PanLaw::Neg4_5dB};
     uint32_t ramp_samples{kDefaultSceneRampSamples};
 
     // Pre-resolved effective post-fader gains (computed off-RT during commit)

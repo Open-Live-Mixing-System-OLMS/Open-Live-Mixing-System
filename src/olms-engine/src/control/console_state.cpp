@@ -50,10 +50,14 @@ inline uint32_t clamp_ramp(uint32_t samples) noexcept {
 void ConsoleScene::init_defaults() noexcept {
     std::memset(this, 0, sizeof(*this));
 
+    global_pan_law = PanLaw::Neg4_5dB;
+
     for (uint32_t c = 0; c < kNumChannels; ++c) {
         ch[c].trim_gain = 1.0f;
         ch[c].fader_gain = 1.0f;
         ch[c].pan = 0.0f;
+        ch[c].order = StripOrder::GEC;
+        ch[c].hpf_lpf = HpfLpfConfig{};
     }
 
     // Per jack-routing.md: 48 mix buses pre-allocated, initial state INACTIVE.
@@ -130,6 +134,8 @@ void ConsoleScene::resolve_effective_gains() noexcept {
             ch[r].vca_mask = ch[l].vca_mask;
             ch[r].mg_mask = ch[l].mg_mask;
             ch[r].vsc_playback = ch[l].vsc_playback;
+            ch[r].order = ch[l].order;
+            ch[r].hpf_lpf = ch[l].hpf_lpf;
             // Mirror stereo pan around center
             const float mag = std::fabs(ch[l].pan);
             ch[l].pan = (mag > 0.0f) ? -mag : -1.0f;

@@ -54,13 +54,17 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     std::memset(ch_mix_in_, 0, sizeof(ch_mix_in_));
     std::memset(ch_pre_, 0, sizeof(ch_pre_));
     std::memset(ch_post_, 0, sizeof(ch_post_));
+    std::memset(ch_post_pdc_, 0, sizeof(ch_post_pdc_));
     std::memset(media_a_post_, 0, sizeof(media_a_post_));
+    std::memset(media_a_pdc_, 0, sizeof(media_a_pdc_));
     std::memset(media_b_post_, 0, sizeof(media_b_post_));
+    std::memset(media_b_pdc_, 0, sizeof(media_b_pdc_));
     std::memset(talkback_post_, 0, sizeof(talkback_post_));
     std::memset(aux_in_, 0, sizeof(aux_in_));
     std::memset(aux_post_, 0, sizeof(aux_post_));
     std::memset(grp_in_, 0, sizeof(grp_in_));
     std::memset(grp_post_, 0, sizeof(grp_post_));
+    std::memset(grp_post_pdc_, 0, sizeof(grp_post_pdc_));
     std::memset(fx_in_, 0, sizeof(fx_in_));
     std::memset(fx_out_, 0, sizeof(fx_out_));
     std::memset(mtx_in_, 0, sizeof(mtx_in_));
@@ -75,6 +79,14 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     std::memset(vsc_tgt_, 0, sizeof(vsc_tgt_));
     std::memset(vsc_step_, 0, sizeof(vsc_step_));
     std::memset(vsc_rem_, 0, sizeof(vsc_rem_));
+
+    for (auto& s : fx_pre_insert_) s.clear();
+    for (auto& s : fx_post_insert_) s.clear();
+    for (auto& d : pdc_ch_) d.set_delay(0);
+    for (auto& d : pdc_grp_) d.set_delay(0);
+    for (auto& d : pdc_media_a_) d.set_delay(0);
+    for (auto& d : pdc_media_b_) d.set_delay(0);
+    for (auto& d : pdc_mtx_) d.set_delay(0);
 
     // Wire sparse matrix source pointers
     using namespace matrix::layout;
@@ -95,6 +107,11 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     }
     matrix_src_ptrs_[kSrcMainL] = main_post_[0];
     matrix_src_ptrs_[kSrcMainR] = main_post_[1];
+
+    // Copy to main stage pointer table (retargeted only when Stage PDC is active)
+    for (uint32_t i = 0; i < kNumSrc; ++i) {
+        matrix_src_ptrs_main_[i] = matrix_src_ptrs_[i];
+    }
 
     // Wire sparse matrix destination pointers
     for (uint32_t i = 0; i < kNumAux; ++i) {
@@ -126,9 +143,9 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
         if (!mtx_strips_[i].init(sr, true, false, cfg_.buses_active_default)) return false;
     }
     if (!main_strip_.init(sr, true, false, true)) return false;
-    if (!master_strip_.init(sr, true, false, true)) return false;
+    if (!master_strip_.init(sr, true, false, true, /*is_master=*/true)) return false;
     master_strip_.set_limiter(true, 0.9885531f, 60.0f);
-    // Media A/B: 8-band Stereo PEQ allocated, bypassed by default, zero Gate/Comp (ADR-012)
+    // Media A/B: 8-band Stereo TPT SVF f64 PEQ allocated, bypassed by default, zero Gate/Comp (ADR-012)
     if (!media_a_strip_.init(sr, true, true, true)) return false;
     if (!media_b_strip_.init(sr, true, true, true)) return false;
     if (!talkback_strip_.init(sr, false, false, true)) return false;
@@ -165,10 +182,282 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     graceful_mute_req_.store(false, std::memory_order_relaxed);
     output_silenced_.store(start_muted, std::memory_order_relaxed);
 
+    stage_main_pdc_active_ = false;
+    stage_mtx_pdc_active_ = false;
+    main_stage_max_lat_ = 0;
+    mtx_stage_max_lat_ = 0;
+
     block_counter_ = 0;
     active_scene_gen_ = 0;
     initialized_ = true;
     return true;
+}
+
+control::ErrorCode MixerEngine::check_latency_policy(dsp::InsertPointId id,
+                                                     uint32_t latency_samples) const noexcept {
+    if (latency_samples == 0) {
+        return control::ErrorCode::Ok;
+    }
+    if (!dsp::insert_point_allows_nonzero_latency(id)) {
+        return control::ErrorCode::LatencyNotAllowed;
+    }
+    if (mode_.load(std::memory_order_acquire) != control::EngineMode::CONFIG) {
+        return control::ErrorCode::LockedInShowMode;
+    }
+    if (latency_samples >= kMaxPdcDelaySamples) {
+        return control::ErrorCode::InvalidArgument;
+    }
+    return control::ErrorCode::Ok;
+}
+
+void MixerEngine::recompute_stage_pdc() noexcept {
+    using namespace matrix::layout;
+
+    // 1. Main Mix / Parallel Group / Media stage PDC
+    uint32_t max_main = 0;
+    uint32_t grp_lat[kNumGroups]{};
+    for (uint32_t g = 0; g < kNumGroups; ++g) {
+        grp_lat[g] = grp_strips_[g].pre_insert_stereo().latency_samples +
+                     grp_strips_[g].post_insert_stereo().latency_samples;
+        if (grp_lat[g] > max_main) max_main = grp_lat[g];
+    }
+    const uint32_t ma_lat = media_a_strip_.pre_insert_stereo().latency_samples;
+    const uint32_t mb_lat = media_b_strip_.pre_insert_stereo().latency_samples;
+    if (ma_lat > max_main) max_main = ma_lat;
+    if (mb_lat > max_main) max_main = mb_lat;
+
+    main_stage_max_lat_ = max_main;
+    stage_main_pdc_active_ = (max_main > 0);
+
+    if (!stage_main_pdc_active_) {
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            pdc_ch_[c].set_delay(0);
+            matrix_src_ptrs_main_[kSrcChPostBase + c] = ch_post_[c];
+        }
+        for (uint32_t g = 0; g < kNumGroups; ++g) {
+            pdc_grp_[g * 2].set_delay(0);
+            pdc_grp_[g * 2 + 1].set_delay(0);
+            matrix_src_ptrs_main_[kSrcGroupBase + g * 2] = grp_post_[g * 2];
+            matrix_src_ptrs_main_[kSrcGroupBase + g * 2 + 1] = grp_post_[g * 2 + 1];
+        }
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            pdc_media_a_[ch].set_delay(0);
+            pdc_media_b_[ch].set_delay(0);
+        }
+        matrix_src_ptrs_main_[kSrcMediaAL] = media_a_post_[0];
+        matrix_src_ptrs_main_[kSrcMediaAR] = media_a_post_[1];
+        matrix_src_ptrs_main_[kSrcMediaBL] = media_b_post_[0];
+        matrix_src_ptrs_main_[kSrcMediaBR] = media_b_post_[1];
+    } else {
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            pdc_ch_[c].set_delay(max_main);
+            matrix_src_ptrs_main_[kSrcChPostBase + c] = ch_post_pdc_[c];
+        }
+        for (uint32_t g = 0; g < kNumGroups; ++g) {
+            const uint32_t d = max_main - grp_lat[g];
+            pdc_grp_[g * 2].set_delay(d);
+            pdc_grp_[g * 2 + 1].set_delay(d);
+            matrix_src_ptrs_main_[kSrcGroupBase + g * 2] = grp_post_pdc_[g * 2];
+            matrix_src_ptrs_main_[kSrcGroupBase + g * 2 + 1] = grp_post_pdc_[g * 2 + 1];
+        }
+        const uint32_t da = max_main - ma_lat;
+        const uint32_t db = max_main - mb_lat;
+        pdc_media_a_[0].set_delay(da);
+        pdc_media_a_[1].set_delay(da);
+        pdc_media_b_[0].set_delay(db);
+        pdc_media_b_[1].set_delay(db);
+        matrix_src_ptrs_main_[kSrcMediaAL] = media_a_pdc_[0];
+        matrix_src_ptrs_main_[kSrcMediaAR] = media_a_pdc_[1];
+        matrix_src_ptrs_main_[kSrcMediaBL] = media_b_pdc_[0];
+        matrix_src_ptrs_main_[kSrcMediaBR] = media_b_pdc_[1];
+    }
+
+    // 2. Matrix stage PDC
+    uint32_t max_mtx = 0;
+    uint32_t mtx_lat[kNumMatrix]{};
+    for (uint32_t m = 0; m < kNumMatrix; ++m) {
+        mtx_lat[m] = mtx_strips_[m].pre_insert_stereo().latency_samples +
+                     mtx_strips_[m].post_insert_stereo().latency_samples;
+        if (mtx_lat[m] > max_mtx) max_mtx = mtx_lat[m];
+    }
+    mtx_stage_max_lat_ = max_mtx;
+    stage_mtx_pdc_active_ = (max_mtx > 0);
+    for (uint32_t m = 0; m < kNumMatrix; ++m) {
+        const uint32_t d = stage_mtx_pdc_active_ ? (max_mtx - mtx_lat[m]) : 0;
+        pdc_mtx_[m * 2].set_delay(d);
+        pdc_mtx_[m * 2 + 1].set_delay(d);
+    }
+}
+
+control::ErrorCode MixerEngine::attach_mono_insert(dsp::InsertPointId id,
+                                                   uint32_t index,
+                                                   dsp::MonoInsertFn fn,
+                                                   void* ctx,
+                                                   uint32_t latency_samples) noexcept {
+    if (!initialized_) return control::ErrorCode::NotInitialized;
+    const auto pol = check_latency_policy(id, latency_samples);
+    if (pol != control::ErrorCode::Ok) return pol;
+
+    dsp::MonoInsertSlot* slot = nullptr;
+    switch (id) {
+        case dsp::InsertPointId::CH_01:
+        case dsp::InsertPointId::CH_02:
+        case dsp::InsertPointId::CH_03:
+        case dsp::InsertPointId::CH_04:
+        case dsp::InsertPointId::CH_05:
+        case dsp::InsertPointId::CH_06: {
+            if (index >= kNumChannels) return control::ErrorCode::InvalidArgument;
+            const uint32_t ch_slot = static_cast<uint16_t>(id) - static_cast<uint16_t>(dsp::InsertPointId::CH_01);
+            slot = &strips_[index].insert_slot(ch_slot);
+            break;
+        }
+        case dsp::InsertPointId::AUX_01:
+            if (index >= kNumAux) return control::ErrorCode::InvalidArgument;
+            slot = &aux_strips_[index].pre_insert_mono();
+            break;
+        case dsp::InsertPointId::AUX_02:
+            if (index >= kNumAux) return control::ErrorCode::InvalidArgument;
+            slot = &aux_strips_[index].post_insert_mono();
+            break;
+        case dsp::InsertPointId::TB_01:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &talkback_strip_.pre_insert_mono();
+            break;
+        default:
+            return control::ErrorCode::InvalidArgument;
+    }
+
+    slot->fn = fn;
+    slot->ctx = ctx;
+    slot->latency_samples = latency_samples;
+    slot->enabled = (fn != nullptr);
+    recompute_stage_pdc();
+    return control::ErrorCode::Ok;
+}
+
+control::ErrorCode MixerEngine::attach_stereo_insert(dsp::InsertPointId id,
+                                                     uint32_t index,
+                                                     dsp::StereoInsertFn fn,
+                                                     void* ctx,
+                                                     uint32_t latency_samples) noexcept {
+    if (!initialized_) return control::ErrorCode::NotInitialized;
+    const auto pol = check_latency_policy(id, latency_samples);
+    if (pol != control::ErrorCode::Ok) return pol;
+
+    dsp::StereoInsertSlot* slot = nullptr;
+    switch (id) {
+        case dsp::InsertPointId::GRP_01:
+            if (index >= kNumGroups) return control::ErrorCode::InvalidArgument;
+            slot = &grp_strips_[index].pre_insert_stereo();
+            break;
+        case dsp::InsertPointId::GRP_02:
+            if (index >= kNumGroups) return control::ErrorCode::InvalidArgument;
+            slot = &grp_strips_[index].post_insert_stereo();
+            break;
+        case dsp::InsertPointId::FX_01:
+            if (index >= kNumFx) return control::ErrorCode::InvalidArgument;
+            slot = &fx_pre_insert_[index];
+            break;
+        case dsp::InsertPointId::FX_02:
+            if (index >= kNumFx) return control::ErrorCode::InvalidArgument;
+            slot = &fx_post_insert_[index];
+            break;
+        case dsp::InsertPointId::MTX_01:
+            if (index >= kNumMatrix) return control::ErrorCode::InvalidArgument;
+            slot = &mtx_strips_[index].pre_insert_stereo();
+            break;
+        case dsp::InsertPointId::MTX_02:
+            if (index >= kNumMatrix) return control::ErrorCode::InvalidArgument;
+            slot = &mtx_strips_[index].post_insert_stereo();
+            break;
+        case dsp::InsertPointId::MAIN_01:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &main_strip_.pre_insert_stereo();
+            break;
+        case dsp::InsertPointId::MAIN_02:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &main_strip_.post_insert_stereo();
+            break;
+        case dsp::InsertPointId::MST_01:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &master_strip_.pre_insert_stereo();
+            break;
+        case dsp::InsertPointId::MST_02:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &master_strip_.post_insert_stereo();
+            break;
+        case dsp::InsertPointId::MED_01:
+            if (index == 0) slot = &media_a_strip_.pre_insert_stereo();
+            else if (index == 1) slot = &media_b_strip_.pre_insert_stereo();
+            else return control::ErrorCode::InvalidArgument;
+            break;
+        case dsp::InsertPointId::MED_02:
+            if (index == 0) slot = &media_a_strip_.post_insert_stereo();
+            else if (index == 1) slot = &media_b_strip_.post_insert_stereo();
+            else return control::ErrorCode::InvalidArgument;
+            break;
+        case dsp::InsertPointId::MON_01:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &monitor_strip_.pre_insert_stereo();
+            break;
+        case dsp::InsertPointId::MON_02:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &monitor_strip_.post_insert_stereo();
+            break;
+        default:
+            return control::ErrorCode::InvalidArgument;
+    }
+
+    slot->fn = fn;
+    slot->ctx = ctx;
+    slot->latency_samples = latency_samples;
+    slot->enabled = (fn != nullptr);
+    recompute_stage_pdc();
+    return control::ErrorCode::Ok;
+}
+
+control::ErrorCode MixerEngine::attach_sum_enc(uint32_t src_idx,
+                                               dsp::SumEncFn fn,
+                                               void* ctx,
+                                               uint32_t latency_samples) noexcept {
+    if (!initialized_) return control::ErrorCode::NotInitialized;
+    if (latency_samples > 0) return control::ErrorCode::LatencyNotAllowed;
+    if (src_idx >= matrix::layout::kNumSrc) return control::ErrorCode::InvalidArgument;
+    matrix_.set_sum_enc_slot(src_idx, fn, ctx);
+    return control::ErrorCode::Ok;
+}
+
+control::ErrorCode MixerEngine::attach_sum_dec(uint32_t dst_idx,
+                                               dsp::SumDecFn fn,
+                                               void* ctx,
+                                               uint32_t latency_samples) noexcept {
+    if (!initialized_) return control::ErrorCode::NotInitialized;
+    if (latency_samples > 0) return control::ErrorCode::LatencyNotAllowed;
+    if (dst_idx >= matrix_.dst_count()) return control::ErrorCode::InvalidArgument;
+    matrix_.set_sum_dec_slot(dst_idx, fn, ctx);
+    return control::ErrorCode::Ok;
+}
+
+control::ErrorCode MixerEngine::detach_insert(dsp::InsertPointId id, uint32_t index) noexcept {
+    if (!initialized_) return control::ErrorCode::NotInitialized;
+    switch (id) {
+        case dsp::InsertPointId::CH_01:
+        case dsp::InsertPointId::CH_02:
+        case dsp::InsertPointId::CH_03:
+        case dsp::InsertPointId::CH_04:
+        case dsp::InsertPointId::CH_05:
+        case dsp::InsertPointId::CH_06:
+        case dsp::InsertPointId::AUX_01:
+        case dsp::InsertPointId::AUX_02:
+        case dsp::InsertPointId::TB_01:
+            return attach_mono_insert(id, index, nullptr, nullptr, 0);
+        case dsp::InsertPointId::SUM_01:
+            return attach_sum_enc(index, nullptr, nullptr, 0);
+        case dsp::InsertPointId::SUM_02:
+            return attach_sum_dec(index, nullptr, nullptr, 0);
+        default:
+            return attach_stereo_insert(id, index, nullptr, nullptr, 0);
+    }
 }
 
 bool MixerEngine::start_workers() noexcept {
@@ -270,7 +559,8 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
         const auto& cc = sc.ch[c];
         strips_[c].apply_targets(
             cc.trim_gain, cc.polarity_invert, sc.eff_ch_gain[c],
-            cc.pan, cc.solo_pfl, cc.solo_afl, ramp);
+            cc.pan, cc.solo_pfl, cc.solo_afl,
+            cc.order, cc.hpf_lpf, sc.global_pan_law, ramp);
 
         const float vsc_t = cc.vsc_playback ? 1.0f : 0.0f;
         if (vsc_t != vsc_tgt_[c]) {
@@ -406,11 +696,13 @@ void MixerEngine::run_system_inputs(uint32_t nframes) noexcept {
 
 void MixerEngine::run_fx_range(uint32_t begin, uint32_t end, uint32_t nframes) noexcept {
     for (uint32_t f = begin; f < end; ++f) {
+        fx_pre_insert_[f].invoke(fx_in_[f * 2], fx_in_[f * 2 + 1], nframes);
         fx_rack_.process_slot(
             f,
             fx_in_[f * 2], fx_in_[f * 2 + 1],
             fx_out_[f * 2], fx_out_[f * 2 + 1],
             nframes);
+        fx_post_insert_[f].invoke(fx_out_[f * 2], fx_out_[f * 2 + 1], nframes);
     }
 }
 
@@ -422,10 +714,16 @@ void MixerEngine::worker_stage1(void* ctx, uint32_t nframes) noexcept {
 
 void MixerEngine::worker_stage2(void* ctx, uint32_t nframes) noexcept {
     auto* self = static_cast<MixerEngine*>(ctx);
-    // Worker handles FX slots 4..7 (pull inputs + run DSP)
+    using namespace matrix::layout;
+    // Worker (Core 3) handles Groups 0..15 + FX slots 4..7 (balanced vs Core 2 Aux 0..15 + FX 0..3)
     self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_,
-                             matrix::layout::kDstFxBase + 8,
-                             matrix::layout::kDstFxBase + 16, nframes);
+                             kDstGroupBase, kDstFxBase, nframes);
+    for (uint32_t g = 0; g < kNumGroups; ++g) {
+        self->grp_strips_[g].process_stereo(self->grp_in_[g * 2], self->grp_in_[g * 2 + 1],
+                                            self->grp_post_[g * 2], self->grp_post_[g * 2 + 1], nframes);
+    }
+    self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_,
+                             kDstFxBase + 8, kDstFxBase + 16, nframes);
     self->run_fx_range(4, kNumFx, nframes);
 }
 
@@ -490,18 +788,15 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         run_system_inputs(nframes);
     }
 
-    // Barrier 1 -> Stage 2: Aux 0..15, Group 0..15, FX 0..7
+    // Barrier 1 -> Stage 2: Aux 0..15, Group 0..15, FX 0..7 (strictly 0-latency Aux/Group pulls)
     using namespace matrix::layout;
     if (use_worker) {
         worker_.dispatch(&MixerEngine::worker_stage2, this, nframes);
-        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstAuxBase, kDstFxBase + 8, nframes);
+        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstAuxBase, kDstGroupBase, nframes);
         for (uint32_t a = 0; a < kNumAux; ++a) {
             aux_strips_[a].process_mono(aux_in_[a], aux_post_[a], nframes);
         }
-        for (uint32_t g = 0; g < kNumGroups; ++g) {
-            grp_strips_[g].process_stereo(grp_in_[g * 2], grp_in_[g * 2 + 1],
-                                          grp_post_[g * 2], grp_post_[g * 2 + 1], nframes);
-        }
+        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstFxBase, kDstFxBase + 8, nframes);
         run_fx_range(0, 4, nframes);
         worker_.wait();
     } else {
@@ -516,17 +811,37 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         run_fx_range(0, kNumFx, nframes);
     }
 
+    // Optional Stage-Level PDC alignment before Main Mix (0 cycles when inactive!)
+    const float* const* main_srcs = matrix_src_ptrs_;
+    if (__builtin_expect(stage_main_pdc_active_, 0)) {
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            pdc_ch_[c].process(ch_post_[c], ch_post_pdc_[c], nframes);
+        }
+        for (uint32_t g = 0; g < kNumGroups * 2; ++g) {
+            pdc_grp_[g].process(grp_post_[g], grp_post_pdc_[g], nframes);
+        }
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            pdc_media_a_[ch].process(media_a_post_[ch], media_a_pdc_[ch], nframes);
+            pdc_media_b_[ch].process(media_b_post_[ch], media_b_pdc_[ch], nframes);
+        }
+        main_srcs = matrix_src_ptrs_main_;
+    }
+
     // Barrier 2 -> Stage 3 (Core 2):
     //   1) Main Mix L/R -> Master L/R
-    matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstMainL, kDstMainR + 1, nframes);
+    matrix_.pull_range(main_srcs, matrix_dst_ptrs_, kDstMainL, kDstMainR + 1, nframes);
     main_strip_.process_stereo(main_in_[0], main_in_[1], main_post_[0], main_post_[1], nframes);
     master_strip_.process_stereo(main_post_[0], main_post_[1], master_post_[0], master_post_[1], nframes);
 
     //   2) Matrix 0..7 L/R (pulled AFTER Main Mix -> zero 1-block latency!)
-    matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstMatrixBase, kDstMainL, nframes);
+    matrix_.pull_range(main_srcs, matrix_dst_ptrs_, kDstMatrixBase, kDstMainL, nframes);
     for (uint32_t m = 0; m < kNumMatrix; ++m) {
         mtx_strips_[m].process_stereo(mtx_in_[m * 2], mtx_in_[m * 2 + 1],
                                       mtx_post_[m * 2], mtx_post_[m * 2 + 1], nframes);
+        if (__builtin_expect(stage_mtx_pdc_active_, 0)) {
+            pdc_mtx_[m * 2].process(mtx_post_[m * 2], mtx_post_[m * 2], nframes);
+            pdc_mtx_[m * 2 + 1].process(mtx_post_[m * 2 + 1], mtx_post_[m * 2 + 1], nframes);
+        }
     }
 
     //   3) Monitor/Solo bus (any active PFL/AFL overrides Main Mix fallback)

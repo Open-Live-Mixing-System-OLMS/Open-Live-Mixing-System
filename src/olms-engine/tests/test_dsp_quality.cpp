@@ -74,7 +74,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     strip_open.set_gate(-120.0f, -126.0f, 0.0f, 0.1f, 0.0f, 10.0f);
-    strip_open.set_eq_band(7, {0, 1, 18000.0f, 0.0f, 0.707f, false});
+    strip_open.set_hpf_lpf({80.0f, 2, false, 18000.0f, 1, false}, 0);
+    strip_open.set_eq_band(7, {olms::dsp::SvfMode::Bypass, 1, 18000.0f, 0.0f, 0.707f, false}, 0);
     float open_out[kBlock]{};
     strip_open.process(imp_in, open_out, kBlock);
     strip_open.destroy();

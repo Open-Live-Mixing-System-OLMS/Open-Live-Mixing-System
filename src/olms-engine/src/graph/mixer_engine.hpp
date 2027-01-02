@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include <crill/seqlock_object.h>
@@ -28,6 +29,7 @@
 #include "control/console_state.hpp"
 #include "dsp/bus_strip.hpp"
 #include "dsp/channel_strip.hpp"
+#include "dsp/insert_point.hpp"
 #include "fx/stereo_fx_rack.hpp"
 #include "graph/futex_worker.hpp"
 #include "matrix/sparse_matrix.hpp"
@@ -69,14 +71,11 @@ struct MeterSnapshot {
     float monitor_r_peak{0.0f};
 };
 
-// Complete 48ch/48bus clean-room OLMS Gate 2 RT audio graph:
-//   Stage 1 (parallel): VSC 5-10 ms crossfade + 48 mono/stereo-linked strips
-//                       (Core 2: ch 0..23 + Media A/B + TalkBack, Core 3: ch 24..47)
-//   Stage 2 (parallel): SparseMatrix pull + Aux/Grp BusStrips + 8 stereo FX
-//                       (Core 2: Aux 0..15 + Grp 0..15 + FX 0..3, Core 3: FX 4..7)
-//   Stage 3 (Core 2):   Main Mix -> Master -> Matrix 0..7 (zero 1-block delay!)
-//                       -> Monitor/Solo (PFL/AFL or Main Mix fallback)
-//                       -> Graceful/CONFIG mute ramp -> RF64 SPSC push -> SeqLock meter publish
+// Complete 48ch/48bus clean-room OLMS Gate 2.5 RT audio graph:
+//   - Reorderable 6-permutation {Gate, EQ, Comp} strip behind fixed TPT SVF f64 HPF/LPF
+//   - 25 canonical zero-cost coded insert points (insert-points.md)
+//   - float64 AVX2 FMA SparseMatrix summing + INS-SUM-01/02 boundaries
+//   - Stage-level PDC (0 cycles when all inserts report 0 latency)
 class MixerEngine {
 public:
     static constexpr uint32_t kNumChannels = 48;
@@ -85,6 +84,7 @@ public:
     static constexpr uint32_t kNumFx = 8;
     static constexpr uint32_t kNumMatrix = 8;
     static constexpr uint32_t kMaxBlock = 256;
+    static constexpr uint32_t kMaxPdcDelaySamples = 512; // power of 2
     static constexpr uint32_t kDefaultVscRampSamples = 384; // 8 ms @ 48 kHz
     static constexpr uint32_t kSafetyMuteRampSamples = 240; // 5 ms @ 48 kHz
 
@@ -123,6 +123,31 @@ public:
     control::ErrorCode reconfigure_sample_rate(uint32_t sample_rate) noexcept;
     uint8_t active_tier_channels() const noexcept { return active_tier_ch_.load(std::memory_order_relaxed); }
 
+    // Canonical 25-point coded insert attach/detach API (insert-points.md §3 enforced).
+    control::ErrorCode attach_mono_insert(dsp::InsertPointId id,
+                                          uint32_t index,
+                                          dsp::MonoInsertFn fn,
+                                          void* ctx,
+                                          uint32_t latency_samples = 0) noexcept;
+    control::ErrorCode attach_stereo_insert(dsp::InsertPointId id,
+                                            uint32_t index,
+                                            dsp::StereoInsertFn fn,
+                                            void* ctx,
+                                            uint32_t latency_samples = 0) noexcept;
+    control::ErrorCode attach_sum_enc(uint32_t src_idx,
+                                      dsp::SumEncFn fn,
+                                      void* ctx,
+                                      uint32_t latency_samples = 0) noexcept;
+    control::ErrorCode attach_sum_dec(uint32_t dst_idx,
+                                      dsp::SumDecFn fn,
+                                      void* ctx,
+                                      uint32_t latency_samples = 0) noexcept;
+    control::ErrorCode detach_insert(dsp::InsertPointId id, uint32_t index = 0) noexcept;
+
+    bool is_main_stage_pdc_active() const noexcept { return stage_main_pdc_active_; }
+    uint32_t main_stage_max_latency() const noexcept { return main_stage_max_lat_; }
+    uint32_t mtx_stage_max_latency() const noexcept { return mtx_stage_max_lat_; }
+
     // Graceful click-free output fade to digital silence for SIGTERM teardown (< 2 s).
     void request_graceful_mute() noexcept {
         graceful_mute_req_.store(true, std::memory_order_release);
@@ -131,7 +156,7 @@ public:
         return output_silenced_.load(std::memory_order_acquire);
     }
 
-    // Off-RT atomic scene staging & commit (12 VCA, 12 MG, Stereo Link, Matrix sends)
+    // Off-RT atomic scene staging & commit (12 VCA, 12 MG, Stereo Link, StripOrder, PanLaw, Matrix sends)
     control::ConsoleScene& stage_scene() noexcept { return scene_staging_.staging(); }
     uint64_t commit_scene(bool apply_matrix_gains = true) noexcept {
         return scene_staging_.commit(apply_matrix_gains);
@@ -140,7 +165,7 @@ public:
         return scene_staging_.committed_generation();
     }
 
-    // Full Gate 2 RT block entry (strictly zero allocation).
+    // Full Gate 2.5 RT block entry (strictly zero allocation).
     void process_block(const backend::ProcessBuffers& bufs, uint32_t nframes) noexcept;
 
     // Gate 1 compatibility overload (maps inputs -> ch_in, out_l/out_r -> master_out).
@@ -174,6 +199,37 @@ public:
     fx::StereoFxRack& fx_rack() noexcept { return fx_rack_; }
 
 private:
+    struct FixedDelayLine {
+        static constexpr uint32_t kMask = kMaxPdcDelaySamples - 1;
+        alignas(64) float ring[kMaxPdcDelaySamples]{};
+        uint32_t write_pos{0};
+        uint32_t delay_samples{0};
+
+        void set_delay(uint32_t d) noexcept {
+            const uint32_t clamped = (d < kMaxPdcDelaySamples) ? d : (kMaxPdcDelaySamples - 1);
+            if (clamped != delay_samples) {
+                delay_samples = clamped;
+                write_pos = 0;
+                std::memset(ring, 0, sizeof(ring));
+            }
+        }
+
+        void process(const float* in, float* out, uint32_t nframes) noexcept {
+            if (delay_samples == 0) {
+                if (out != in) std::memcpy(out, in, sizeof(float) * nframes);
+                return;
+            }
+            uint32_t wp = write_pos;
+            const uint32_t d = delay_samples;
+            for (uint32_t i = 0; i < nframes; ++i) {
+                ring[wp] = in[i];
+                out[i] = ring[(wp - d) & kMask];
+                wp = (wp + 1) & kMask;
+            }
+            write_pos = wp;
+        }
+    };
+
     static void worker_stage1(void* ctx, uint32_t nframes) noexcept;
     static void worker_stage2(void* ctx, uint32_t nframes) noexcept;
     void run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint32_t nframes) noexcept;
@@ -182,6 +238,8 @@ private:
     void apply_scene_rt(const control::ConsoleScene& sc) noexcept;
     void mix_vsc_input(uint32_t ch, const float* live, float* dst, uint32_t nframes) noexcept;
     void update_output_safety_ramp(float target, uint32_t nframes) noexcept;
+    void recompute_stage_pdc() noexcept;
+    control::ErrorCode check_latency_policy(dsp::InsertPointId id, uint32_t latency_samples) const noexcept;
 
     EngineConfig cfg_{};
     size_t logical_sends_{0};
@@ -224,6 +282,20 @@ private:
     dsp::BusStrip talkback_strip_{};
     dsp::BusStrip monitor_strip_{};
 
+    std::array<dsp::StereoInsertSlot, kNumFx> fx_pre_insert_{};
+    std::array<dsp::StereoInsertSlot, kNumFx> fx_post_insert_{};
+
+    // Stage-level PDC state (0 cycles when inactive)
+    bool stage_main_pdc_active_{false};
+    bool stage_mtx_pdc_active_{false};
+    uint32_t main_stage_max_lat_{0};
+    uint32_t mtx_stage_max_lat_{0};
+    std::array<FixedDelayLine, kNumChannels> pdc_ch_{};
+    std::array<FixedDelayLine, kNumGroups * 2> pdc_grp_{};
+    std::array<FixedDelayLine, 2> pdc_media_a_{};
+    std::array<FixedDelayLine, 2> pdc_media_b_{};
+    std::array<FixedDelayLine, kNumMatrix * 2> pdc_mtx_{};
+
     matrix::SparseMatrix matrix_{};
     fx::StereoFxRack fx_rack_{};
     recorder::Rf64Recorder recorder_{};
@@ -236,13 +308,17 @@ private:
     alignas(64) float ch_mix_in_[kNumChannels][kMaxBlock]{};
     alignas(64) float ch_pre_[kNumChannels][kMaxBlock]{};
     alignas(64) float ch_post_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_post_pdc_[kNumChannels][kMaxBlock]{};
     alignas(64) float media_a_post_[2][kMaxBlock]{};
+    alignas(64) float media_a_pdc_[2][kMaxBlock]{};
     alignas(64) float media_b_post_[2][kMaxBlock]{};
+    alignas(64) float media_b_pdc_[2][kMaxBlock]{};
     alignas(64) float talkback_post_[kMaxBlock]{};
     alignas(64) float aux_in_[kNumAux][kMaxBlock]{};
     alignas(64) float aux_post_[kNumAux][kMaxBlock]{};
     alignas(64) float grp_in_[kNumGroups * 2][kMaxBlock]{};
     alignas(64) float grp_post_[kNumGroups * 2][kMaxBlock]{};
+    alignas(64) float grp_post_pdc_[kNumGroups * 2][kMaxBlock]{};
     alignas(64) float fx_in_[kNumFx * 2][kMaxBlock]{};
     alignas(64) float fx_out_[kNumFx * 2][kMaxBlock]{};
     alignas(64) float mtx_in_[kNumMatrix * 2][kMaxBlock]{};
@@ -255,6 +331,7 @@ private:
     alignas(64) float silence_buf_[kMaxBlock]{};
 
     const float* matrix_src_ptrs_[matrix::layout::kNumSrc]{};
+    const float* matrix_src_ptrs_main_[matrix::layout::kNumSrc]{};
     float* matrix_dst_ptrs_[matrix::layout::kNumDst]{};
 };
 
