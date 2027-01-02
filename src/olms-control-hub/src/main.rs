@@ -17,6 +17,7 @@
 //! Isolated Core 0 Control Hub daemon for `olms-engine` (Phase B).
 
 mod auth;
+mod clock;
 mod diagnostics;
 mod ipc_client;
 mod nmos;
@@ -416,6 +417,7 @@ async fn main() {
     }
 
     let diagnostics = DiagnosticsState::from_env();
+    let clock = clock::ClockState::from_env();
     let app_state = AppState {
         ipc,
         auth,
@@ -425,6 +427,7 @@ async fn main() {
         diagnostics,
         tempo,
         nmos,
+        clock,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,

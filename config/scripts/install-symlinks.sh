@@ -181,6 +181,7 @@ LIB_EXEC_FILES=(
     "aoip-mirror-check.sh"
     "aoip-mirror.py"
     "plugin-rack-start.sh"
+    "clock-select.py"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755

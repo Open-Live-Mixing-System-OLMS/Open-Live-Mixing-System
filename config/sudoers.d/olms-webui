@@ -29,3 +29,4 @@ olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier 8 --buffer [36][24]\:
 olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier 8 --buffer 128\:[23] --apply
 olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier [1234][02468] --buffer [36][24]\:[23] --apply
 olms ALL=(root) NOPASSWD: /usr/bin/olms set-profile --tier [1234][02468] --buffer 128\:[23] --apply
+olms ALL=(root) NOPASSWD: /usr/bin/olms ^set-clock (auto|local|ptp-aes67|word-clock|hw-bridge)( --device hw\:[A-Za-z0-9_]+(\,[0-9]+)?)?( --fallback (local|strict))?( --apply)?$

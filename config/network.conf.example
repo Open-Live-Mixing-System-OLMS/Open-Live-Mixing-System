@@ -116,3 +116,14 @@ OLMS_NET_MIRROR_PORT="8096"
 OLMS_NET_NMOS_TAKEOVER_URL=""
 OLMS_NET_NMOS_SENDER_ID=""
 OLMS_NET_NMOS_SDP_FILE=""
+
+# Unified Master Clock Source selector (CONFIG MODE only; P3-01)
+#   auto       = PTPv2/AES67 (if locked <= timeout) -> hw-bridge/word-clock -> local ALSA
+#   local      = primary local ALSA card (USB / PCIe / FireWire)
+#   ptp-aes67  = external PTPv2 Grandmaster (hw:RAVENNA / aes67-linux-daemon; NOT LAB-CERTIFIED)
+#   word-clock = external Word Clock sync on explicit ALSA device (NOT LAB-CERTIFIED)
+#   hw-bridge  = external Milan/AVB or hardware AoIP bridge (NOT LAB-CERTIFIED)
+OLMS_MASTER_CLOCK_SOURCE="auto"
+OLMS_MASTER_CLOCK_DEVICE=""
+OLMS_MASTER_CLOCK_TIMEOUT_S="8"
+OLMS_MASTER_CLOCK_FALLBACK="local"

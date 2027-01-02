@@ -69,8 +69,24 @@ JACK_CMD=(/usr/bin/jackd -R -P 80 -n olms)
 
 case "${BACKEND}" in
     alsa)
+        olms_load_network_conf
+        CLOCK_SELECT=""
+        if [[ -f "${SCRIPT_DIR}/clock-select.py" ]]; then
+            CLOCK_SELECT="${SCRIPT_DIR}/clock-select.py"
+        elif [[ -f "/usr/lib/olms/clock-select.py" ]]; then
+            CLOCK_SELECT="/usr/lib/olms/clock-select.py"
+        fi
         DEVICE="${OLMS_AUDIO_DEVICE:-}"
-        if [[ -z "${DEVICE}" ]]; then
+        if [[ -n "${DEVICE}" ]]; then
+            if [[ -n "${CLOCK_SELECT}" ]]; then
+                python3 "${CLOCK_SELECT}" resolve --override-device "${DEVICE}" --sample-rate "${SAMPLE_RATE}" >/dev/null || true
+            fi
+        elif [[ -n "${CLOCK_SELECT}" ]]; then
+            if ! DEVICE="$(python3 "${CLOCK_SELECT}" resolve --sample-rate "${SAMPLE_RATE}")"; then
+                log_err "Master Clock resolver failed to select an ALSA audio device."
+                exit 1
+            fi
+        else
             CARD="$(olms_alsa_find_audio_card || true)"
             if [[ -z "${CARD}" ]]; then
                 log_err "No supported ALSA audio device (USB/PCIe/FireWire) found for backend 'alsa'."

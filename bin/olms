@@ -100,6 +100,8 @@ Networking (AoIP / DSP Farm):
   aoip <action>           Control Core 0 AoIP auto-patcher (start|stop|status)
   nodes [--json]          Show 1 Hz AoIP DSP Farm & stagebox node telemetry
   nmos [status|--json]    Show Core 0 NMOS IS-04/IS-05 status (NOT LAB-CERTIFIED)
+  clock [status|--json|list] Show active Master Clock status or candidate sources
+  set-clock <source> [args]  Configure Master Clock source (--apply CONFIG MODE only)
 
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
@@ -614,6 +616,131 @@ print(f"  activations : {d.get('activations_count', 0)} (last_tai={d.get('last_a
 EOF_NMOS
 }
 
+cmd_clock() {
+    local sub="${1:-status}"
+    case "${sub}" in
+        status)
+            shift || true
+            exec python3 "${OLMS_LIB_DIR}/clock-select.py" status "$@"
+            ;;
+        --json)
+            exec python3 "${OLMS_LIB_DIR}/clock-select.py" status --json
+            ;;
+        list)
+            shift
+            exec python3 "${OLMS_LIB_DIR}/clock-select.py" list "$@"
+            ;;
+        -h|--help)
+            echo "Usage: olms clock [status [--json] | --json | list [--json]]"
+            ;;
+        *)
+            log_err "Unknown clock subcommand '${sub}' (expected status|list|--json)."
+            exit 1
+            ;;
+    esac
+}
+
+cmd_set_clock() {
+    local -a orig_args=("$@")
+    local source=""
+    local do_apply=0
+    local -a set_args=()
+
+    if [[ $# -eq 0 ]]; then
+        log_err "Usage: olms set-clock <auto|local|ptp-aes67|word-clock|hw-bridge> [--device <hw:...>] [--timeout N] [--fallback local|strict] [--save|--apply]"
+        exit 1
+    fi
+
+    source="$1"
+    shift
+    case "${source}" in
+        auto|local|ptp-aes67|word-clock|hw-bridge) ;;
+        -h|--help)
+            echo "Usage: olms set-clock <auto|local|ptp-aes67|word-clock|hw-bridge> [--device <hw:...>] [--timeout N] [--fallback local|strict] [--save|--apply]"
+            exit 0
+            ;;
+        *)
+            log_err "Invalid Master Clock source '${source}' (expected auto|local|ptp-aes67|word-clock|hw-bridge)."
+            exit 1
+            ;;
+    esac
+    set_args+=("${source}")
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --device)
+                [[ $# -ge 2 ]] || { log_err "--device requires an argument."; exit 1; }
+                set_args+=(--device "$2")
+                shift 2
+                ;;
+            --timeout)
+                [[ $# -ge 2 ]] || { log_err "--timeout requires an argument."; exit 1; }
+                set_args+=(--timeout "$2")
+                shift 2
+                ;;
+            --fallback)
+                [[ $# -ge 2 ]] || { log_err "--fallback requires an argument."; exit 1; }
+                set_args+=(--fallback "$2")
+                shift 2
+                ;;
+            --save)
+                do_apply=0
+                shift
+                ;;
+            --apply)
+                do_apply=1
+                shift
+                ;;
+            *)
+                log_err "Unknown option for set-clock: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    if (( do_apply )); then
+        local op_state
+        op_state="$(olms_get_status_field op_state show)"
+        if [[ "${op_state}" != "config" ]]; then
+            log_err "Cannot apply Master Clock change outside CONFIG MODE (restarts JACK). Run 'olms config-mode' first."
+            exit 1
+        fi
+    fi
+
+    local conf_dir
+    conf_dir="$(dirname "${OLMS_NETWORK_CONF}")"
+    if [[ "${EUID}" -ne 0 ]] && { (( do_apply )) || [[ ! -w "${conf_dir}" ]]; }; then
+        exec sudo "${BASH_SOURCE[0]}" set-clock "${orig_args[@]}"
+    fi
+
+    python3 "${OLMS_LIB_DIR}/clock-select.py" set "${set_args[@]}"
+
+    if (( do_apply )) && [[ "${EUID}" -eq 0 ]]; then
+        local eng_active=0 eng_unit=""
+        if systemctl is-active --quiet olms-engine.service 2>/dev/null; then
+            eng_active=1; eng_unit="olms-engine.service"
+        elif systemctl is-active --quiet olms-ardour.service 2>/dev/null; then
+            eng_active=1; eng_unit="olms-ardour.service"
+        fi
+        if systemctl is-active --quiet olms-jack@alsa.service 2>/dev/null; then
+            log_info "Applying Master Clock change (restarting olms-jack@alsa.service + ${eng_unit:-none})..."
+            if (( eng_active )); then
+                systemctl stop "${eng_unit}"
+            fi
+            systemctl restart olms-jack@alsa.service
+            if (( eng_active )); then
+                systemctl start "${eng_unit}"
+            fi
+            log_info "Master Clock applied (JACK + ${eng_unit:-none} restarted)."
+        else
+            python3 "${OLMS_LIB_DIR}/clock-select.py" resolve >/dev/null || true
+            log_info "Master Clock saved and resolved (olms-jack@alsa.service not currently active)."
+        fi
+    else
+        log_info "Master Clock saved to ${OLMS_NETWORK_CONF} (takes effect on next JACK restart or --apply in CONFIG MODE)."
+    fi
+}
+
 case "${1:-}" in
     dsp-node|--dsp-node) shift; cmd_dsp_node "$@" ;;
     plugin-rack|--plugin-rack) shift; cmd_plugin_rack "$@" ;;
@@ -622,6 +749,8 @@ case "${1:-}" in
     aoip)         shift; cmd_aoip "$@" ;;
     nodes)        shift; cmd_nodes "$@" ;;
     nmos)         shift; cmd_nmos "$@" ;;
+    clock)        shift; cmd_clock "$@" ;;
+    set-clock)    shift; cmd_set_clock "$@" ;;
     engine)       shift; cmd_engine "$@" ;;
     prod)         shift; cmd_prod "$@" ;;
     local)        shift; cmd_local "$@" ;;

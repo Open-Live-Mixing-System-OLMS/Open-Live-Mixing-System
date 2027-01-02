@@ -36,6 +36,7 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
 use crate::auth::{ActiveDesk, AuthError, AuthManager, Role, Session};
+use crate::clock::{validate_alsa_device, validate_clock_source, validate_fallback, ClockState, SetClockRequest};
 use crate::diagnostics::{ClientErrorInput, DiagnosticsState};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
 use crate::nmos::{NmosError, NmosState, PatchStagedRequest, CONTROL_SR_V1_1, IS04_VERSION, IS05_VERSION, TRANSPORT_RTP_MCAST};
@@ -170,6 +171,7 @@ pub struct AppState {
     pub diagnostics: DiagnosticsState,
     pub tempo: TempoManager,
     pub nmos: NmosState,
+    pub clock: ClockState,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -216,6 +218,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tempo/source", post(http_tempo_source))
         .route("/api/v1/fx/{slot}/tempo-sync", post(http_fx_tempo_sync))
         .route("/api/v1/nmos/status", get(http_nmos_status))
+        .route("/api/v1/clock/status", get(http_clock_status))
+        .route("/api/v1/clock/source", post(http_clock_source))
         .route("/x-nmos", get(http_nmos_root).options(http_nmos_options))
         .route("/x-nmos/", get(http_nmos_root).options(http_nmos_options))
         .route("/x-nmos/node", get(http_nmos_node_versions).options(http_nmos_options))
@@ -1935,6 +1939,124 @@ async fn http_nmos_options() -> axum::response::Response {
         .into_response()
 }
 
+async fn http_clock_status(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if auth_http(&state, &headers, addr.ip()).is_err() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    let clock = state.clock.clone();
+    let (status, candidates) = tokio::task::spawn_blocking(move || {
+        (clock.read_status(), clock.list_candidates_sync())
+    })
+    .await
+    .unwrap_or_else(|_| (state.clock.read_status(), json!([])));
+    let config_mode = is_config_mode_allowed(&state).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": status,
+            "candidates": candidates,
+            "config_mode": config_mode,
+        })),
+    )
+        .into_response()
+}
+
+async fn http_clock_source(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<SetClockRequest>,
+) -> axum::response::Response {
+    let Ok(session) = auth_http(&state, &headers, addr.ip()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    };
+    if !session.is_master() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "master_only" }))).into_response();
+    }
+    if !is_config_mode_allowed(&state).await {
+        return (
+            StatusCode::LOCKED,
+            Json(json!({
+                "error": "locked_in_show_mode",
+                "message": "Master Clock changes are permitted in CONFIG MODE only."
+            })),
+        )
+            .into_response();
+    }
+    let src = match validate_clock_source(body.source.trim()) {
+        Ok(s) => s,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    };
+    let dev_owned = body.device.as_deref().map(str::trim).unwrap_or("").to_string();
+    if !dev_owned.is_empty() {
+        if let Err(e) = validate_alsa_device(&dev_owned) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    }
+    if matches!(src, "word-clock" | "hw-bridge") && dev_owned.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "clock_device_required",
+                "message": "Selected clock source requires an explicit ALSA device (hw:...)."
+            })),
+        )
+            .into_response();
+    }
+    let fb_opt = match body.fallback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match validate_fallback(raw) {
+            Ok(fb) => Some(fb.to_string()),
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+        },
+        None => None,
+    };
+
+    let clock = state.clock.clone();
+    let apply = body.apply;
+    let res = tokio::task::spawn_blocking(move || {
+        let dev_arg = if dev_owned.is_empty() {
+            None
+        } else {
+            Some(dev_owned.as_str())
+        };
+        let out = clock.apply_source_sync(src, dev_arg, fb_opt.as_deref(), apply)?;
+        Ok::<(String, serde_json::Value), String>((out, clock.read_status()))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((msg, status))) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "applied": apply,
+                "message": msg,
+                "status": status,
+                "config_mode": true,
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "clock_update_failed", "detail": err })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "clock_task_panicked" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn http_nmos_status(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -2282,6 +2404,11 @@ mod tests {
             slave_mirror: SlaveMirror::bind_default().await,
             tempo: TempoManager::new(false),
             nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: std::env::temp_dir().join("olms_unused_clock.json"),
+                clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
+                runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             diagnostics: DiagnosticsState::from_env(),
             local_mode: false,
             default_meter_hz: 60,
@@ -2381,6 +2508,11 @@ mod tests {
             diagnostics: diag,
             tempo: TempoManager::new(false),
             nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: std::env::temp_dir().join("olms_unused_clock.json"),
+                clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
+                runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2495,6 +2627,11 @@ Connection: close
             },
             tempo: TempoManager::new(false),
             nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: std::env::temp_dir().join("olms_unused_clock.json"),
+                clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
+                runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2593,6 +2730,11 @@ Connection: close
             },
             tempo: TempoManager::new(false),
             nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: std::env::temp_dir().join("olms_unused_clock.json"),
+                clock_select_bin: std::env::temp_dir().join("olms_unused_clock.py"),
+                runner: crate::clock::ClockRunner::CustomBin(std::path::PathBuf::from("/bin/false")),
+            },
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2679,6 +2821,152 @@ Connection: close
         tx_f.send(WsMsg::Text(json!({"type":"switch_desk","desk":"monitor"}).to_string().into())).await.unwrap();
         let msg_f = recv_text_containing(&mut rx_f, r#""type":"error""#).await;
         assert!(msg_f.contains(r#""error":"unauthorized""#), "{msg_f}");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn clock_rest_auth_show_lock_validation_and_mock_runner() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let base = std::env::temp_dir().join(format!("olms_clock_http_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let status_json = base.join("status.json");
+        std::fs::write(&status_json, r#"{"op_state":"show"}"#).unwrap();
+
+        let clock_json = base.join("clock.json");
+        std::fs::write(
+            &clock_json,
+            r#"{"configured_source":"auto","active_source":"local","active_device":"hw:0,0","lab_certified":true}"#,
+        )
+        .unwrap();
+
+        let args_log = base.join("runner_args.txt");
+        let runner_path = base.join("mock_olms.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '{{\"configured_source\":\"ptp-aes67\",\"active_source\":\"ptp-aes67\",\"active_device\":\"hw:RAVENNA\",\"lab_certified\":false,\"certification_warning\":\"NOT LAB-CERTIFIED\"}}' > \"{}\"\necho mock-ok\n",
+            args_log.display(),
+            clock_json.display()
+        );
+        std::fs::write(&runner_path, script).unwrap();
+        let mut perms = std::fs::metadata(&runner_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&runner_path, perms).unwrap();
+
+        let auth = AuthManager::from_json_str(
+            r#"{
+                "users": {
+                    "admin": { "label": "Master", "passcode": "0000", "role": "master", "enabled": true, "token": "t_master" },
+                    "mus1": { "label": "Mus1", "passcode": "1111", "role": "musician", "enabled": true, "token": "t_mus", "aux_sends": [1] }
+                },
+                "roles": {}
+            }"#,
+        )
+        .unwrap();
+        let ipc = EngineIpcClient::new(format!("/tmp/olms_no_sock_clk_{}.sock", std::process::id()));
+        let (_mtx, mrx) = watch::channel(None);
+        let (etx, _) = broadcast::channel(16);
+        let state = AppState {
+            ipc,
+            auth,
+            scenes: SceneStore::new(&base.join("scenes")),
+            nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            slave_mirror: SlaveMirror::bind_default().await,
+            diagnostics: DiagnosticsState {
+                client_errors: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+                crash_state_path: base.join("crash-state.json"),
+                status_json_path: status_json.clone(),
+                bug_report_bin: std::path::PathBuf::from("/bin/false"),
+                crash_recorder_bin: base.join("no-recorder.sh"),
+            },
+            tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
+            clock: ClockState {
+                status_path: clock_json.clone(),
+                clock_select_bin: base.join("missing-clock-select.py"),
+                runner: crate::clock::ClockRunner::CustomBin(runner_path),
+            },
+            local_mode: false,
+            default_meter_hz: 30,
+            meter_rx: mrx,
+            events_tx: etx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            start_time: Instant::now(),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        async fn http_req(port: u16, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let auth_hdr = if token.is_empty() {
+                String::new()
+            } else {
+                format!("Authorization: Bearer {token}\r\n")
+            };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let code = resp.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            let out = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (code, out)
+        }
+
+        // GET /api/v1/clock/status: 401 unauth, 200 auth
+        let (c_u, _) = http_req(port, "GET", "/api/v1/clock/status", "", "").await;
+        assert_eq!(c_u, 401);
+        let (c_ok, b_ok) = http_req(port, "GET", "/api/v1/clock/status", "t_mus", "").await;
+        assert_eq!(c_ok, 200);
+        assert!(b_ok.contains(r#""active_device":"hw:0,0""#), "{b_ok}");
+
+        // POST /api/v1/clock/source: 401 unauth, 403 non-master, 423 in SHOW MODE
+        let (c_p_u, _) = http_req(port, "POST", "/api/v1/clock/source", "", r#"{"source":"local"}"#).await;
+        assert_eq!(c_p_u, 401);
+        let (c_p_m, _) = http_req(port, "POST", "/api/v1/clock/source", "t_mus", r#"{"source":"local"}"#).await;
+        assert_eq!(c_p_m, 403);
+        let (c_show, b_show) = http_req(port, "POST", "/api/v1/clock/source", "t_master", r#"{"source":"local"}"#).await;
+        assert_eq!(c_show, 423);
+        assert!(b_show.contains("locked_in_show_mode"), "{b_show}");
+
+        // Switch to CONFIG MODE
+        std::fs::write(&status_json, r#"{"op_state":"config"}"#).unwrap();
+
+        // 400 validation errors
+        let (c_bad_src, _) = http_req(port, "POST", "/api/v1/clock/source", "t_master", r#"{"source":"dante"}"#).await;
+        assert_eq!(c_bad_src, 400);
+        let (c_inj, _) = http_req(port, "POST", "/api/v1/clock/source", "t_master", r#"{"source":"hw-bridge","device":"hw:1;rm -rf"}"#).await;
+        assert_eq!(c_inj, 400);
+        let (c_nodev, _) = http_req(port, "POST", "/api/v1/clock/source", "t_master", r#"{"source":"word-clock"}"#).await;
+        assert_eq!(c_nodev, 400);
+
+        // 200 valid update in CONFIG MODE with mock runner
+        let (c_set, b_set) = http_req(
+            port,
+            "POST",
+            "/api/v1/clock/source",
+            "t_master",
+            r#"{"source":"ptp-aes67","device":"hw:RAVENNA","fallback":"local","apply":true}"#,
+        )
+        .await;
+        assert_eq!(c_set, 200, "{b_set}");
+        assert!(b_set.contains(r#""applied":true"#), "{b_set}");
+        assert!(b_set.contains("NOT LAB-CERTIFIED"), "{b_set}");
+        let argv = std::fs::read_to_string(&args_log).unwrap();
+        assert_eq!(argv.lines().collect::<Vec<_>>(), vec!["set-clock", "ptp-aes67", "--device", "hw:RAVENNA", "--fallback", "local", "--apply"]);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&base);
