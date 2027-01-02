@@ -34,6 +34,7 @@ const { createSettingsBridge } = require("./olms-settings.js");
 const { createSponsorBridge } = require("./olms-sponsors.js");
 
 const STATUS_FILE = process.env.OLMS_STATUS_FILE || "/run/olms/status.json";
+const NODES_FILE = process.env.OLMS_NODES_FILE || "/run/olms/nodes.json";
 const HEALTH_FILE = process.env.OLMS_HEALTH_FILE || "/run/olms/health.json";
 const LATENCY_FILE = process.env.OLMS_LATENCY_FILE || "/run/olms/latency-test.json";
 const HW_PROFILE_FILE = process.env.OLMS_HW_PROFILE_FILE || "/etc/olms/hardware-profile.json";
@@ -95,6 +96,9 @@ const FX_CORE_HINTS = [
 // Runtime state
 let statusMtime = 0;
 let profileMtime = 0;
+let nodesMtime = 0;
+let nodesState = { self_node_id: "", self_role: "master", aoip_active: false, nodes: [] };
+let remoteNodesById = new Map();
 let pollTimer = null;
 
 let engineStatus = { mode: "idle", op_state: "show", phase: "idle", ready: false, message: "Engine idle." };
@@ -491,6 +495,82 @@ function querySelectedChannelDetails() {
     }
 }
 
+
+// --- P3-01 Step 5B: Dynamic Multi-Node Discovery & Master OSC Proxy ---
+function defaultOscPortForRole(role) {
+    if (role === "master" || role === "slave-stagebox") return 3819;
+    if (role === "plugin-rack") return 8098;
+    return 0;
+}
+
+function pushNodesTelemetry() {
+    const list = Array.isArray(nodesState.nodes) ? nodesState.nodes : [];
+    const online = list.filter((n) => n && (n.state === "online" || n.state === "discovered")).length;
+    const summary = list.length > 0
+        ? list.map((n) => `${n.node_id}:${n.role}(${n.state})`).join(" | ")
+        : "single-node";
+    emitMasters("/olms/nodes/count", online);
+    emitMasters("/olms/nodes/summary", summary);
+    emitMasters("/olms/nodes/json", JSON.stringify(nodesState));
+}
+
+function checkNodesFile(force) {
+    const mt = getMtime(NODES_FILE);
+    if (mt === 0) {
+        if (force || nodesMtime !== 0) {
+            nodesMtime = 0;
+            nodesState = { self_node_id: "", self_role: "master", aoip_active: false, nodes: [] };
+            remoteNodesById = new Map();
+            pushNodesTelemetry();
+        }
+        return;
+    }
+    if (!force && mt === nodesMtime) return;
+    const data = readJsonSafe(NODES_FILE);
+    if (!data || typeof data !== "object") return;
+    nodesMtime = mt;
+    const list = Array.isArray(data.nodes) ? data.nodes : [];
+    nodesState = {
+        updated_at: Number(data.updated_at || 0),
+        self_node_id: String(data.self_node_id || ""),
+        self_role: String(data.self_role || "master"),
+        aoip_active: Boolean(data.aoip_active),
+        nodes: list,
+    };
+    const nextMap = new Map();
+    for (const n of list) {
+        if (!n || !n.node_id) continue;
+        nextMap.set(String(n.node_id), n);
+    }
+    remoteNodesById = nextMap;
+    pushNodesTelemetry();
+}
+
+function resolveRemoteNode(nodeId) {
+    if (!nodeId || nodeId.includes("..") || !/^[A-Za-z0-9._-]+$/.test(nodeId)) {
+        return { ok: false, reason: "invalid_node_id" };
+    }
+    checkNodesFile(false);
+    if (nodesState.self_node_id && nodeId === nodesState.self_node_id) {
+        return { ok: false, reason: "node_self_loop" };
+    }
+    const entry = remoteNodesById.get(nodeId);
+    if (!entry) return { ok: false, reason: "node_not_found" };
+    if (entry.state !== "online" && entry.state !== "discovered") {
+        return { ok: false, reason: "node_offline" };
+    }
+    const ip = String(entry.ip || "").trim();
+    if (!ip || ip === "0.0.0.0" || ip === "::") {
+        return { ok: false, reason: "node_invalid_endpoint" };
+    }
+    const rawPort = entry.osc_port != null ? Number(entry.osc_port) : defaultOscPortForRole(entry.role);
+    const oscPort = Number.isInteger(rawPort) && rawPort > 0 ? rawPort : 0;
+    if (oscPort <= 0) {
+        return { ok: false, reason: "node_invalid_endpoint" };
+    }
+    return { ok: true, ip, osc_port: oscPort, role: String(entry.role || "") };
+}
+
 function checkStatusFile(force) {
     const mt = getMtime(STATUS_FILE);
     if (!force && mt === statusMtime) return;
@@ -754,6 +834,7 @@ function syncClientAll() {
     pushFxPluginParams();
     if (settingsBridge) settingsBridge.pushAll();
     if (sponsorBridge) sponsorBridge.pushAll();
+    pushNodesTelemetry();
 }
 
 // --- Paired Mono->Stereo Link Helpers ---
@@ -996,6 +1077,7 @@ module.exports = {
         });
         applyProfileFromDisk(true);
         checkStatusFile(true);
+        checkNodesFile(true);
         settingsBridge.poll(true);
         sponsorBridge.poll(true);
 
@@ -1003,6 +1085,7 @@ module.exports = {
         pollTimer = setInterval(() => {
             applyProfileFromDisk(false);
             checkStatusFile(false);
+            checkNodesFile(false);
             authMgr.loadAuthIfChanged(false);
             if (ctrlHub) ctrlHub.loadProfilesIfChanged(false);
             if (settingsBridge) settingsBridge.poll(false);
@@ -1404,6 +1487,7 @@ module.exports = {
         if (address === "/olms/diag/resync") {
             applyProfileFromDisk(true);
             checkStatusFile(true);
+            checkNodesFile(true);
             if (settingsBridge) settingsBridge.poll(true);
             if (sponsorBridge) sponsorBridge.poll(true);
             if (engineConnected) performHandshake();
@@ -1477,6 +1561,30 @@ module.exports = {
             const pair = Number(m[1]);
             auxLinks[pair] = Number(v0) >= 0.5;
             emitUI(address, auxLinks[pair] ? 1 : 0);
+            return null;
+        }
+
+        // Master OSC Proxy to remote Slave / Live Rack nodes (/olms/node/<node_id>/<path>)
+        let nodeM;
+        if ((nodeM = address.match(/^\/olms\/node\/([A-Za-z0-9._-]+)(\/.+)$/))) {
+            const targetNodeId = nodeM[1];
+            const subpath = nodeM[2];
+            const resolved = resolveRemoteNode(targetNodeId);
+            if (!resolved.ok) {
+                emitMasters("/olms/nodes/last_proxy", `ERR ${targetNodeId} ${resolved.reason}`);
+                return null;
+            }
+            sendOsc({
+                host: resolved.ip,
+                port: resolved.osc_port,
+                address: subpath,
+                args: args || [],
+            });
+            emitMasters("/olms/nodes/last_proxy", `OK ${targetNodeId} ${subpath}`);
+            return null;
+        }
+        if (address.startsWith("/olms/node/")) {
+            emitMasters("/olms/nodes/last_proxy", `ERR invalid_node_path ${address}`);
             return null;
         }
 

@@ -585,9 +585,14 @@ tune_audio_nic_rt() {
 write_avahi_service() {
     local nic="$1"
     local svc_file="/etc/avahi/services/olms-node.service"
-    local host_name
+    local host_name osc_port
     host_name="$(uname -n 2>/dev/null || cat /etc/hostname 2>/dev/null || echo olms-node)"
     host_name="${host_name%%.*}"
+    case "${OLMS_NET_NODE_ROLE}" in
+        master|slave-stagebox) osc_port="${OLMS_OSC_PORT:-3819}" ;;
+        plugin-rack)           osc_port="${OLMS_RACK_OSC_PORT:-8098}" ;;
+        *)                     osc_port="0" ;;
+    esac
 
     if (( DRY_RUN )); then
         log_info "[dry-run] Write ${svc_file} advertising _olms._tcp (node_id=${host_name}, role=${OLMS_NET_NODE_ROLE}, topology=${OLMS_NET_TOPOLOGY}, audio_nic=${nic})"
@@ -620,6 +625,7 @@ write_avahi_service() {
     <txt-record>local_channels=${OLMS_NET_SLAVE_LOCAL_CHANNELS}</txt-record>
     <txt-record>return_aux=${OLMS_NET_SLAVE_RETURN_AUX}</txt-record>
     <txt-record>telemetry_port=${OLMS_NET_TELEMETRY_PORT}</txt-record>
+    <txt-record>osc_port=${osc_port}</txt-record>
     <txt-record>redundancy_mode=${OLMS_NET_REDUNDANCY_MODE}</txt-record>
     <txt-record>audio_failover=$([[ "${OLMS_NET_REDUNDANCY_MODE}" == "primary" || "${OLMS_NET_REDUNDANCY_MODE}" == "standby" ]] && echo 1 || echo 0)</txt-record>
     <txt-record>mirror_target=${OLMS_NET_MIRROR_TARGET}</txt-record>

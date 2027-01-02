@@ -139,6 +139,24 @@ def resolve_transport(role: str, configured: str) -> str:
     return "hybrid"
 
 
+def default_osc_port(role: str, cfg: Optional[Dict[str, str]] = None) -> int:
+    """Return default OSC UDP port for an OLMS node role (0 when disabled)."""
+    c = cfg or {}
+    if role in ("master", "slave-stagebox"):
+        raw = c.get("OLMS_OSC_PORT") or os.environ.get("OLMS_OSC_PORT") or "3819"
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 3819
+    if role == "plugin-rack":
+        raw = c.get("OLMS_RACK_OSC_PORT") or os.environ.get("OLMS_RACK_OSC_PORT") or "8098"
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 8098
+    return 0
+
+
 def parse_channel_range(spec: str) -> List[int]:
     """Parse '1-8' or '1,2,5-6' into sorted unique 1-based channel indices (1..48)."""
     out: Set[int] = set()
@@ -474,6 +492,12 @@ class AoipBridgeDaemon:
         self.audio_nic = cfg["OLMS_NET_AUDIO_NIC"]
         self.insert_slots = max(0, min(8, int(cfg.get("OLMS_NET_INSERT_SLOTS", "4") or "4")))
         self.telem_port = int(cfg.get("OLMS_NET_TELEMETRY_PORT", "8095") or "8095")
+        self.osc_port = default_osc_port(self.role, cfg)
+        self.local_channels = parse_channel_range(cfg.get("OLMS_NET_SLAVE_LOCAL_CHANNELS", ""))
+        try:
+            self.return_aux = int(cfg.get("OLMS_NET_SLAVE_RETURN_AUX", "1") or "1")
+        except ValueError:
+            self.return_aux = 1
         self.nj_port = cfg.get("OLMS_NET_NETJACK_PORT", "19000")
         self.nj_lat = int(cfg.get("OLMS_NET_NETJACK_LATENCY", "1") or "1")
         self.zita_base = int(cfg.get("OLMS_NET_ZITA_BASE_PORT", "20000") or "20000")
@@ -806,6 +830,9 @@ class AoipBridgeDaemon:
             "role": self.role,
             "transport": self.transport,
             "ip": self.self_ip,
+            "osc_port": self.osc_port,
+            "local_channels": self.local_channels,
+            "return_aux": self.return_aux,
             "state": "online",
             "ts_epoch": round(time.time(), 2),
             "cpu_pct": self.cpu_pct,
@@ -846,11 +873,34 @@ class AoipBridgeDaemon:
             rx_m = float(rt.pop("_rx_monotonic", 0.0))
             age = (now_m - rx_m) if rx_m > 0 else 999.0
             state = "online" if age <= 3.0 else ("discovered" if nid in self.peers else "offline")
+            peer_role = rt.get("role") or av.get("role", "unknown")
+            raw_osc = rt.get("osc_port")
+            if raw_osc is None:
+                raw_osc = av.get("osc_port")
+            try:
+                peer_osc_port = int(raw_osc) if raw_osc is not None and str(raw_osc) != "" else default_osc_port(peer_role)
+            except (TypeError, ValueError):
+                peer_osc_port = default_osc_port(peer_role)
+            raw_lc = rt.get("local_channels")
+            if isinstance(raw_lc, list):
+                peer_local_ch = [int(c) for c in raw_lc if isinstance(c, (int, str)) and str(c).isdigit()]
+            else:
+                peer_local_ch = parse_channel_range(av.get("local_channels", ""))
+            raw_raux = rt.get("return_aux")
+            if raw_raux is None:
+                raw_raux = av.get("return_aux")
+            try:
+                peer_return_aux = int(raw_raux) if raw_raux is not None and str(raw_raux) != "" else 0
+            except (TypeError, ValueError):
+                peer_return_aux = 0
             entry = {
                 "node_id": nid,
-                "role": rt.get("role") or av.get("role", "unknown"),
+                "role": peer_role,
                 "transport": rt.get("transport") or av.get("transport", "unknown"),
                 "ip": rt.get("ip") or av.get("ip", ""),
+                "osc_port": max(0, peer_osc_port),
+                "local_channels": peer_local_ch,
+                "return_aux": peer_return_aux,
                 "state": state,
                 "cpu_pct": rt.get("cpu_pct", 0.0),
                 "jack_load_pct": rt.get("jack_load_pct", 0.0),

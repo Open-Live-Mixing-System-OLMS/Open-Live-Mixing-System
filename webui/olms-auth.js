@@ -256,7 +256,8 @@ function createAuthManager(fs, authFilePath) {
             /^\/olms\/link\//.test(address) ||
             /^\/olms\/settings\/latency\/run/.test(address) ||
             /^\/olms\/settings\/profile\/(apply|probe_usb)$/.test(address) ||
-            /^\/olms\/settings\/xolms\//.test(address)
+            /^\/olms\/settings\/xolms\//.test(address) ||
+            /^\/olms\/node\/[^/]+\/(strip\/plugin\/(activate|deactivate)|olms\/net_insert\/enable|olms\/ext\/routing)(\/|$)/.test(address)
         );
     }
 

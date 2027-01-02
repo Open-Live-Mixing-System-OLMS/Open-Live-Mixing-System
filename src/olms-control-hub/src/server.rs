@@ -37,6 +37,8 @@ use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
 use crate::auth::{AuthManager, Session};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
+use crate::nodes::NodesRegistry;
+use crate::osc_bridge;
 use crate::protocol::{
     make_param_id, param_domain, param_field, param_strip, param_sub, EngineMode, ParamDomain,
     ParamField, SetParamPayload, ShmMeterPayload,
@@ -157,6 +159,7 @@ pub struct AppState {
     pub ipc: EngineIpcClient,
     pub auth: AuthManager,
     pub scenes: SceneStore,
+    pub nodes: NodesRegistry,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -172,6 +175,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(http_health))
         .route("/api/v1/status", get(http_status))
         .route("/api/v1/auth/login", post(http_login))
+        .route("/api/v1/nodes", get(http_list_nodes))
+        .route("/api/v1/nodes/{node_id}/osc", post(http_proxy_node_osc))
         .route("/api/v1/scenes", get(http_list_scenes).post(http_save_scene))
         .route("/api/v1/scenes/{id}", delete(http_delete_scene))
         .route("/api/v1/scenes/{id}/recall", post(http_recall_scene))
@@ -821,6 +826,103 @@ struct ParamPair {
     value: f32,
 }
 
+
+// --- P3-01 Step 5B: Multi-Node Discovery & Master OSC Proxy (Core 0) ---
+
+#[derive(Deserialize)]
+struct ProxyOscRequest {
+    address: String,
+    #[serde(default)]
+    args: Vec<serde_json::Value>,
+}
+
+fn json_to_osc_arg(v: &serde_json::Value) -> Result<rosc::OscType, &'static str> {
+    match v {
+        serde_json::Value::Bool(b) => Ok(rosc::OscType::Int(if *b { 1 } else { 0 })),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let i32_val = i32::try_from(i).map_err(|_| "arg_int_out_of_range")?;
+                Ok(rosc::OscType::Int(i32_val))
+            } else if let Some(f) = n.as_f64() {
+                Ok(rosc::OscType::Float(f as f32))
+            } else {
+                Err("invalid_numeric_arg")
+            }
+        }
+        serde_json::Value::String(st) => Ok(rosc::OscType::String(st.clone())),
+        _ => Err("unsupported_osc_arg_type"),
+    }
+}
+
+async fn http_list_nodes(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if auth_http(&state, &headers, addr.ip()).is_err() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    let doc = state.nodes.snapshot();
+    (StatusCode::OK, Json(serde_json::to_value(doc).unwrap_or_else(|_| json!({ "nodes": [] }))))
+}
+
+async fn http_proxy_node_osc(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(node_id): AxumPath<String>,
+    Json(req): Json<ProxyOscRequest>,
+) -> impl IntoResponse {
+    let sess = match require_master(&state, &headers, addr) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let mut osc_args = Vec::with_capacity(req.args.len());
+    for a in &req.args {
+        match json_to_osc_arg(a) {
+            Ok(oa) => osc_args.push(oa),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        }
+    }
+    let forward_sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "udp_bind_failed" }))),
+    };
+    let mode = state.ipc.snapshot.read().await.mode();
+    match osc_bridge::forward_osc_to_node(
+        &forward_sock,
+        &state.nodes,
+        &node_id,
+        &req.address,
+        osc_args,
+        &sess,
+        &state.auth,
+        mode,
+    )
+    .await
+    {
+        Ok(dst) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "node_id": node_id,
+                "target": dst.to_string(),
+                "address": req.address,
+            })),
+        ),
+        Err(err) => {
+            let status = match err {
+                "unauthorized" | "locked_in_show_mode" => StatusCode::FORBIDDEN,
+                "node_not_found" => StatusCode::NOT_FOUND,
+                "node_offline" | "node_self_loop" => StatusCode::CONFLICT,
+                "invalid_osc_address" | "node_invalid_endpoint" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (status, Json(json!({ "error": err, "node_id": node_id })))
+        }
+    }
+}
+
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1313,6 +1415,7 @@ mod tests {
             ipc,
             auth,
             scenes,
+            nodes: NodesRegistry::from_json_str("{}").unwrap(),
             local_mode: false,
             default_meter_hz: 60,
             meter_rx: mrx,

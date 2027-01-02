@@ -32,6 +32,7 @@ OLMS_CONTROL_HUB_BIND_PROD="0.0.0.0"
 OLMS_CONTROL_HUB_METER_HZ=60
 OLMS_CONTROL_HUB_SCENES_DIR="/var/lib/olms/scenes"
 OLMS_CONTROL_HUB_STATUS_FILE="/run/olms/control-hub.json"
+OLMS_CONTROL_HUB_NODES_FILE="/run/olms/nodes.json"
 OLMS_AUTH_FILE="${OLMS_AUTH_FILE:-/etc/olms/auth.json}"
 
 if [[ -f "${OLMS_CONTROL_HUB_CONF}" ]]; then
@@ -67,6 +68,7 @@ exec "${HUB_BIN}" \
     --control-sock "${OLMS_CONTROL_SOCK}" \
     --meter-shm "${OLMS_METER_SHM}" \
     --auth-file "${OLMS_AUTH_FILE}" \
+    --nodes-file "${OLMS_CONTROL_HUB_NODES_FILE}" \
     --scenes-dir "${OLMS_CONTROL_HUB_SCENES_DIR}" \
     --status-file "${OLMS_CONTROL_HUB_STATUS_FILE}" \
     --meter-hz "${OLMS_CONTROL_HUB_METER_HZ}" \

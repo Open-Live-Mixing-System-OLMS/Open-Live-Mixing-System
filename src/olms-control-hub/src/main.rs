@@ -18,6 +18,7 @@
 
 mod auth;
 mod ipc_client;
+mod nodes;
 mod osc_bridge;
 mod protocol;
 mod scenes;
@@ -37,6 +38,7 @@ use tokio::sync::{broadcast, watch, RwLock};
 
 use crate::auth::AuthManager;
 use crate::ipc_client::EngineIpcClient;
+use crate::nodes::NodesRegistry;
 use crate::scenes::SceneStore;
 use crate::server::{build_router, AppState, HubEvent, MeterFrameSnapshot};
 use crate::shm_reader::{ClipTracker, ShmMeterReader};
@@ -49,6 +51,7 @@ struct Config {
     control_sock: PathBuf,
     meter_shm: String,
     auth_file: PathBuf,
+    nodes_file: PathBuf,
     scenes_dir: PathBuf,
     status_file: PathBuf,
     meter_hz: u32,
@@ -64,6 +67,7 @@ fn parse_args() -> Config {
         control_sock: PathBuf::from("/run/olms/control.sock"),
         meter_shm: "/olms-meters".to_string(),
         auth_file: PathBuf::from("/etc/olms/auth.json"),
+        nodes_file: PathBuf::from("/run/olms/nodes.json"),
         scenes_dir: PathBuf::from("/var/lib/olms/scenes"),
         status_file: PathBuf::from("/run/olms/control-hub.json"),
         meter_hz: 60,
@@ -83,13 +87,14 @@ fn parse_args() -> Config {
             ("--control-sock", Some(v)) => { cfg.control_sock = PathBuf::from(v); i += 1; }
             ("--meter-shm", Some(v)) => { cfg.meter_shm = v.to_string(); i += 1; }
             ("--auth-file", Some(v)) => { cfg.auth_file = PathBuf::from(v); i += 1; }
+            ("--nodes-file", Some(v)) => { cfg.nodes_file = PathBuf::from(v); i += 1; }
             ("--scenes-dir", Some(v)) => { cfg.scenes_dir = PathBuf::from(v); i += 1; }
             ("--status-file", Some(v)) => { cfg.status_file = PathBuf::from(v); i += 1; }
             ("--meter-hz", Some(v)) => { if let Ok(h) = v.parse::<u32>() { cfg.meter_hz = h.clamp(10, 60); } i += 1; }
             ("--core", Some(v)) => { cfg.core_id = v.parse().ok(); i += 1; }
             ("--local-mode", _) => { cfg.local_mode = true; }
             ("--help", _) | ("-h", _) => {
-                eprintln!("Usage: olms-control-hub [--bind IP] [--port 8090] [--osc-port 8091|0] [--control-sock PATH] [--meter-shm /olms-meters] [--auth-file PATH] [--scenes-dir PATH] [--status-file PATH] [--meter-hz 60] [--core 0] [--local-mode]");
+                eprintln!("Usage: olms-control-hub [--bind IP] [--port 8090] [--osc-port 8091|0] [--control-sock PATH] [--meter-shm /olms-meters] [--auth-file PATH] [--nodes-file PATH] [--scenes-dir PATH] [--status-file PATH] [--meter-hz 60] [--core 0] [--local-mode]");
                 std::process::exit(0);
             }
             _ => {}
@@ -121,6 +126,7 @@ async fn main() {
     let start_time = Instant::now();
     let ipc = EngineIpcClient::new(&cfg.control_sock);
     let auth = AuthManager::new(&cfg.auth_file);
+    let nodes = NodesRegistry::new(&cfg.nodes_file);
     let scenes = SceneStore::new(&cfg.scenes_dir);
 
     let (meter_tx, meter_rx) = watch::channel::<Option<MeterFrameSnapshot>>(None);
@@ -301,6 +307,7 @@ async fn main() {
             ipc.clone(),
             auth.clone(),
             scenes.clone(),
+            nodes.clone(),
         ));
     }
 
@@ -308,6 +315,7 @@ async fn main() {
         ipc,
         auth,
         scenes,
+        nodes,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,
