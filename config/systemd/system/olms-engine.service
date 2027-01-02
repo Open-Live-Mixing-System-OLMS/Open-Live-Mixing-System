@@ -1,0 +1,41 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+[Unit]
+Description=OLMS Native Real-Time Audio Mixer Engine
+PartOf=olms-prod.target
+After=olms-jack@alsa.service olms-jack@dummy.service olms-jack@aloop.service
+
+[Service]
+Type=simple
+User=olms
+Group=audio
+SupplementaryGroups=realtime
+Slice=olms-engine.slice
+LimitRTPRIO=99
+LimitMEMLOCK=infinity
+LimitNICE=-20
+Environment=JACK_DEFAULT_SERVER=olms
+Environment=JACK_PROMISCUOUS_SERVER=audio
+Environment=JACK_NO_AUDIO_RESERVATION=1
+ExecCondition=/usr/lib/olms/engine-check.sh native
+ExecStart=/usr/lib/olms/engine-start.sh start
+ExecStartPost=/usr/lib/olms/engine-start.sh post-start
+ExecStop=/usr/lib/olms/engine-start.sh pre-stop
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=2

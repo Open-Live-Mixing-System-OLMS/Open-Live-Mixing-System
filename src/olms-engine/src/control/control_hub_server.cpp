@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -63,6 +64,7 @@ bool ControlHubServer::open_unix_socket(const std::string& path) noexcept {
         listen_fd_ = -1;
         return false;
     }
+    ::chmod(path.c_str(), 0660);
     if (listen(listen_fd_, 16) != 0) {
         std::fprintf(stderr, "ControlHubServer: listen(%s) failed: %s\n", path.c_str(), std::strerror(errno));
         close(listen_fd_);

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "graph/mixer_engine.hpp"
@@ -39,7 +40,8 @@ bool ShmMeterBridge::open_writer(const std::string& shm_name, uint32_t sample_ra
         return false;
     }
 
-    fd_ = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0660);
+    fd_ = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0664);
+    if (fd_ >= 0) ::fchmod(fd_, 0664);
     if (fd_ < 0) {
         std::fprintf(stderr, "ShmMeterBridge: shm_open(%s) failed: %s\n",
                      shm_name.c_str(), std::strerror(errno));

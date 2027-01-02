@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
@@ -75,10 +76,40 @@ float db_to_lin(float db) noexcept {
     return std::pow(10.0f, db / 20.0f);
 }
 
+float lin_to_db(float lin) noexcept {
+    if (lin <= 1e-5f) return -20.0f;
+    return std::clamp(20.0f * std::log10(lin), -20.0f, 20.0f);
+}
+
 } // namespace
 
+OscAdapter::TierCounts OscAdapter::tier_counts_for(uint32_t ch_tier) noexcept {
+    switch (ch_tier) {
+        case 8:  return {8,  4,  4,  2, 2, 8,  12};
+        case 16: return {16, 8,  8,  4, 4, 12, 24};
+        case 24: return {24, 8,  8,  4, 4, 12, 24};
+        case 32: return {32, 12, 12, 6, 6, 12, 36};
+        case 40: return {40, 16, 16, 8, 8, 12, 48};
+        default: return {48, 16, 16, 8, 8, 12, 48};
+    }
+}
+
+std::string OscAdapter::session_name_str() const noexcept {
+    const TierCounts tc = tier_counts_for(engine_.active_tier_channels());
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "OLMS_%uch_%ubus", tc.ch, tc.total_bus);
+    return std::string(buf);
+}
+
 OscAdapter::OscAdapter(graph::MixerEngine& engine, InsertManager& inserts) noexcept
-    : engine_(engine), inserts_(inserts) {}
+    : engine_(engine), inserts_(inserts) {
+    for (auto& row : send_fader_cache_) row.fill(0.0f);
+    for (auto& row : send_enabled_) row.fill(true);
+    for (auto& row : main_mtx_cache_) row.fill(0.0f);
+    for (auto& row : main_mtx_enabled_) row.fill(true);
+    for (auto& row : tb_aux_cache_) row.fill(0.0f);
+    for (auto& row : tb_aux_enabled_) row.fill(true);
+}
 
 OscAdapter::~OscAdapter() {
     stop();
@@ -184,6 +215,139 @@ std::string OscAdapter::ssid_name(uint32_t ssid) noexcept {
     return buf;
 }
 
+void OscAdapter::broadcast_strip_float(const char* field, uint32_t ssid, float val) noexcept {
+    if (!server_) return;
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "/strip/%s/%u", field, ssid);
+    for (const auto& c : clients_) {
+        if (c.active && c.addr) {
+            lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, path, "f", val);
+        }
+    }
+}
+
+void OscAdapter::broadcast_strip_int(const char* field, uint32_t ssid, int val) noexcept {
+    if (!server_) return;
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "/strip/%s/%u", field, ssid);
+    for (const auto& c : clients_) {
+        if (c.active && c.addr) {
+            lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, path, "i", val);
+        }
+    }
+}
+
+void OscAdapter::broadcast_all(const char* path, const char* types, ...) noexcept {
+    if (!server_ || !path || !types) return;
+    lo_message msg = lo_message_new();
+    if (!msg) return;
+    va_list ap;
+    va_start(ap, types);
+    for (const char* t = types; *t; ++t) {
+        switch (*t) {
+            case 'i': lo_message_add_int32(msg, va_arg(ap, int)); break;
+            case 'f': lo_message_add_float(msg, static_cast<float>(va_arg(ap, double))); break;
+            case 's': lo_message_add_string(msg, va_arg(ap, const char*)); break;
+            default: break;
+        }
+    }
+    va_end(ap);
+    for (const auto& c : clients_) {
+        if (c.active && c.addr) {
+            lo_send_message_from(c.addr, server_, path, msg);
+        }
+    }
+    lo_message_free(msg);
+}
+
+void OscAdapter::send_msg_to_clients_or_src(lo_message src_msg,
+                                            const char* path,
+                                            lo_message reply_msg,
+                                            bool broadcast_only) noexcept {
+    if (!server_ || !path || !reply_msg) return;
+    bool sent_any = false;
+    for (const auto& c : clients_) {
+        if (c.active && c.addr) {
+            lo_send_message_from(c.addr, server_, path, reply_msg);
+            sent_any = true;
+        }
+    }
+    if (!sent_any && !broadcast_only && src_msg) {
+        lo_address src = lo_message_get_source(src_msg);
+        if (src) {
+            lo_send_message_from(src, server_, path, reply_msg);
+        }
+    }
+}
+
+void OscAdapter::send_sends_reply(lo_message src_msg, uint32_t ssid, bool broadcast_only) noexcept {
+    lo_message reply = lo_message_new();
+    if (!reply) return;
+    const TierCounts tc = tier_counts_for(engine_.active_tier_channels());
+    lo_message_add_int32(reply, static_cast<int32_t>(ssid));
+
+    if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
+        const uint32_t ch = ssid - kSsidChBase;
+        for (uint32_t a = 0; a < tc.aux; ++a) {
+            char tname[16]{};
+            std::snprintf(tname, sizeof(tname), "Aux %02u", a + 1);
+            lo_message_add_int32(reply, static_cast<int32_t>(kSsidAuxBase + a));
+            lo_message_add_string(reply, tname);
+            lo_message_add_int32(reply, static_cast<int32_t>(a + 1));
+            lo_message_add_float(reply, gain_to_fader(send_fader_cache_[ch][a]));
+            lo_message_add_int32(reply, send_enabled_[ch][a] ? 1 : 0);
+        }
+    } else if (ssid == kSsidMainMix) {
+        for (uint32_t m = 0; m < tc.mtx; ++m) {
+            char tname[16]{};
+            std::snprintf(tname, sizeof(tname), "Matrix %02u", m + 1);
+            lo_message_add_int32(reply, static_cast<int32_t>(kSsidMtxBase + m));
+            lo_message_add_string(reply, tname);
+            lo_message_add_int32(reply, static_cast<int32_t>(m + 1));
+            lo_message_add_float(reply, gain_to_fader(main_mtx_cache_[0][m]));
+            lo_message_add_int32(reply, main_mtx_enabled_[0][m] ? 1 : 0);
+        }
+    } else if (ssid == kSsidTalkback) {
+        for (uint32_t a = 0; a < tc.aux; ++a) {
+            char tname[16]{};
+            std::snprintf(tname, sizeof(tname), "Aux %02u", a + 1);
+            lo_message_add_int32(reply, static_cast<int32_t>(kSsidAuxBase + a));
+            lo_message_add_string(reply, tname);
+            lo_message_add_int32(reply, static_cast<int32_t>(a + 1));
+            lo_message_add_float(reply, gain_to_fader(tb_aux_cache_[0][a]));
+            lo_message_add_int32(reply, tb_aux_enabled_[0][a] ? 1 : 0);
+        }
+    }
+
+    send_msg_to_clients_or_src(src_msg, "/strip/sends", reply, broadcast_only);
+    lo_message_free(reply);
+}
+
+void OscAdapter::send_plugin_list_reply(lo_message src_msg, uint32_t ssid) noexcept {
+    lo_message reply = lo_message_new();
+    if (!reply) return;
+    lo_message_add_int32(reply, static_cast<int32_t>(ssid));
+
+    if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
+        lo_message_add_int32(reply, 1);
+        lo_message_add_string(reply, "OLMS Gate");
+        lo_message_add_int32(reply, 1);
+        lo_message_add_int32(reply, 2);
+        lo_message_add_string(reply, "OLMS 8-Band PEQ");
+        lo_message_add_int32(reply, 1);
+        lo_message_add_int32(reply, 3);
+        lo_message_add_string(reply, "OLMS Compressor");
+        lo_message_add_int32(reply, 1);
+    } else if (ssid >= kSsidFxBase && ssid < kSsidFxBase + 8) {
+        lo_message_add_int32(reply, 1);
+        lo_message_add_string(reply, "OLMS Stereo FX");
+        lo_message_add_int32(reply, 1);
+    }
+
+    send_msg_to_clients_or_src(src_msg, "/strip/plugin/list", reply, false);
+    lo_message_free(reply);
+}
+
 void OscAdapter::register_client(lo_message msg, int reply_port, int feedback) noexcept {
     lo_address src = lo_message_get_source(msg);
     if (!src) return;
@@ -242,18 +406,60 @@ void OscAdapter::send_strip_info(Client& c, uint32_t ssid) noexcept {
         lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), ch.mute ? 1 : 0);
         lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/solo", "ii", static_cast<int>(ssid), (ch.solo_pfl || ch.solo_afl) ? 1 : 0);
         lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/pan_stereo_position", "if", static_cast<int>(ssid), ch.pan * 0.5f + 0.5f);
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/trimdB", "if", static_cast<int>(ssid), lin_to_db(ch.trim_gain));
+    } else if (ssid >= kSsidAuxBase && ssid < kSsidAuxBase + 16) {
+        const auto& b = sc.aux[ssid - kSsidAuxBase];
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(b.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), b.mute ? 1 : 0);
+    } else if (ssid >= kSsidGrpBase && ssid < kSsidGrpBase + 16) {
+        const auto& b = sc.grp[ssid - kSsidGrpBase];
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(b.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), b.mute ? 1 : 0);
+    } else if (ssid >= kSsidMtxBase && ssid < kSsidMtxBase + 8) {
+        const auto& b = sc.mtx[ssid - kSsidMtxBase];
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(b.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), b.mute ? 1 : 0);
+    } else if (ssid == kSsidMainMix) {
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(sc.main_mix.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), sc.main_mix.mute ? 1 : 0);
     } else if (ssid == kSsidMaster) {
         lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/master/fader", "f", gain_to_fader(sc.master.fader_gain));
         lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/master/mute", "i", sc.master.mute ? 1 : 0);
+    } else if (ssid == kSsidTalkback) {
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(sc.talkback.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), sc.talkback.mute ? 1 : 0);
+    } else if (ssid == kSsidMonitor) {
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/monitor/fader", "f", gain_to_fader(sc.monitor.level_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/monitor/mute", "i", sc.monitor.mute ? 1 : 0);
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/monitor/dim", "i", sc.monitor.dim ? 1 : 0);
+    } else if (ssid == kSsidMediaA) {
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(sc.media_a.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), sc.media_a.mute ? 1 : 0);
+    } else if (ssid == kSsidMediaB) {
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/fader", "if", static_cast<int>(ssid), gain_to_fader(sc.media_b.fader_gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/strip/mute", "ii", static_cast<int>(ssid), sc.media_b.mute ? 1 : 0);
+    } else if (ssid >= kSsidVcaBase && ssid < kSsidVcaBase + 12) {
+        const uint32_t v = ssid - kSsidVcaBase;
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/vca/fader", "if", static_cast<int>(v + 1), gain_to_fader(sc.vca[v].gain));
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/vca/mute", "ii", static_cast<int>(v + 1), sc.vca[v].mute ? 1 : 0);
     }
 }
 
 void OscAdapter::send_surface_dump(Client& c) noexcept {
-    const uint32_t tier = engine_.active_tier_channels();
-    for (uint32_t i = 0; i < tier; ++i) send_strip_info(c, kSsidChBase + i);
-    for (uint32_t ssid = kSsidAuxBase; ssid <= kSsidVcaBase + 11; ++ssid) {
+    if (!c.active || !c.addr) return;
+    const std::string sname = session_name_str();
+    lo_send_from(c.addr, server_, LO_TT_IMMEDIATE, "/session_name", "s", sname.c_str());
+
+    const TierCounts tc = tier_counts_for(engine_.active_tier_channels());
+    for (uint32_t i = 0; i < tc.ch; ++i) send_strip_info(c, kSsidChBase + i);
+    for (uint32_t i = 0; i < tc.aux; ++i) send_strip_info(c, kSsidAuxBase + i);
+    for (uint32_t i = 0; i < tc.grp; ++i) send_strip_info(c, kSsidGrpBase + i);
+    for (uint32_t i = 0; i < tc.fx; ++i) send_strip_info(c, kSsidFxBase + i);
+    for (uint32_t i = 0; i < tc.mtx; ++i) send_strip_info(c, kSsidMtxBase + i);
+    for (uint32_t ssid = kSsidMainMix; ssid <= kSsidMediaB; ++ssid) {
         send_strip_info(c, ssid);
     }
+    for (uint32_t i = 0; i < tc.vca; ++i) send_strip_info(c, kSsidVcaBase + i);
 }
 
 void OscAdapter::handle_message(const char* path,
@@ -279,6 +485,16 @@ void OscAdapter::handle_message(const char* path,
         }
         return;
     }
+    if (std::strcmp(path, "/session_name") == 0) {
+        const std::string sname = session_name_str();
+        lo_message reply = lo_message_new();
+        if (reply) {
+            lo_message_add_string(reply, sname.c_str());
+            send_msg_to_clients_or_src(msg, "/session_name", reply, false);
+            lo_message_free(reply);
+        }
+        return;
+    }
     if (std::strcmp(path, "/strip/list") == 0) {
         for (auto& c : clients_) {
             if (c.active) send_surface_dump(c);
@@ -286,49 +502,66 @@ void OscAdapter::handle_message(const char* path,
         return;
     }
     if (std::strcmp(path, "/master/fader") == 0 && argc >= 1) {
-        sc.master.fader_gain = fader_to_gain(arg_as_float(types, argv, 0));
+        const float pos = std::clamp(arg_as_float(types, argv, 0), 0.0f, 1.0f);
+        sc.master.fader_gain = fader_to_gain(pos);
         engine_.commit_scene(false);
+        broadcast_all("/master/fader", "f", pos);
         return;
     }
     if (std::strcmp(path, "/master/mute") == 0 && argc >= 1) {
-        sc.master.mute = (arg_as_int(types, argv, 0) != 0);
+        const int m = (arg_as_int(types, argv, 0) != 0) ? 1 : 0;
+        sc.master.mute = (m != 0);
         engine_.commit_scene(false);
+        broadcast_all("/master/mute", "i", m);
         return;
     }
     if (std::strcmp(path, "/monitor/fader") == 0 && argc >= 1) {
-        sc.monitor.level_gain = fader_to_gain(arg_as_float(types, argv, 0));
+        const float pos = std::clamp(arg_as_float(types, argv, 0), 0.0f, 1.0f);
+        sc.monitor.level_gain = fader_to_gain(pos);
         engine_.commit_scene(false);
+        broadcast_all("/monitor/fader", "f", pos);
         return;
     }
     if (std::strcmp(path, "/monitor/mute") == 0 && argc >= 1) {
-        sc.monitor.mute = (arg_as_int(types, argv, 0) != 0);
+        const int m = (arg_as_int(types, argv, 0) != 0) ? 1 : 0;
+        sc.monitor.mute = (m != 0);
         engine_.commit_scene(false);
+        broadcast_all("/monitor/mute", "i", m);
         return;
     }
     if (std::strcmp(path, "/monitor/dim") == 0 && argc >= 1) {
-        sc.monitor.dim = (arg_as_int(types, argv, 0) != 0);
+        const int d = (arg_as_int(types, argv, 0) != 0) ? 1 : 0;
+        sc.monitor.dim = (d != 0);
         engine_.commit_scene(false);
+        broadcast_all("/monitor/dim", "i", d);
         return;
     }
     if (std::strcmp(path, "/vca/fader") == 0 && argc >= 2) {
-        const int idx = arg_as_int(types, argv, 0) - 1;
+        const int vca_num = arg_as_int(types, argv, 0);
+        const int idx = vca_num - 1;
         if (idx >= 0 && idx < static_cast<int>(kNumVca)) {
-            sc.vca[idx].gain = fader_to_gain(arg_as_float(types, argv, 1));
+            const float pos = std::clamp(arg_as_float(types, argv, 1), 0.0f, 1.0f);
+            sc.vca[idx].gain = fader_to_gain(pos);
             engine_.commit_scene(false);
+            broadcast_all("/vca/fader", "if", vca_num, pos);
         }
         return;
     }
     if (std::strcmp(path, "/vca/mute") == 0 && argc >= 2) {
-        const int idx = arg_as_int(types, argv, 0) - 1;
+        const int vca_num = arg_as_int(types, argv, 0);
+        const int idx = vca_num - 1;
         if (idx >= 0 && idx < static_cast<int>(kNumVca)) {
-            sc.vca[idx].mute = (arg_as_int(types, argv, 1) != 0);
+            const int m = (arg_as_int(types, argv, 1) != 0) ? 1 : 0;
+            sc.vca[idx].mute = (m != 0);
             engine_.commit_scene(false);
+            broadcast_all("/vca/mute", "ii", vca_num, m);
         }
         return;
     }
     if (std::strcmp(path, "/strip/fader") == 0 && argc >= 2) {
         const uint32_t ssid = static_cast<uint32_t>(std::max(0, arg_as_int(types, argv, 0)));
-        const float g = fader_to_gain(arg_as_float(types, argv, 1));
+        const float pos = std::clamp(arg_as_float(types, argv, 1), 0.0f, 1.0f);
+        const float g = fader_to_gain(pos);
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
             sc.ch[ssid - kSsidChBase].fader_gain = g;
         } else if (ssid >= kSsidAuxBase && ssid < kSsidAuxBase + 16) {
@@ -341,6 +574,9 @@ void OscAdapter::handle_message(const char* path,
             sc.main_mix.fader_gain = g;
         } else if (ssid == kSsidMaster) {
             sc.master.fader_gain = g;
+            engine_.commit_scene(false);
+            broadcast_all("/master/fader", "f", pos);
+            return;
         } else if (ssid == kSsidTalkback) {
             sc.talkback.fader_gain = g;
         } else if (ssid == kSsidMediaA) {
@@ -351,6 +587,7 @@ void OscAdapter::handle_message(const char* path,
             return;
         }
         engine_.commit_scene(false);
+        broadcast_strip_float("fader", ssid, pos);
         return;
     }
     if (std::strcmp(path, "/strip/gain") == 0 && argc >= 2) {
@@ -359,21 +596,43 @@ void OscAdapter::handle_message(const char* path,
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
             sc.ch[ssid - kSsidChBase].fader_gain = g;
             engine_.commit_scene(false);
+            broadcast_strip_float("gain", ssid, g);
         }
         return;
     }
     if (std::strcmp(path, "/strip/trimdB") == 0 && argc >= 2) {
         const uint32_t ssid = static_cast<uint32_t>(std::max(0, arg_as_int(types, argv, 0)));
-        const float g = db_to_lin(arg_as_float(types, argv, 1));
+        const float db = std::clamp(arg_as_float(types, argv, 1), -20.0f, 20.0f);
+        const float g = db_to_lin(db);
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
             sc.ch[ssid - kSsidChBase].trim_gain = g;
-            engine_.commit_scene(false);
+        } else if (ssid >= kSsidAuxBase && ssid < kSsidAuxBase + 16) {
+            sc.aux[ssid - kSsidAuxBase].trim_gain = g;
+        } else if (ssid >= kSsidGrpBase && ssid < kSsidGrpBase + 16) {
+            sc.grp[ssid - kSsidGrpBase].trim_gain = g;
+        } else if (ssid >= kSsidMtxBase && ssid < kSsidMtxBase + 8) {
+            sc.mtx[ssid - kSsidMtxBase].trim_gain = g;
+        } else if (ssid == kSsidMainMix) {
+            sc.main_mix.trim_gain = g;
+        } else if (ssid == kSsidMaster) {
+            sc.master.trim_gain = g;
+        } else if (ssid == kSsidTalkback) {
+            sc.talkback.trim_gain = g;
+        } else if (ssid == kSsidMediaA) {
+            sc.media_a.trim_gain = g;
+        } else if (ssid == kSsidMediaB) {
+            sc.media_b.trim_gain = g;
+        } else {
+            return;
         }
+        engine_.commit_scene(false);
+        broadcast_strip_float("trimdB", ssid, db);
         return;
     }
     if (std::strcmp(path, "/strip/mute") == 0 && argc >= 2) {
         const uint32_t ssid = static_cast<uint32_t>(std::max(0, arg_as_int(types, argv, 0)));
-        const bool m = (arg_as_int(types, argv, 1) != 0);
+        const int mi = (arg_as_int(types, argv, 1) != 0) ? 1 : 0;
+        const bool m = (mi != 0);
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
             sc.ch[ssid - kSsidChBase].mute = m;
         } else if (ssid >= kSsidAuxBase && ssid < kSsidAuxBase + 16) {
@@ -386,6 +645,9 @@ void OscAdapter::handle_message(const char* path,
             sc.main_mix.mute = m;
         } else if (ssid == kSsidMaster) {
             sc.master.mute = m;
+            engine_.commit_scene(false);
+            broadcast_all("/master/mute", "i", mi);
+            return;
         } else if (ssid == kSsidTalkback) {
             sc.talkback.mute = m;
         } else if (ssid == kSsidMediaA) {
@@ -396,14 +658,16 @@ void OscAdapter::handle_message(const char* path,
             return;
         }
         engine_.commit_scene(false);
+        broadcast_strip_int("mute", ssid, mi);
         return;
     }
     if (std::strcmp(path, "/strip/solo") == 0 && argc >= 2) {
         const uint32_t ssid = static_cast<uint32_t>(std::max(0, arg_as_int(types, argv, 0)));
-        const bool s = (arg_as_int(types, argv, 1) != 0);
+        const int si = (arg_as_int(types, argv, 1) != 0) ? 1 : 0;
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
-            sc.ch[ssid - kSsidChBase].solo_pfl = s;
+            sc.ch[ssid - kSsidChBase].solo_pfl = (si != 0);
             engine_.commit_scene(false);
+            broadcast_strip_int("solo", ssid, si);
         }
         return;
     }
@@ -413,20 +677,52 @@ void OscAdapter::handle_message(const char* path,
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48) {
             sc.ch[ssid - kSsidChBase].pan = pos * 2.0f - 1.0f;
             engine_.commit_scene(false);
+            broadcast_strip_float("pan_stereo_position", ssid, pos);
         }
         return;
     }
     if (std::strcmp(path, "/strip/send/fader") == 0 && argc >= 3) {
         const uint32_t ssid = static_cast<uint32_t>(std::max(0, arg_as_int(types, argv, 0)));
         const int send_idx = arg_as_int(types, argv, 1) - 1;
-        const float g = fader_to_gain(arg_as_float(types, argv, 2));
+        const float pos = std::clamp(arg_as_float(types, argv, 2), 0.0f, 1.0f);
+        const float g = fader_to_gain(pos);
         if (ssid >= kSsidChBase && ssid < kSsidChBase + 48 && send_idx >= 0 && send_idx < 16) {
             const uint32_t ch = ssid - kSsidChBase;
+            send_fader_cache_[ch][send_idx] = g;
             const uint32_t m_idx = ch * 16u + static_cast<uint32_t>(send_idx);
             if (m_idx < kMaxMatrixSends) {
-                sc.matrix_gains[m_idx] = g;
+                sc.matrix_gains[m_idx] = send_enabled_[ch][send_idx] ? g : 0.0f;
                 engine_.commit_scene(true);
             }
+            send_sends_reply(msg, ssid, true);
+        } else if (ssid == kSsidMainMix && send_idx >= 0 && send_idx < 8) {
+            main_mtx_cache_[0][send_idx] = g;
+            send_sends_reply(msg, ssid, true);
+        } else if (ssid == kSsidTalkback && send_idx >= 0 && send_idx < 16) {
+            tb_aux_cache_[0][send_idx] = g;
+            send_sends_reply(msg, ssid, true);
+        }
+        return;
+    }
+    if (std::strcmp(path, "/strip/send/enable") == 0 && argc >= 3) {
+        const uint32_t ssid = static_cast<uint32_t>(std::max(0, arg_as_int(types, argv, 0)));
+        const int send_idx = arg_as_int(types, argv, 1) - 1;
+        const bool en = (arg_as_int(types, argv, 2) != 0);
+        if (ssid >= kSsidChBase && ssid < kSsidChBase + 48 && send_idx >= 0 && send_idx < 16) {
+            const uint32_t ch = ssid - kSsidChBase;
+            send_enabled_[ch][send_idx] = en;
+            const uint32_t m_idx = ch * 16u + static_cast<uint32_t>(send_idx);
+            if (m_idx < kMaxMatrixSends) {
+                sc.matrix_gains[m_idx] = en ? send_fader_cache_[ch][send_idx] : 0.0f;
+                engine_.commit_scene(true);
+            }
+            send_sends_reply(msg, ssid, true);
+        } else if (ssid == kSsidMainMix && send_idx >= 0 && send_idx < 8) {
+            main_mtx_enabled_[0][send_idx] = en;
+            send_sends_reply(msg, ssid, true);
+        } else if (ssid == kSsidTalkback && send_idx >= 0 && send_idx < 16) {
+            tb_aux_enabled_[0][send_idx] = en;
+            send_sends_reply(msg, ssid, true);
         }
         return;
     }
@@ -440,27 +736,24 @@ void OscAdapter::handle_message(const char* path,
         return;
     }
     if (std::strcmp(path, "/strip/sends") == 0 && argc >= 1) {
-        lo_address src = lo_message_get_source(msg);
-        if (src) {
-            const int ssid = arg_as_int(types, argv, 0);
-            lo_send_from(src, server_, LO_TT_IMMEDIATE, "/strip/sends", "ii", ssid, 16);
-        }
+        const int raw = arg_as_int(types, argv, 0);
+        if (raw > 0) send_sends_reply(msg, static_cast<uint32_t>(raw), false);
         return;
     }
     if (std::strcmp(path, "/strip/plugin/list") == 0 && argc >= 1) {
-        lo_address src = lo_message_get_source(msg);
-        if (src) {
-            const int ssid = arg_as_int(types, argv, 0);
-            lo_send_from(src, server_, LO_TT_IMMEDIATE, "/strip/plugin/list", "iis", ssid, 1, "olms-strip");
-        }
+        const int raw = arg_as_int(types, argv, 0);
+        if (raw > 0) send_plugin_list_reply(msg, static_cast<uint32_t>(raw));
         return;
     }
     if (std::strcmp(path, "/strip/plugin/descriptor") == 0 && argc >= 2) {
-        lo_address src = lo_message_get_source(msg);
-        if (src) {
-            const int ssid = arg_as_int(types, argv, 0);
-            const int piid = arg_as_int(types, argv, 1);
-            lo_send_from(src, server_, LO_TT_IMMEDIATE, "/strip/plugin/descriptor", "iis", ssid, piid, "OLMS Built-in DSP");
+        const int ssid = arg_as_int(types, argv, 0);
+        const int piid = arg_as_int(types, argv, 1);
+        lo_message reply = lo_message_new();
+        if (reply) {
+            lo_message_add_int32(reply, ssid);
+            lo_message_add_int32(reply, piid);
+            send_msg_to_clients_or_src(msg, "/strip/plugin/descriptor_end", reply, false);
+            lo_message_free(reply);
         }
         return;
     }
@@ -493,6 +786,8 @@ void OscAdapter::push_meters() noexcept {
         const float master_pk = std::max(snap.master_l_peak, snap.master_r_peak);
         lo_send_from(c.addr, server_, LO_TT_IMMEDIATE,
                      "/strip/meter", "if", static_cast<int>(kSsidMaster), master_pk);
+        lo_send_from(c.addr, server_, LO_TT_IMMEDIATE,
+                     "/master/meter", "f", master_pk);
     }
 }
 

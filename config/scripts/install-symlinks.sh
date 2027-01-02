@@ -94,6 +94,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/media-gateway.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/media-gateway.conf.example" "${DESTDIR}/etc/olms/media-gateway.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/engine.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/engine.conf.example" "${DESTDIR}/etc/olms/engine.conf"
+fi
 mkdir -p "${DESTDIR}/etc/olms/controllers"
 for cf in mcu-8ch.json generic-midi-8ch.json diy-osc-monitor.json README.md; do
     if [[ ! -e "${DESTDIR}/etc/olms/controllers/${cf}" ]]; then
@@ -104,6 +107,7 @@ done
 # systemd system units
 SYSTEMD_UNITS=(
     "olms-audio.slice"
+    "olms-engine.slice"
     "olms-prod.target"
     "olms-rt-tuning.service"
     "olms-dma-latency.service"
@@ -111,6 +115,7 @@ SYSTEMD_UNITS=(
     "olms-health-guard.service"
     "olms-audio-prep.service"
     "olms-jack@.service"
+    "olms-engine.service"
     "olms-ardour.service"
     "olms-webui.service"
     "olms-controllers.service"
@@ -130,6 +135,8 @@ LIB_EXEC_FILES=(
     "irq-pinning.sh"
     "audio-prep.sh"
     "jack-start.sh"
+    "engine-check.sh"
+    "engine-start.sh"
     "ardour-start.sh"
     "health-guard.sh"
     "webui-start.sh"
@@ -152,6 +159,12 @@ done
 install_item "${REPO_ROOT}/config/systemd/olms-cpu-shield.sh" "/usr/lib/olms/olms-cpu-shield.sh" 0755
 if [[ -x "${REPO_ROOT}/src/media-gateway/olms-media-gateway" ]]; then
     install_item "${REPO_ROOT}/src/media-gateway/olms-media-gateway" "/usr/lib/olms/olms-media-gateway" 0755
+fi
+if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-engine" ]]; then
+    install_item "${REPO_ROOT}/src/olms-engine/build-release/olms-engine" "/usr/lib/olms/olms-engine" 0755
+fi
+if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" ]]; then
+    install_item "${REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" "/usr/lib/olms/olms-plugin-sandbox" 0755
 fi
 
 # Tools under /usr/share/olms/tools/

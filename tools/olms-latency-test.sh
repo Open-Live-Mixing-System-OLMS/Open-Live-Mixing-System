@@ -117,29 +117,40 @@ SW_MS=""
 HW_MS=""
 
 if (( DO_SW )); then
-    ARD_IN=""
-    for candidate in "ardour:Main Mix/audio_in 1" "ardour:Ch 01/audio_in 1" "ardour:CH 01/audio_in 1" "ardour:Audio 1/audio_in 1"; do
-        if jack_lsp 2>/dev/null | grep -Fqx "${candidate}"; then
-            ARD_IN="${candidate}"
-            break
-        fi
-    done
-    ARD_OUT="ardour:Master/audio_out 1"
-    if [[ -n "${ARD_IN}" ]] && jack_lsp 2>/dev/null | grep -Fqx "${ARD_OUT}"; then
-        echo "[OLMS] Measuring software RTL (${ARD_IN} -> ${ARD_OUT})..."
+    ENG_IN=""
+    ENG_OUT=""
+    if jack_lsp 2>/dev/null | grep -Fqx "olms-engine:master_L"; then
+        ENG_OUT="olms-engine:master_L"
+        for candidate in "olms-engine:media_a_in_L" "olms-engine:ch_01"; do
+            if jack_lsp 2>/dev/null | grep -Fqx "${candidate}"; then
+                ENG_IN="${candidate}"
+                break
+            fi
+        done
+    else
+        ENG_OUT="ardour:Master/audio_out 1"
+        for candidate in "ardour:Main Mix/audio_in 1" "ardour:Ch 01/audio_in 1" "ardour:CH 01/audio_in 1" "ardour:Audio 1/audio_in 1"; do
+            if jack_lsp 2>/dev/null | grep -Fqx "${candidate}"; then
+                ENG_IN="${candidate}"
+                break
+            fi
+        done
+    fi
+    if [[ -n "${ENG_IN}" ]] && jack_lsp 2>/dev/null | grep -Fqx "${ENG_OUT}"; then
+        echo "[OLMS] Measuring software RTL (${ENG_IN} -> ${ENG_OUT})..."
         if [[ "${WAS_CONFIG}" == "config" ]]; then
-            # Keep ALSA physical DAC MUTED while briefly unmuting Ardour Master for internal SW loop
+            # Keep ALSA physical DAC MUTED while briefly unmuting engine Master for internal SW loop
             [[ -n "${USB_CARD}" ]] && olms_alsa_mute_and_unity "${USB_CARD}"
             olms_osc_cmd unmute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
             sleep 0.2
         fi
-        SW_MS="$(measure_pair "${ARD_IN}" "${ARD_OUT}")"
+        SW_MS="$(measure_pair "${ENG_IN}" "${ENG_OUT}")"
         if [[ "${WAS_CONFIG}" == "config" ]]; then
             olms_osc_cmd mute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
         fi
         echo "[OLMS] Software RTL: ${SW_MS:-n/a} ms"
     else
-        echo "[OLMS WARN] Ardour input/Master ports not found; skipping software RTL." >&2
+        echo "[OLMS WARN] Engine input/Master ports not found; skipping software RTL." >&2
     fi
 fi
 

@@ -72,6 +72,19 @@ private:
         lo_address addr{nullptr};
     };
 
+    struct TierCounts {
+        uint32_t ch{48};
+        uint32_t aux{16};
+        uint32_t grp{16};
+        uint32_t fx{8};
+        uint32_t mtx{8};
+        uint32_t vca{12};
+        uint32_t total_bus{48};
+    };
+
+    static TierCounts tier_counts_for(uint32_t ch_tier) noexcept;
+    std::string session_name_str() const noexcept;
+
     static int osc_generic_cb(const char* path,
                               const char* types,
                               lo_arg** argv,
@@ -88,7 +101,12 @@ private:
     void register_client(lo_message msg, int reply_port, int feedback) noexcept;
     void send_surface_dump(Client& c) noexcept;
     void send_strip_info(Client& c, uint32_t ssid) noexcept;
-    void reply_all_or_sender(lo_message msg, const char* path, const char* types, ...) noexcept;
+    void send_sends_reply(lo_message src_msg, uint32_t ssid, bool broadcast_only = false) noexcept;
+    void send_plugin_list_reply(lo_message src_msg, uint32_t ssid) noexcept;
+    void send_msg_to_clients_or_src(lo_message src_msg, const char* path, lo_message reply_msg, bool broadcast_only = false) noexcept;
+    void broadcast_strip_float(const char* field, uint32_t ssid, float val) noexcept;
+    void broadcast_strip_int(const char* field, uint32_t ssid, int val) noexcept;
+    void broadcast_all(const char* path, const char* types, ...) noexcept;
     static std::string ssid_name(uint32_t ssid) noexcept;
 
     graph::MixerEngine& engine_;
@@ -96,6 +114,12 @@ private:
     lo_server server_{nullptr};
     uint16_t port_{0};
     std::array<Client, kMaxClients> clients_{};
+    std::array<std::array<float, 16>, 48> send_fader_cache_{};
+    std::array<std::array<bool, 16>, 48> send_enabled_{};
+    std::array<std::array<float, 8>, 1> main_mtx_cache_{};
+    std::array<std::array<bool, 8>, 1> main_mtx_enabled_{};
+    std::array<std::array<float, 16>, 1> tb_aux_cache_{};
+    std::array<std::array<bool, 16>, 1> tb_aux_enabled_{};
     std::atomic<uint32_t> msgs_handled_{0};
 };
 

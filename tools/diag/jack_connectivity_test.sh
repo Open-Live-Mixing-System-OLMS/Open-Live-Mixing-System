@@ -44,5 +44,7 @@ echo "--- Port count ---"
 echo "Total ports: $(jack_lsp | wc -l)"
 echo "System ports:"
 jack_lsp system: || true
+echo "olms-engine ports ($(jack_lsp olms-engine: 2>/dev/null | wc -l) total, first 30):"
+jack_lsp olms-engine: 2>/dev/null | head -n 30 || echo "  (none)"
 echo "Ardour ports (first 30):"
 jack_lsp ardour: 2>/dev/null | head -n 30 || echo "  (none)"

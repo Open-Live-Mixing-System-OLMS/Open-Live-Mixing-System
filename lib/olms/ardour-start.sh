@@ -135,9 +135,9 @@ EOF_PY
     local cur_mode
     cur_mode="$(olms_get_status_field mode idle)"
     if [[ "${cur_mode}" == "idle" ]]; then
-        olms_update_status mode=prod phase=05 ready=false message="Starting headless Ardour (${OLMS_SESSION_NAME})..."
+        olms_update_status mode=prod engine=ardour phase=05 ready=false message="Starting headless Ardour (${OLMS_SESSION_NAME})..."
     else
-        olms_update_status phase=05 ready=false message="Starting headless Ardour (${OLMS_SESSION_NAME})..."
+        olms_update_status engine=ardour phase=05 ready=false message="Starting headless Ardour (${OLMS_SESSION_NAME})..."
     fi
     log_info "Launching ${hardour_bin} '${OLMS_SESSION_DIR}' '${OLMS_SESSION_NAME}'"
     # Verified via hardour-9.11.0 --help: expects DIR SNAPSHOT_NAME (no .ardour suffix)
@@ -170,10 +170,10 @@ cmd_post_start() {
         card="$(olms_alsa_find_usb_card || true)"
         [[ -n "${card}" ]] && olms_alsa_unmute "${card}"
         olms_osc_cmd unmute "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1 || true
-        olms_update_status phase=06 ready=true osc_port="${OLMS_OSC_PORT}" message="READY — OLMS headless engine active."
+        olms_update_status engine=ardour phase=06 ready=true osc_port="${OLMS_OSC_PORT}" message="READY — OLMS headless engine active (ardour)."
         log_info "Phase 06 READY (OSC UDP ${OLMS_OSC_PORT} verified, DAC & Master unmuted)."
     else
-        olms_update_status phase=06 ready=true osc_port="${OLMS_OSC_PORT}" message="READY (CONFIG MODE — physical I/O muted)."
+        olms_update_status engine=ardour phase=06 ready=true osc_port="${OLMS_OSC_PORT}" message="READY (CONFIG MODE — physical I/O muted, ardour)."
         log_info "Phase 06 READY in CONFIG MODE (outputs kept muted)."
     fi
 }

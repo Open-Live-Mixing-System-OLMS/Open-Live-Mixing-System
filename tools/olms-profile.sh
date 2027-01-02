@@ -257,47 +257,51 @@ EOF_PY
 )"
     fi
 
-    # Build fresh session template into staging directory (preserving plugins/state*)
-    local builder="${OLMS_TOOLS_DIR}/build-session-template.sh"
-    if [[ ! -x "${builder}" ]]; then
-        log_err "Session builder not found: ${builder}"
-        exit 1
-    fi
-
-    local stage_dir
-    stage_dir="$(mktemp -d -t olms-profile-stage.XXXXXX)"
-    trap 'rm -rf "${stage_dir}"' RETURN
-
-    log_info "Generating ${session_name} session template (${rate} Hz)..."
-    "${builder}" --tier "${tier}" --name "${session_name}" --sample-rate "${rate}" --target-dir "${stage_dir}/${session_name}"
-
-    if [[ ! -f "${stage_dir}/${session_name}/${session_name}.ardour" ]]; then
-        log_err "Generated session file missing after build."
-        exit 1
-    fi
-
-    # Install atomically into /var/lib/olms/profiles/active/ (keeping plugins/state* intact)
-    mkdir -p "${OLMS_ACTIVE_PROFILE_DIR}"
-    local dest_dir="${OLMS_ACTIVE_PROFILE_DIR}/${session_name}"
-    local prev_backup="${OLMS_ACTIVE_PROFILE_DIR}/.prev_${session_name}.$$"
-    rm -rf "${prev_backup}"
-    # Remove any other old cached session directories cleanly
-    local old_entry
-    for old_entry in "${OLMS_ACTIVE_PROFILE_DIR}"/*; do
-        [[ -e "${old_entry}" ]] || continue
-        if [[ "$(basename "${old_entry}")" == "${session_name}" ]]; then
-            mv "${old_entry}" "${prev_backup}"
-        else
-            rm -rf "${old_entry}"
+    local cur_eng dest_dir="${OLMS_ACTIVE_PROFILE_DIR}/${session_name}"
+    cur_eng="$(olms_get_engine)"
+    if [[ "${cur_eng}" == "ardour" ]]; then
+        # Build fresh Ardour session template into staging directory (preserving plugins/state*)
+        local builder="${OLMS_TOOLS_DIR}/build-session-template.sh"
+        if [[ ! -x "${builder}" ]]; then
+            log_err "Session builder not found: ${builder}"
+            exit 1
         fi
-    done
-    cp -a "${stage_dir}/${session_name}" "${dest_dir}"
-    rm -rf "${prev_backup}"
 
-    if id -u olms >/dev/null 2>&1 && [[ "${EUID}" -eq 0 ]]; then
-        chown -R olms:audio "${OLMS_ACTIVE_PROFILE_DIR}"
+        local stage_dir
+        stage_dir="$(mktemp -d -t olms-profile-stage.XXXXXX)"
+        trap 'rm -rf "${stage_dir}"' RETURN
+
+        log_info "Generating ${session_name} session template (${rate} Hz)..."
+        "${builder}" --tier "${tier}" --name "${session_name}" --sample-rate "${rate}" --target-dir "${stage_dir}/${session_name}"
+
+        if [[ ! -f "${stage_dir}/${session_name}/${session_name}.ardour" ]]; then
+            log_err "Generated session file missing after build."
+            exit 1
+        fi
+
+        # Install atomically into /var/lib/olms/profiles/active/ (keeping plugins/state* intact)
+        mkdir -p "${OLMS_ACTIVE_PROFILE_DIR}"
+        local prev_backup="${OLMS_ACTIVE_PROFILE_DIR}/.prev_${session_name}.$$"
+        rm -rf "${prev_backup}"
+        local old_entry
+        for old_entry in "${OLMS_ACTIVE_PROFILE_DIR}"/*; do
+            [[ -e "${old_entry}" ]] || continue
+            if [[ "$(basename "${old_entry}")" == "${session_name}" ]]; then
+                mv "${old_entry}" "${prev_backup}"
+            else
+                rm -rf "${old_entry}"
+            fi
+        done
+        cp -a "${stage_dir}/${session_name}" "${dest_dir}"
+        rm -rf "${prev_backup}"
+
+        if id -u olms >/dev/null 2>&1 && [[ "${EUID}" -eq 0 ]]; then
+            chown -R olms:audio "${OLMS_ACTIVE_PROFILE_DIR}"
+        fi
+        chmod -R u+rwX,g+rwX "${dest_dir}" 2>/dev/null || true
+    else
+        log_info "Native olms-engine active — skipping Ardour .ardour template build."
     fi
-    chmod -R u+rwX,g+rwX "${dest_dir}" 2>/dev/null || true
 
     # Update /etc/olms/hardware-profile.json atomically
     python3 - "${OLMS_HW_PROFILE_FILE}" "${role}" "${tier}" "${buffer}" "${rate}" "${bit_depth}" "${session_name}" "${cards_json}" <<'EOF_PY'
@@ -359,8 +363,12 @@ EOF_PY
     log_info "Session cached at: ${dest_dir}"
 
     if (( do_apply )) && [[ "${EUID}" -eq 0 ]]; then
-        local ardour_active=0 jack_unit=""
-        systemctl is-active --quiet olms-ardour.service 2>/dev/null && ardour_active=1
+        local eng_active=0 eng_unit="" jack_unit=""
+        if systemctl is-active --quiet olms-engine.service 2>/dev/null; then
+            eng_active=1; eng_unit="olms-engine.service"
+        elif systemctl is-active --quiet olms-ardour.service 2>/dev/null; then
+            eng_active=1; eng_unit="olms-ardour.service"
+        fi
         if systemctl is-active --quiet olms-jack@alsa.service 2>/dev/null; then
             jack_unit="olms-jack@alsa.service"
         elif systemctl is-active --quiet olms-jack@aloop.service 2>/dev/null; then
@@ -370,19 +378,19 @@ EOF_PY
         fi
 
         if [[ -n "${jack_unit}" ]] && [[ "${prev_buffer}" != "${buffer}" || "${prev_rate}" != "${rate}" || "${prev_depth}" != "${bit_depth}" ]]; then
-            log_info "Applying audio engine restart (${jack_unit} + olms-ardour.service) for buffer/rate/depth change..."
-            if (( ardour_active )); then
-                systemctl stop olms-ardour.service
+            log_info "Applying audio engine restart (${jack_unit} + ${eng_unit:-none}) for buffer/rate/depth change..."
+            if (( eng_active )); then
+                systemctl stop "${eng_unit}"
             fi
             systemctl restart "${jack_unit}"
-            if (( ardour_active )); then
-                systemctl start olms-ardour.service
+            if (( eng_active )); then
+                systemctl start "${eng_unit}"
             fi
-            log_info "Profile applied (JACK + Ardour restarted)."
-        elif (( ardour_active )) && [[ "${prev_tier}" != "${tier}" ]]; then
-            log_info "Applying Ardour restart for tier change (${prev_tier:-?} -> ${tier}ch)..."
-            systemctl restart olms-ardour.service
-            log_info "Profile applied (Ardour restarted)."
+            log_info "Profile applied (JACK + ${eng_unit:-none} restarted)."
+        elif (( eng_active )) && [[ "${prev_tier}" != "${tier}" ]]; then
+            log_info "Applying ${eng_unit} restart for tier change (${prev_tier:-?} -> ${tier}ch)..."
+            systemctl restart "${eng_unit}"
+            log_info "Profile applied (${eng_unit} restarted)."
         else
             log_info "Profile saved; engine restart not required (or engine inactive)."
         fi

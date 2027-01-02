@@ -50,9 +50,38 @@ MEM_LOCK="$(ulimit -l 2>/dev/null || echo 0)"
 [[ "${RT_PRIO}" == "99" ]] && check_pass "ulimit -r = 99" || check_fail "ulimit -r = ${RT_PRIO} (expected 99)"
 [[ "${MEM_LOCK}" == "unlimited" ]] && check_pass "ulimit -l = unlimited" || check_fail "ulimit -l = ${MEM_LOCK} (expected unlimited)"
 
-# 3. Dynamic Ardour 9 headless binary
+# 3. Active engine configuration & binaries
+OLMS_ENGINE="native"
+if [[ -r /etc/olms/engine.conf ]]; then
+    check_pass "Engine config present: /etc/olms/engine.conf"
+    OLMS_ENGINE="$(source /etc/olms/engine.conf && echo "${OLMS_ENGINE:-native}")"
+else
+    check_fail "Missing /etc/olms/engine.conf"
+fi
+check_pass "Active OLMS_ENGINE=${OLMS_ENGINE}"
+
+for ef in /etc/systemd/system/olms-engine.service /etc/systemd/system/olms-engine.slice /usr/lib/olms/engine-check.sh /usr/lib/olms/engine-start.sh; do
+    [[ -r "${ef}" ]] && check_pass "Native engine file installed: ${ef}" || check_fail "Missing native engine file: ${ef}"
+done
+
+for eb in /usr/lib/olms/olms-engine /usr/lib/olms/olms-plugin-sandbox; do
+    if [[ -x "${eb}" ]]; then
+        check_pass "Native engine binary present: ${eb}"
+    elif [[ "${OLMS_ENGINE}" == "native" ]]; then
+        check_fail "Native engine binary missing (active engine=native): ${eb}"
+    else
+        check_warn "Native engine binary not installed: ${eb}"
+    fi
+done
+
 HARDOUR="$(compgen -G "/usr/lib/ardour9/hardour-*" 2>/dev/null | sort -V | tail -n 1 || true)"
-[[ -n "${HARDOUR}" && -x "${HARDOUR}" ]] && check_pass "Dynamic Ardour 9 headless engine: ${HARDOUR}" || check_fail "No executable /usr/lib/ardour9/hardour-* found."
+if [[ -n "${HARDOUR}" && -x "${HARDOUR}" ]]; then
+    check_pass "Legacy Ardour 9 fallback binary: ${HARDOUR}"
+elif [[ "${OLMS_ENGINE}" == "ardour" ]]; then
+    check_fail "No executable /usr/lib/ardour9/hardour-* found (active engine=ardour)."
+else
+    check_warn "Legacy Ardour 9 fallback binary not installed."
+fi
 
 # 4. CPU governor & Turbo Boost
 if [[ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
@@ -66,7 +95,9 @@ if [[ -f /sys/devices/system/cpu/intel_pstate/no_turbo ]]; then
 fi
 
 # 5. Active systemd services (warn if idle)
-for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service; do
+ENG_UNIT="olms-engine.service"
+[[ "${OLMS_ENGINE}" == "ardour" ]] && ENG_UNIT="olms-ardour.service"
+for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service "${ENG_UNIT}"; do
     if systemctl is-active --quiet "${u}" 2>/dev/null; then
         check_pass "Unit active: ${u}"
     else
@@ -75,7 +106,7 @@ for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.servic
 done
 
 # 6. Dynamic cgroup v2 CPU shielding drop-ins
-for s in system.slice user.slice olms-audio.slice; do
+for s in system.slice user.slice olms-audio.slice olms-engine.slice; do
     dropin="/run/systemd/system/${s}.d/10-olms-cpus.conf"
     if [[ -f "${dropin}" ]]; then
         check_pass "CPU shield drop-in present: ${dropin} ($(grep AllowedCPUs "${dropin}"))"

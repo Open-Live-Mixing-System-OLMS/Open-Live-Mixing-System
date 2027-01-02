@@ -21,7 +21,7 @@
 set -euo pipefail
 
 RUNTIME_DIR="/run/systemd/system"
-SLICES=("system.slice" "user.slice" "olms-audio.slice")
+SLICES=("system.slice" "user.slice" "olms-audio.slice" "olms-engine.slice")
 
 compute_topology() {
     local total
@@ -30,18 +30,22 @@ compute_topology() {
         SYSTEM_CPUS="0"
         IRQ_CPU="1"
         AUDIO_CPUS="2-$((total - 1))"
+        ENGINE_CPUS="0,2-$((total - 1))"
     elif (( total == 3 )); then
         SYSTEM_CPUS="0"
         IRQ_CPU="1"
         AUDIO_CPUS="2"
+        ENGINE_CPUS="0,2"
     elif (( total == 2 )); then
         SYSTEM_CPUS="0"
         IRQ_CPU="0"
         AUDIO_CPUS="1"
+        ENGINE_CPUS="0,1"
     else
         SYSTEM_CPUS="0"
         IRQ_CPU="0"
         AUDIO_CPUS="0"
+        ENGINE_CPUS="0"
     fi
 }
 
@@ -79,10 +83,15 @@ EOF
 AllowedCPUs=${AUDIO_CPUS}
 EOF
 
+    cat > "${RUNTIME_DIR}/olms-engine.slice.d/10-olms-cpus.conf" <<EOF
+[Slice]
+AllowedCPUs=${ENGINE_CPUS}
+EOF
+
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload
     fi
-    echo "[OLMS] CPU shield applied: system/user=${SYSTEM_CPUS}, irq=${IRQ_CPU}, audio=${AUDIO_CPUS}"
+    echo "[OLMS] CPU shield applied: system/user=${SYSTEM_CPUS}, irq=${IRQ_CPU}, audio=${AUDIO_CPUS}, engine=${ENGINE_CPUS}"
 }
 
 release_user_shield() {
@@ -90,7 +99,7 @@ release_user_shield() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload
     fi
-    echo "[OLMS] user.slice CPU shield released (system/audio shields unchanged)."
+    echo "[OLMS] user.slice CPU shield released (system/audio/engine shields unchanged)."
 }
 
 case "${1:-apply}" in
@@ -102,7 +111,7 @@ case "${1:-apply}" in
         ;;
     --print|print)
         compute_topology
-        printf 'SYSTEM_CPUS=%s\nIRQ_CPU=%s\nAUDIO_CPUS=%s\n' "${SYSTEM_CPUS}" "${IRQ_CPU}" "${AUDIO_CPUS}"
+        printf 'SYSTEM_CPUS=%s\nIRQ_CPU=%s\nAUDIO_CPUS=%s\nENGINE_CPUS=%s\n' "${SYSTEM_CPUS}" "${IRQ_CPU}" "${AUDIO_CPUS}" "${ENGINE_CPUS}"
         ;;
     apply|--apply|"")
         apply_shield

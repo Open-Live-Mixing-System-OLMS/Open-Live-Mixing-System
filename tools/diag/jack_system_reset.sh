@@ -30,7 +30,7 @@ run_ctl() {
 }
 
 echo "=== OLMS JACK System Reset (backend=${BACKEND}) ==="
-run_ctl stop olms-ardour.service || true
+run_ctl stop olms-engine.service olms-ardour.service || true
 run_ctl stop "olms-jack@*.service" || true
 run_ctl start olms-audio-prep.service
 run_ctl start "olms-jack@${BACKEND}.service"

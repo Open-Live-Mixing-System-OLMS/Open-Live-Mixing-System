@@ -15,7 +15,7 @@
 # Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
 [Unit]
-Description=OLMS Headless Ardour 9 Mixer Engine
+Description=OLMS Headless Ardour 9 Mixer Engine (Legacy Fallback)
 PartOf=olms-prod.target
 After=olms-jack@alsa.service olms-jack@dummy.service olms-jack@aloop.service
 
@@ -34,6 +34,7 @@ LimitNICE=-20
 Environment=JACK_DEFAULT_SERVER=olms
 Environment=JACK_PROMISCUOUS_SERVER=audio
 Environment=JACK_NO_AUDIO_RESERVATION=1
+ExecCondition=/usr/lib/olms/engine-check.sh ardour
 ExecStart=/usr/lib/olms/ardour-start.sh start
 ExecStartPost=/usr/lib/olms/ardour-start.sh post-start
 ExecStop=/usr/lib/olms/ardour-start.sh pre-stop

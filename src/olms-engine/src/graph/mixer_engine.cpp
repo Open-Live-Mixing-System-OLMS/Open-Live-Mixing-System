@@ -47,6 +47,14 @@ MixerEngine::~MixerEngine() {
 
 bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     cfg_ = cfg;
+    if (cfg_.max_block < 16) cfg_.max_block = 16;
+    if (cfg_.max_block > kMaxBlock) cfg_.max_block = kMaxBlock;
+    const uint8_t tier = cfg_.initial_tier_channels;
+    if (tier == 8 || tier == 16 || tier == 24 || tier == 32 || tier == 40 || tier == 48) {
+        active_tier_ch_.store(tier, std::memory_order_release);
+    } else {
+        active_tier_ch_.store(48, std::memory_order_release);
+    }
     rt::enable_ftz_daz();
     lsp::dsp::init();
 
@@ -167,6 +175,9 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     for (uint32_t i = 0; i < kNumGroups; ++i) initial.grp[i].active = cfg_.buses_active_default;
     for (uint32_t i = 0; i < kNumMatrix; ++i) initial.mtx[i].active = cfg_.buses_active_default;
     initial.master.limiter_enabled = true;
+    if (cfg_.start_muted) {
+        initial.master.mute = true;
+    }
     const size_t n_sends = std::min<size_t>(matrix_.send_count(), control::kMaxMatrixSends);
     initial.matrix_send_count = static_cast<uint32_t>(n_sends);
     matrix_.export_target_gains(initial.matrix_gains, n_sends);

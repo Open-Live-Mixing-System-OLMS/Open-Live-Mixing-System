@@ -444,6 +444,12 @@ private:
         }
     }
 
+    static const char* pick_existing_port(jack_client_t* client, const char* primary, const char* fallback) {
+        if (jack_port_by_name(client, primary)) return primary;
+        if (jack_port_by_name(client, fallback)) return fallback;
+        return nullptr;
+    }
+
     void jack_supervisor_loop() {
         while (g_running.load(std::memory_order_acquire)) {
             if (!jack_connected_.load(std::memory_order_acquire)) {
@@ -451,15 +457,20 @@ private:
                 open_jack();
             }
             if (jack_connected_.load(std::memory_order_acquire) && mon_client_ && tb_client_) {
-                ensure_connected(mon_client_, "ardour:Monitor/audio_out 1", "olms-monitor-out:in_1");
-                ensure_connected(mon_client_, "ardour:Monitor/audio_out 2", "olms-monitor-out:in_2");
+                const char* mon_l = pick_existing_port(mon_client_, "olms-engine:monitor_L", "ardour:Monitor/audio_out 1");
+                const char* mon_r = pick_existing_port(mon_client_, "olms-engine:monitor_R", "ardour:Monitor/audio_out 2");
+                const char* tb_in = pick_existing_port(tb_client_, "olms-engine:talkback_in", "ardour:TalkBack/audio_in 1");
+                if (mon_l) ensure_connected(mon_client_, mon_l, "olms-monitor-out:in_1");
+                if (mon_r) ensure_connected(mon_client_, mon_r, "olms-monitor-out:in_2");
 
-                if (talkback_source_.rfind("capture:", 0) == 0) {
-                    const std::string cap = "system:capture_" + talkback_source_.substr(8);
-                    ensure_disconnected(tb_client_, "olms-talkback-in:out_1", "ardour:TalkBack/audio_in 1");
-                    ensure_connected(tb_client_, cap.c_str(), "ardour:TalkBack/audio_in 1");
-                } else {
-                    ensure_connected(tb_client_, "olms-talkback-in:out_1", "ardour:TalkBack/audio_in 1");
+                if (tb_in) {
+                    if (talkback_source_.rfind("capture:", 0) == 0) {
+                        const std::string cap = "system:capture_" + talkback_source_.substr(8);
+                        ensure_disconnected(tb_client_, "olms-talkback-in:out_1", tb_in);
+                        ensure_connected(tb_client_, cap.c_str(), tb_in);
+                    } else {
+                        ensure_connected(tb_client_, "olms-talkback-in:out_1", tb_in);
+                    }
                 }
             }
             for (int i = 0; i < 20 && g_running.load(std::memory_order_acquire); ++i) {

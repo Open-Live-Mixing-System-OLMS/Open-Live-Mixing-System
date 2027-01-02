@@ -66,10 +66,12 @@ Usage: olms <command> [options]
 Modes:
   prod                    Start headless production mixer + LAN Web UI (zero X11)
   local [URL]             Start headless mixer + local Web UI/browser on Core 0
-  test                    Start JACK + Ardour 9 GUI + local Web UI
+  test [--gui]            Start dummy-JACK native engine test (or Ardour GUI w/ --gui)
   virtual [--gui]         Start virtual loopback (snd-aloop) engine + local Web UI
   idle                    Stop audio engine, keep Web UI up with clean idle banner
   stop                    Stop all OLMS services including Web UI
+  engine [native|ardour|status]
+                          Show or switch active mixer engine (/etc/olms/engine.conf)
 
 Operation & Profiles:
   show-mode               Lock live edits (SHOW MODE) and unmute if ready
@@ -93,14 +95,17 @@ USAGE
 ensure_prod_target_mode() {
     local mode="$1"
     local port="$2"
+    local eng eng_unit
+    eng="$(olms_get_engine)"
+    eng_unit="$(olms_engine_service_unit "${eng}")"
     # Restore user.slice Core 0 shield if previously released by olms test/virtual --gui
     if [[ ! -f /run/systemd/system/user.slice.d/10-olms-cpus.conf ]] && systemctl is-active --quiet olms-rt-tuning.service 2>/dev/null; then
         run_ctl restart olms-rt-tuning.service
     fi
-    if systemctl is-active --quiet olms-ardour.service 2>/dev/null && olms_osc_cmd probe "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1; then
-        olms_update_status mode="${mode}" phase=06 ready=true osc_port="${OLMS_OSC_PORT}" webui_port="${port}" message="READY — OLMS headless engine active (${mode})."
+    if systemctl is-active --quiet "${eng_unit}" 2>/dev/null && olms_osc_cmd probe "${OLMS_OSC_PORT}" 1.0 >/dev/null 2>&1; then
+        olms_update_status mode="${mode}" engine="${eng}" phase=06 ready=true osc_port="${OLMS_OSC_PORT}" webui_port="${port}" message="READY — OLMS headless engine active (${mode}, ${eng})."
     else
-        olms_update_status mode="${mode}" ready=false phase=00 webui_port="${port}" message="Starting OLMS ${mode} mode..."
+        olms_update_status mode="${mode}" engine="${eng}" ready=false phase=00 webui_port="${port}" message="Starting OLMS ${mode} mode (${eng})..."
     fi
     run_ctl start olms-prod.target
     run_ctl restart olms-webui.service
@@ -147,8 +152,26 @@ cmd_local() {
 }
 
 cmd_test() {
+    local want_gui=0
+    [[ "${1:-}" == "--gui" ]] && want_gui=1
+    local eng port
+    eng="$(olms_get_engine)"
+    port="$(olms_get_webui_port)"
+
+    if [[ "${eng}" == "native" && "${want_gui}" -eq 0 ]]; then
+        olms_update_status mode=test engine=native ready=false phase=00 webui_port="${port}" message="Starting native dummy-JACK test mode..."
+        run_ctl stop olms-engine.service olms-ardour.service olms-jack@alsa.service olms-jack@aloop.service || true
+        run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-health-guard.service
+        run_ctl start olms-jack@dummy.service
+        run_ctl start olms-engine.service
+        run_ctl restart olms-webui.service
+        run_ctl restart olms-controllers.service || true
+        log_info "OLMS native test mode started (dummy JACK, Web UI: $(olms_get_webui_url test))."
+        return 0
+    fi
+
     if [[ "${EUID}" -eq 0 ]]; then
-        log_err "Run olms test as your normal desktop user (never as root)."
+        log_err "Run olms test --gui as your normal desktop user (never as root)."
         exit 1
     fi
     local ardour_gui
@@ -157,10 +180,8 @@ cmd_test() {
         exit 1
     }
 
-    local port
-    port="$(olms_get_webui_port)"
-    olms_update_status mode=test ready=false phase=00 webui_port="${port}" message="Preparing GUI test mode..."
-    run_ctl stop olms-ardour.service || true
+    olms_update_status mode=test engine=ardour ready=false phase=00 webui_port="${port}" message="Preparing GUI test mode..."
+    run_ctl stop olms-engine.service olms-ardour.service || true
     run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-audio-prep.service
     # Release user.slice Core 0 shield so desktop Ardour 9 RT threads never starve sshd/desktop
     sudo "${OLMS_SHIELD_BIN}" --release-user || true
@@ -193,7 +214,11 @@ cmd_virtual() {
     local port
     port="$(olms_get_webui_port)"
     olms_update_status mode=virtual ready=false phase=00 webui_port="${port}" message="Starting virtual (snd-aloop) mode..."
-    run_ctl stop olms-ardour.service olms-jack@alsa.service || true
+    local eng eng_unit
+    eng="$(olms_get_engine)"
+    eng_unit="$(olms_engine_service_unit "${eng}")"
+    olms_update_status mode=virtual engine="${eng}" ready=false phase=00 webui_port="${port}" message="Starting virtual (snd-aloop) mode (${eng})..."
+    run_ctl stop olms-engine.service olms-ardour.service olms-jack@alsa.service olms-jack@dummy.service || true
     run_ctl start olms-rt-tuning.service olms-dma-latency.service olms-health-guard.service
     run_ctl start olms-jack@aloop.service
     if (( with_gui )); then
@@ -214,17 +239,17 @@ cmd_virtual() {
         export JACK_PROMISCUOUS_SERVER="audio"
         exec taskset -c "${OLMS_AUDIO_CPUS}" "${ardour_gui}" --no-splash "${session_arg[@]}"
     else
-        run_ctl start olms-ardour.service
+        run_ctl start "${eng_unit}"
         run_ctl restart olms-webui.service
         run_ctl restart olms-controllers.service || true
-        log_info "OLMS virtual mode started (Web UI: $(olms_get_webui_url virtual))."
+        log_info "OLMS virtual mode started (engine=${eng}, Web UI: $(olms_get_webui_url virtual))."
     fi
 }
 
 cmd_idle() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-controllers.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-controllers.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     run_ctl restart olms-webui.service
     log_info "OLMS audio engine stopped (idle). Web UI active at $(olms_get_webui_url idle)."
@@ -233,19 +258,20 @@ cmd_idle() {
 cmd_stop() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-prod.target olms-media-gateway.service olms-controllers.service olms-webui.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-prod.target olms-media-gateway.service olms-controllers.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     log_info "OLMS stopped cleanly (all services including Web UI)."
 }
 
 cmd_status() {
-    local cur_mode webui_state webui_url
+    local cur_engine cur_mode webui_state webui_url
+    cur_engine="$(olms_get_engine)"
     cur_mode="$(olms_get_status_field mode idle)"
     webui_state="$(systemctl is-active olms-webui.service 2>/dev/null || true)"
     webui_url="$(olms_get_webui_url "${cur_mode}")"
 
     if [[ "${1:-}" == "--json" ]]; then
-        python3 - "${OLMS_STATUS_FILE}" "${webui_state:-inactive}" "${webui_url}" <<EOF_PY
+        python3 - "${OLMS_STATUS_FILE}" "${webui_state:-inactive}" "${webui_url}" "${cur_engine}" <<EOF_PY
 import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -253,6 +279,7 @@ if p.is_file():
     d = json.loads(p.read_text(encoding="utf-8"))
 else:
     d = {"mode": "idle", "phase": "idle", "ready": False}
+d["engine"] = sys.argv[4]
 d["webui_active"] = (sys.argv[2] == "active")
 d["webui_state"] = sys.argv[2]
 d["webui_url"] = sys.argv[3]
@@ -261,6 +288,7 @@ EOF_PY
         return 0
     fi
     echo "=== OLMS Core v${OLMS_VERSION} Status ==="
+    echo "  engine      : ${cur_engine}"
     if [[ -f "${OLMS_STATUS_FILE}" ]]; then
         python3 - "${OLMS_STATUS_FILE}" <<EOF_PY
 import json, sys
@@ -280,7 +308,7 @@ EOF_PY
     local tls_ready="no"
     [[ -r /etc/olms/tls/olms.crt && -r /etc/olms/tls/olms.key ]] && tls_ready="yes"
     echo "  https_8443  : tls_cert=${tls_ready} (gateway=${mg_state:-inactive})"
-    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-ardour.service olms-webui.service olms-controllers.service olms-media-gateway.service; do
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-controllers.service olms-media-gateway.service; do
         printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
     done
 }
@@ -330,7 +358,87 @@ cmd_health() {
     fi
 }
 
+cmd_engine() {
+    local action="${1:-status}"
+    local cur_eng
+    cur_eng="$(olms_get_engine)"
+    case "${action}" in
+        status|"")
+            echo "Active OLMS_ENGINE: ${cur_eng} (${OLMS_ENGINE_CONF})"
+            echo "  olms-engine.service : $(systemctl is-active olms-engine.service 2>/dev/null || true)"
+            echo "  olms-ardour.service : $(systemctl is-active olms-ardour.service 2>/dev/null || true)"
+            if resolve_olms_engine_bin >/dev/null 2>&1; then
+                echo "  native binary       : $(resolve_olms_engine_bin)"
+            else
+                echo "  native binary       : MISSING"
+            fi
+            if resolve_hardour_bin >/dev/null 2>&1; then
+                echo "  ardour binary       : $(resolve_hardour_bin)"
+            else
+                echo "  ardour binary       : MISSING"
+            fi
+            ;;
+        native|ardour)
+            if [[ "${action}" == "native" ]]; then
+                resolve_olms_engine_bin >/dev/null 2>&1 || {
+                    log_err "Native olms-engine binary not found (/usr/lib/olms/olms-engine)."
+                    exit 1
+                }
+            else
+                resolve_hardour_bin >/dev/null 2>&1 || {
+                    log_err "Legacy Ardour 9 binary (/usr/lib/ardour9/hardour-*) not found."
+                    exit 1
+                }
+            fi
+            local tmp_conf
+            tmp_conf="$(mktemp -t olms-engine-conf.XXXXXX)"
+            cat > "${tmp_conf}" <<EOF_EC
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+# Licensed under GPLv3. Visit: https://openlivemixingsystem.org/
+
+# OLMS active mixer engine selector (native | ardour).
+OLMS_ENGINE="${action}"
+EOF_EC
+            if [[ "${EUID}" -eq 0 ]]; then
+                install -m 0644 "${tmp_conf}" "${OLMS_ENGINE_CONF}"
+            else
+                sudo install -m 0644 "${tmp_conf}" "${OLMS_ENGINE_CONF}"
+            fi
+            rm -f "${tmp_conf}"
+            olms_update_status engine="${action}"
+            log_info "Set OLMS_ENGINE=${action} in ${OLMS_ENGINE_CONF}."
+
+            local was_active=0 old_unit new_unit
+            systemctl is-active --quiet olms-engine.service 2>/dev/null && was_active=1
+            systemctl is-active --quiet olms-ardour.service 2>/dev/null && was_active=1
+            if (( was_active )); then
+                if [[ "${action}" == "native" ]]; then
+                    old_unit="olms-ardour.service"
+                    new_unit="olms-engine.service"
+                else
+                    old_unit="olms-engine.service"
+                    new_unit="olms-ardour.service"
+                fi
+                log_info "Live engine cutover: stopping ${old_unit} -> starting ${new_unit}..."
+                run_ctl stop "${old_unit}" || true
+                run_ctl start "${new_unit}"
+                systemctl is-active --quiet olms-webui.service 2>/dev/null && run_ctl restart olms-webui.service || true
+                systemctl is-active --quiet olms-controllers.service 2>/dev/null && run_ctl restart olms-controllers.service || true
+                systemctl is-active --quiet olms-media-gateway.service 2>/dev/null && run_ctl restart olms-media-gateway.service || true
+                log_info "Live cutover to ${action} complete."
+            fi
+            ;;
+        *)
+            log_err "Usage: olms engine [native|ardour|status]"
+            exit 1
+            ;;
+    esac
+}
+
 case "${1:-}" in
+    engine)       shift; cmd_engine "$@" ;;
     prod)         shift; cmd_prod "$@" ;;
     local)        shift; cmd_local "$@" ;;
     test)         shift; cmd_test "$@" ;;

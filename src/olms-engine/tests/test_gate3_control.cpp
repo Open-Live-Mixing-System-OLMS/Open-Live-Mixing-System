@@ -80,12 +80,27 @@ bool unix_rpc(int fd,
 
 std::atomic<int> g_osc_names{0};
 std::atomic<int> g_osc_meters{0};
+std::atomic<int> g_osc_session{0};
+std::atomic<int> g_osc_trim_echo{0};
+std::atomic<int> g_osc_sends_ok{0};
+std::atomic<int> g_osc_plugin_list_ok{0};
+std::atomic<int> g_osc_master_echo{0};
 
-int osc_reply_cb(const char* path, const char*, lo_arg**, int, lo_message, void*) {
+int osc_reply_cb(const char* path, const char* types, lo_arg**, int argc, lo_message, void*) {
     if (std::strncmp(path, "/strip/name/", 12) == 0) {
         g_osc_names.fetch_add(1, std::memory_order_relaxed);
     } else if (std::strcmp(path, "/strip/meter") == 0) {
         g_osc_meters.fetch_add(1, std::memory_order_relaxed);
+    } else if (std::strcmp(path, "/session_name") == 0 && argc >= 1 && types && types[0] == 's') {
+        g_osc_session.fetch_add(1, std::memory_order_relaxed);
+    } else if (std::strcmp(path, "/strip/trimdB/1") == 0 && argc >= 1) {
+        g_osc_trim_echo.fetch_add(1, std::memory_order_relaxed);
+    } else if (std::strcmp(path, "/strip/sends") == 0 && argc >= 6 && ((argc - 1) % 5 == 0)) {
+        g_osc_sends_ok.fetch_add(1, std::memory_order_relaxed);
+    } else if (std::strcmp(path, "/strip/plugin/list") == 0 && argc >= 4 && ((argc - 1) % 3 == 0)) {
+        g_osc_plugin_list_ok.fetch_add(1, std::memory_order_relaxed);
+    } else if (std::strcmp(path, "/master/fader") == 0 || std::strcmp(path, "/master/mute") == 0) {
+        g_osc_master_echo.fetch_add(1, std::memory_order_relaxed);
     }
     return 0;
 }
@@ -135,7 +150,13 @@ int main(int, char** argv) {
         lo_send(dst, "/set_surface", "iiiiiii", 8, 159, 0, 0, 0, 0, 13820);
         lo_send(dst, "/strip/fader", "if", 1, 0.5f);
         lo_send(dst, "/strip/mute", "ii", 2, 1);
+        lo_send(dst, "/strip/trimdB", "if", 1, 3.0f);
+        lo_send(dst, "/strip/send/fader", "iif", 1, 1, 0.5f);
+        lo_send(dst, "/strip/send/enable", "iii", 1, 1, 0);
+        lo_send(dst, "/strip/sends", "i", 1);
+        lo_send(dst, "/strip/plugin/list", "i", 1);
         lo_send(dst, "/master/fader", "f", 0.6f);
+        lo_send(dst, "/master/mute", "i", 0);
         std::system("/usr/bin/oscsend 127.0.0.1 13819 /strip/mute ii 3 1 >/dev/null 2>&1");
 
         // Pump a few audio blocks so meters update and OSC thread pushes them
@@ -157,6 +178,11 @@ int main(int, char** argv) {
 
         CHECK(g_osc_names.load() >= 48, "OSC /set_surface did not return strip names");
         CHECK(g_osc_meters.load() >= 10, "OSC did not push throttled meters");
+        CHECK(g_osc_session.load() >= 1, "OSC /session_name missing");
+        CHECK(g_osc_trim_echo.load() >= 1, "OSC /strip/trimdB echo missing");
+        CHECK(g_osc_sends_ok.load() >= 1, "OSC /strip/sends 5-tuple missing");
+        CHECK(g_osc_plugin_list_ok.load() >= 1, "OSC /strip/plugin/list 3-tuple missing");
+        CHECK(g_osc_master_echo.load() >= 2, "OSC /master fader/mute echo missing");
         CHECK(engine.committed_scene_generation() >= 4, "OSC did not commit expected scene updates");
         std::fprintf(stdout, "[PASS] OSC liblo: names=%d meters=%d osc_msgs=%u\n",
                      g_osc_names.load(), g_osc_meters.load(), server.osc_msgs_handled());

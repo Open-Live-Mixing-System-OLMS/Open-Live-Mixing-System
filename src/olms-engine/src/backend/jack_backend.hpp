@@ -37,7 +37,8 @@ public:
                 uint32_t duration_sec,
                 bool scene_churn = false,
                 int cb_core = 2,
-                int io_core = 0) noexcept;
+                int io_core = 0,
+                bool auto_connect = false) noexcept;
     ~JackBackend() override;
 
     bool run(graph::MixerEngine& engine,
@@ -54,6 +55,7 @@ private:
     bool scene_churn_{false};
     int cb_core_target_{2};
     int io_core_target_{0};
+    bool auto_connect_{false};
 
     jack_client_t* client_{nullptr};
     graph::MixerEngine* engine_{nullptr};

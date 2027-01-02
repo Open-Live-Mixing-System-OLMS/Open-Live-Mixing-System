@@ -36,6 +36,9 @@ OLMS_CALIBRATION_FILE="${OLMS_CALIBRATION_FILE:-/var/lib/olms/profiles/calibrati
 OLMS_CALIBRATION_RUN_FILE="${OLMS_CALIBRATION_RUN_FILE:-/run/olms/calibration.json}"
 OLMS_SPONSOR_PACK_DIR="${OLMS_SPONSOR_PACK_DIR:-/var/lib/olms/sponsor-pack}"
 OLMS_SPONSOR_MANIFEST_FILE="${OLMS_SPONSOR_MANIFEST_FILE:-/var/lib/olms/sponsor-pack/current/manifest.json}"
+OLMS_ENGINE_CONF="${OLMS_ENGINE_CONF:-/etc/olms/engine.conf}"
+OLMS_CONTROL_SOCK="${OLMS_CONTROL_SOCK:-/run/olms/control.sock}"
+OLMS_METER_SHM="${OLMS_METER_SHM:-/olms-meters}"
 OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
 
 export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"
@@ -63,6 +66,75 @@ olms_resolve_dirs
 log_info() { echo "[OLMS] $*"; }
 log_warn() { echo "[OLMS WARN] $*" >&2; }
 log_err()  { echo "[OLMS ERROR] $*" >&2; }
+
+# Active mixer engine selection (native | ardour) from /etc/olms/engine.conf
+olms_get_engine() {
+    local eng="native"
+    if [[ -f "${OLMS_ENGINE_CONF}" ]]; then
+        eng="$(
+            # shellcheck disable=SC1090
+            source "${OLMS_ENGINE_CONF}"
+            echo "${OLMS_ENGINE:-native}"
+        )"
+    fi
+    case "${eng}" in
+        native|ardour) echo "${eng}" ;;
+        *)
+            log_warn "Invalid OLMS_ENGINE='${eng}' in ${OLMS_ENGINE_CONF}; defaulting to 'native'."
+            echo "native"
+            ;;
+    esac
+}
+
+olms_engine_service_unit() {
+    local eng="${1:-$(olms_get_engine)}"
+    if [[ "${eng}" == "ardour" ]]; then
+        echo "olms-ardour.service"
+    else
+        echo "olms-engine.service"
+    fi
+}
+
+resolve_olms_engine_bin() {
+    if [[ -x /usr/lib/olms/olms-engine ]]; then
+        echo "/usr/lib/olms/olms-engine"
+        return 0
+    fi
+    if [[ -n "${OLMS_REPO_ROOT:-}" && -x "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-engine" ]]; then
+        echo "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-engine"
+        return 0
+    fi
+    return 1
+}
+
+resolve_olms_sandbox_bin() {
+    if [[ -x /usr/lib/olms/olms-plugin-sandbox ]]; then
+        echo "/usr/lib/olms/olms-plugin-sandbox"
+        return 0
+    fi
+    if [[ -n "${OLMS_REPO_ROOT:-}" && -x "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" ]]; then
+        echo "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox"
+        return 0
+    fi
+    return 1
+}
+
+olms_get_active_tier() {
+    python3 - "${OLMS_HW_PROFILE_FILE}" <<'EOF_TIER'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+tier = 48
+if p.is_file():
+    try:
+        raw = int(json.loads(p.read_text(encoding="utf-8")).get("active_profile", {}).get("tier", 48))
+        if raw in (8, 16, 24, 32, 40, 48):
+            tier = raw
+    except Exception:
+        pass
+print(tier)
+EOF_TIER
+}
 
 # Dynamic Ardour 9 binary resolution (ADR-008: zero hardcoded patch numbers)
 resolve_hardour_bin() {

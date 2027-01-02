@@ -52,6 +52,8 @@ struct EngineConfig {
     bool passthrough_ch0{false};
     bool buses_active_default{true}; // true for full-load benchmarks, false per strict jack-routing initial state
     control::EngineMode initial_mode{control::EngineMode::SHOW};
+    uint8_t initial_tier_channels{48};
+    bool start_muted{false};
 };
 
 struct MeterSnapshot {
@@ -126,6 +128,7 @@ public:
     control::ErrorCode set_bus_active(uint32_t bus_kind, uint32_t bus_idx, bool active) noexcept;
     control::ErrorCode reconfigure_sample_rate(uint32_t sample_rate) noexcept;
     uint8_t active_tier_channels() const noexcept { return active_tier_ch_.load(std::memory_order_relaxed); }
+    uint32_t max_block() const noexcept { return cfg_.max_block; }
 
     // Canonical 25-point coded insert attach/detach API (insert-points.md §3 enforced).
     control::ErrorCode attach_mono_insert(dsp::InsertPointId id,

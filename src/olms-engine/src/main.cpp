@@ -101,6 +101,10 @@ void print_usage(const char* argv0) {
                  "  --blocks <n>                     Dummy run block count (default: 5000, 0=until SIGTERM)\n"
                  "  --record <path.rf64>             Enable concurrent Core 0 48ch RF64 recording\n"
                  "  --vsc <path.rf64>                Open 48ch RF64 Virtual Soundcheck playback\n"
+                 "  --tier <8|16|24|32|40|48>        Initial active channel tier (default: 48)\n"
+                 "  --max-block <16..256>            Max audio block size (default: 256 JACK, 64 dummy)\n"
+                 "  --auto-connect                   Auto-connect physical capture & master playback ports\n"
+                 "  --start-muted                    Start with Master bus muted until unmuted via OSC\n"
                  "  --mode <show|config>             Initial structural lock mode (default: show)\n"
                  "  --scene-churn                    Commit periodic test scenes during JACK run\n"
                  "  --passthrough-ch0                Pass input ch_01 directly to master_L (RTL test)\n"
@@ -132,6 +136,10 @@ int main(int argc, char** argv) {
     bool passthrough_ch0 = false;
     bool scene_churn = false;
     bool mlock_enabled = true;
+    uint8_t tier_channels = 48;
+    uint32_t max_block = 0; // 0 = auto (256 JACK, 64 dummy)
+    bool auto_connect = false;
+    bool start_muted = false;
     int cb_core = 2;
     int worker_core = 3;
     int worker_prio = 70;
@@ -163,6 +171,24 @@ int main(int argc, char** argv) {
             record_path = argv[++i];
         } else if (std::strcmp(a, "--vsc") == 0 && i + 1 < argc) {
             vsc_path = argv[++i];
+        } else if (std::strcmp(a, "--tier") == 0 && i + 1 < argc) {
+            const int t = std::atoi(argv[++i]);
+            if (t != 8 && t != 16 && t != 24 && t != 32 && t != 40 && t != 48) {
+                std::fprintf(stderr, "ERROR: invalid --tier %d (expected 8|16|24|32|40|48)\n", t);
+                return 2;
+            }
+            tier_channels = static_cast<uint8_t>(t);
+        } else if (std::strcmp(a, "--max-block") == 0 && i + 1 < argc) {
+            const int mb = std::atoi(argv[++i]);
+            if (mb < 16 || mb > 256) {
+                std::fprintf(stderr, "ERROR: invalid --max-block %d (expected 16..256)\n", mb);
+                return 2;
+            }
+            max_block = static_cast<uint32_t>(mb);
+        } else if (std::strcmp(a, "--auto-connect") == 0) {
+            auto_connect = true;
+        } else if (std::strcmp(a, "--start-muted") == 0) {
+            start_muted = true;
         } else if (std::strcmp(a, "--mode") == 0 && i + 1 < argc) {
             const char* m = argv[++i];
             init_mode = (std::strcmp(m, "config") == 0) ? olms::control::EngineMode::CONFIG
@@ -228,13 +254,15 @@ int main(int argc, char** argv) {
 
     olms::graph::EngineConfig cfg{};
     cfg.sample_rate = 48000;
-    cfg.max_block = 64;
+    cfg.max_block = (max_block > 0) ? max_block : (use_jack ? 256u : 64u);
     cfg.dual_core = dual_core;
     cfg.worker_core = worker_core;
     cfg.worker_fifo_prio = worker_prio;
     cfg.io_core = io_core;
     cfg.passthrough_ch0 = passthrough_ch0;
     cfg.initial_mode = init_mode;
+    cfg.initial_tier_channels = tier_channels;
+    cfg.start_muted = start_muted;
 
     olms::graph::MixerEngine engine;
     if (!engine.init(cfg)) {
@@ -316,7 +344,7 @@ int main(int argc, char** argv) {
     olms::backend::BackendStats stats{};
     bool ok = false;
     if (use_jack) {
-        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn, cb_core, io_core);
+        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn, cb_core, io_core, auto_connect);
         ok = jack.run(engine, g_stop, stats);
     } else {
         olms::backend::DummyBackend dummy(cfg.sample_rate, cfg.max_block, num_blocks);

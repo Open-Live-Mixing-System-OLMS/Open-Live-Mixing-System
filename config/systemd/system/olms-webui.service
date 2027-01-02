@@ -16,7 +16,7 @@
 
 [Unit]
 Description=OLMS Headless Web UI Server (Open Stage Control)
-After=network.target olms-ardour.service
+After=network.target olms-engine.service olms-ardour.service
 
 [Service]
 Type=simple

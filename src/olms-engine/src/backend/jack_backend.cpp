@@ -44,12 +44,14 @@ JackBackend::JackBackend(std::string server_name,
                          uint32_t duration_sec,
                          bool scene_churn,
                          int cb_core,
-                         int io_core) noexcept
+                         int io_core,
+                         bool auto_connect) noexcept
     : server_name_(std::move(server_name)),
       duration_sec_(duration_sec),
       scene_churn_(scene_churn),
       cb_core_target_(cb_core),
-      io_core_target_(io_core) {}
+      io_core_target_(io_core),
+      auto_connect_(auto_connect) {}
 
 JackBackend::~JackBackend() {
     if (client_) {
@@ -166,6 +168,10 @@ bool JackBackend::run(graph::MixerEngine& engine,
     const int jack_rt_prio = jack_client_real_time_priority(client_);
     std::fprintf(stdout, "JACK connected: server=%s sr=%u buffer=%u client_rt_prio=%d\n",
                  server_name_.c_str(), sr, bs, jack_rt_prio);
+    if (bs > engine.max_block()) {
+        std::fprintf(stderr, "WARN: JACK buffer size (%u) exceeds engine max_block (%u)\n",
+                     bs, engine.max_block());
+    }
 
     auto reg = [&](const char* name, unsigned long flags) noexcept -> jack_port_t* {
         jack_port_t* p = jack_port_register(client_, name, JACK_DEFAULT_AUDIO_TYPE, flags, 0);
@@ -220,6 +226,37 @@ bool JackBackend::run(graph::MixerEngine& engine,
     if (jack_activate(client_) != 0) {
         std::fprintf(stderr, "ERROR: jack_activate failed\n");
         return false;
+    }
+
+    if (auto_connect_) {
+        uint32_t cap_conn = 0;
+        uint32_t play_conn = 0;
+        const uint32_t tier_ch = engine.active_tier_channels();
+        if (const char** phys_cap = jack_get_ports(client_, nullptr, JACK_DEFAULT_AUDIO_TYPE,
+                                                   JackPortIsOutput | JackPortIsPhysical)) {
+            for (uint32_t i = 0; phys_cap[i] != nullptr && i < tier_ch && i < 48; ++i) {
+                const char* dst_name = jack_port_name(in_ports_[i]);
+                if (dst_name && jack_connect(client_, phys_cap[i], dst_name) == 0) {
+                    ++cap_conn;
+                }
+            }
+            jack_free(phys_cap);
+        }
+        if (const char** phys_play = jack_get_ports(client_, nullptr, JACK_DEFAULT_AUDIO_TYPE,
+                                                    JackPortIsInput | JackPortIsPhysical)) {
+            if (phys_play[0] != nullptr) {
+                const char* src_l = jack_port_name(master_out_[0]);
+                if (src_l && jack_connect(client_, src_l, phys_play[0]) == 0) ++play_conn;
+                if (phys_play[1] != nullptr) {
+                    const char* src_r = jack_port_name(master_out_[1]);
+                    if (src_r && jack_connect(client_, src_r, phys_play[1]) == 0) ++play_conn;
+                }
+            }
+            jack_free(phys_play);
+        }
+        std::fprintf(stdout, "JACK auto-connect: capture=%u playback=%u (tier=%uch)\n",
+                     cap_conn, play_conn, tier_ch);
+        std::fflush(stdout);
     }
 
     // Pin main() thread to io_core AFTER jack_activate() so libjack's RT thread
