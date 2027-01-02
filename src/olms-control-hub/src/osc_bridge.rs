@@ -254,10 +254,13 @@ pub async fn run_osc_bridge(
         } else {
             continue;
         };
-        let mode = ipc.snapshot.read().await.mode();
+        let (mode, aux_mask) = {
+            let sg = ipc.snapshot.read().await;
+            (sg.mode(), sg.aux_mon_mask)
+        };
         match action {
             OscAction::SetParam { param_id, value, commit_matrix } => {
-                if auth.authorize_param(&session, param_id, mode).is_err() {
+                if auth.authorize_param_with_aux_mask(&session, param_id, mode, aux_mask).is_err() {
                     continue;
                 }
                 if ipc.apply_param_and_update_shadow(param_id, value).await.is_ok() {

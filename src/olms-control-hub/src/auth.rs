@@ -34,6 +34,8 @@ use crate::protocol::{
 pub enum Role {
     Master,
     Musician,
+    Foh,
+    Monitor,
     #[serde(other)]
     Unknown,
 }
@@ -230,11 +232,22 @@ impl AuthManager {
         Err(AuthError::InvalidCredentials)
     }
 
+    #[allow(dead_code)]
     pub fn authorize_param(
         &self,
         session: &Session,
         param_id: u32,
         mode: EngineMode,
+    ) -> Result<(), AuthError> {
+        self.authorize_param_with_aux_mask(session, param_id, mode, 0xFFFF)
+    }
+
+    pub fn authorize_param_with_aux_mask(
+        &self,
+        session: &Session,
+        param_id: u32,
+        mode: EngineMode,
+        aux_mon_mask: u16,
     ) -> Result<(), AuthError> {
         let dom = param_domain(param_id).ok_or(AuthError::InvalidParam)?;
         let field = param_field(param_id).ok_or(AuthError::InvalidParam)?;
@@ -246,6 +259,96 @@ impl AuthManager {
                 return Err(AuthError::LockedInShowMode);
             }
             return Ok(());
+        }
+
+        // ADR-014 Dual-Engineer blind desk isolation with per-Aux FOH/MON ownership
+        // (aux_mon_mask bit a: 1=MON, 0=FOH; Master retains Supervisor takeover).
+        if session.role == Role::Foh {
+            return match dom {
+                ParamDomain::Channel => match field {
+                    ParamField::MonSplit | ParamField::MonMuteLinked | ParamField::AuxTapPoint => {
+                        Err(AuthError::Unauthorized)
+                    }
+                    _ => Ok(()),
+                },
+                ParamDomain::Aux => {
+                    if strip < 16 && (aux_mon_mask & (1u16 << strip)) == 0 {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Unauthorized)
+                    }
+                }
+                ParamDomain::Send => {
+                    if field == ParamField::SendGain && sub < 16 && (aux_mon_mask & (1u16 << sub)) == 0 {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Unauthorized)
+                    }
+                }
+                ParamDomain::Group
+                | ParamDomain::Matrix
+                | ParamDomain::MainMix
+                | ParamDomain::Master
+                | ParamDomain::MediaA
+                | ParamDomain::MediaB
+                | ParamDomain::Talkback
+                | ParamDomain::Monitor
+                | ParamDomain::Vca
+                | ParamDomain::MuteGrp => {
+                    if mode == EngineMode::Show && field == ParamField::PanLaw {
+                        Err(AuthError::LockedInShowMode)
+                    } else {
+                        Ok(())
+                    }
+                }
+                ParamDomain::Console => {
+                    if field == ParamField::IntercomFohToMon {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Unauthorized)
+                    }
+                }
+                ParamDomain::MonChannel
+                | ParamDomain::MonitorB
+                | ParamDomain::TalkbackB => Err(AuthError::Unauthorized),
+            };
+        }
+
+        if session.role == Role::Monitor {
+            return match dom {
+                ParamDomain::Aux => {
+                    if strip < 16 && (aux_mon_mask & (1u16 << strip)) != 0 {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Unauthorized)
+                    }
+                }
+                ParamDomain::Send => {
+                    if field == ParamField::SendGain && sub < 16 && (aux_mon_mask & (1u16 << sub)) != 0 {
+                        Ok(())
+                    } else {
+                        Err(AuthError::Unauthorized)
+                    }
+                }
+                ParamDomain::MonChannel
+                | ParamDomain::MonitorB
+                | ParamDomain::TalkbackB
+                | ParamDomain::MuteGrp => Ok(()),
+                ParamDomain::Console => match field {
+                    ParamField::IntercomMonToFoh | ParamField::FxAuxSend => Ok(()),
+                    _ => Err(AuthError::Unauthorized),
+                },
+                ParamDomain::Channel
+                | ParamDomain::Group
+                | ParamDomain::Matrix
+                | ParamDomain::MainMix
+                | ParamDomain::Master
+                | ParamDomain::MediaA
+                | ParamDomain::MediaB
+                | ParamDomain::Talkback
+                | ParamDomain::Monitor
+                | ParamDomain::Vca => Err(AuthError::Unauthorized),
+            };
         }
 
         if session.role != Role::Musician {
@@ -372,4 +475,112 @@ mod tests {
         let admin = parsed.users.get("admin").unwrap();
         assert!(admin.extra.contains_key("future_ext"));
     }
+    #[test]
+    fn rbac_dual_engineer_blind_isolation() {
+        let json = r#"{
+            "users": {
+                "admin": { "password": "pw", "role": "master", "token": "t_master" },
+                "foh1": { "password": "pw", "role": "foh", "token": "t_foh" },
+                "mon1": { "password": "pw", "role": "monitor", "token": "t_mon" }
+            },
+            "roles": { "master": [], "foh": [], "monitor": [] }
+        }"#;
+        let mgr = AuthManager::from_json_str(json).unwrap();
+        let master = mgr.authenticate_token("t_master").unwrap();
+        let foh = mgr.authenticate_token("t_foh").unwrap();
+        let mon = mgr.authenticate_token("t_mon").unwrap();
+
+        let ch_fader = make_param_id(ParamDomain::Channel, 0, 0, ParamField::FaderGain);
+        let mon_fader = make_param_id(ParamDomain::MonChannel, 0, 0, ParamField::FaderGain);
+        let aux_fader = make_param_id(ParamDomain::Aux, 0, 0, ParamField::FaderGain);
+        let send_g = make_param_id(ParamDomain::Send, 0, 0, ParamField::SendGain);
+        let master_f = make_param_id(ParamDomain::Master, 0, 0, ParamField::FaderGain);
+        let tb_a = make_param_id(ParamDomain::Talkback, 0, 0, ParamField::Mute);
+        let tb_b = make_param_id(ParamDomain::TalkbackB, 0, 0, ParamField::Mute);
+        let mon_a = make_param_id(ParamDomain::Monitor, 0, 0, ParamField::FaderGain);
+        let mon_b = make_param_id(ParamDomain::MonitorB, 0, 0, ParamField::FaderGain);
+        let mg = make_param_id(ParamDomain::MuteGrp, 0, 0, ParamField::Mute);
+        let ic_f2m = make_param_id(ParamDomain::Console, 0, 0, ParamField::IntercomFohToMon);
+        let ic_m2f = make_param_id(ParamDomain::Console, 0, 0, ParamField::IntercomMonToFoh);
+        let cmode = make_param_id(ParamDomain::Console, 0, 0, ParamField::ConsoleMode);
+
+        // FOH desk allowed vs denied
+        assert!(mgr.authorize_param(&foh, ch_fader, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&foh, master_f, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&foh, tb_a, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&foh, mon_a, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&foh, mg, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&foh, ic_f2m, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&foh, mon_fader, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&foh, aux_fader, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&foh, send_g, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&foh, tb_b, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&foh, mon_b, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&foh, ic_m2f, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&foh, cmode, EngineMode::Config).is_err());
+
+        // MON desk allowed vs denied
+        assert!(mgr.authorize_param(&mon, mon_fader, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, aux_fader, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, send_g, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, tb_b, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, mon_b, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, mg, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, ic_m2f, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&mon, ch_fader, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&mon, master_f, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&mon, tb_a, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&mon, mon_a, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&mon, ic_f2m, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&mon, cmode, EngineMode::Config).is_err());
+
+        // Master Supervisor takeover
+        assert!(mgr.authorize_param(&master, mon_fader, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&master, ch_fader, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&master, cmode, EngineMode::Config).is_ok());
+    }
+
+    #[test]
+    fn rbac_per_aux_foh_mon_ownership() {
+        let json = r#"{
+            "users": {
+                "admin": { "password": "pw", "role": "master", "token": "t_master" },
+                "foh1": { "password": "pw", "role": "foh", "token": "t_foh" },
+                "mon1": { "password": "pw", "role": "monitor", "token": "t_mon" }
+            },
+            "roles": { "master": [], "foh": [], "monitor": [] }
+        }"#;
+        let mgr = AuthManager::from_json_str(json).unwrap();
+        let master = mgr.authenticate_token("t_master").unwrap();
+        let foh = mgr.authenticate_token("t_foh").unwrap();
+        let mon = mgr.authenticate_token("t_mon").unwrap();
+
+        // 0x0FFF: Aux 1..12 (idx 0..11) -> MON, Aux 13..16 (idx 12..15) -> FOH
+        let mask: u16 = 0x0FFF;
+        let aux1_fader = make_param_id(ParamDomain::Aux, 0, 0, ParamField::FaderGain);
+        let aux13_fader = make_param_id(ParamDomain::Aux, 12, 0, ParamField::FaderGain);
+        let send_aux1 = make_param_id(ParamDomain::Send, 0, 0, ParamField::SendGain);
+        let send_aux13 = make_param_id(ParamDomain::Send, 0, 12, ParamField::SendGain);
+        let assign_aux13 = make_param_id(ParamDomain::Console, 12, 0, ParamField::AuxAssignMon);
+
+        // FOH owns Aux 13..16 only
+        assert!(mgr.authorize_param_with_aux_mask(&foh, aux13_fader, EngineMode::Show, mask).is_ok());
+        assert!(mgr.authorize_param_with_aux_mask(&foh, send_aux13, EngineMode::Show, mask).is_ok());
+        assert!(mgr.authorize_param_with_aux_mask(&foh, aux1_fader, EngineMode::Show, mask).is_err());
+        assert!(mgr.authorize_param_with_aux_mask(&foh, send_aux1, EngineMode::Show, mask).is_err());
+        assert!(mgr.authorize_param_with_aux_mask(&foh, assign_aux13, EngineMode::Config, mask).is_err());
+
+        // MON owns Aux 1..12 only
+        assert!(mgr.authorize_param_with_aux_mask(&mon, aux1_fader, EngineMode::Show, mask).is_ok());
+        assert!(mgr.authorize_param_with_aux_mask(&mon, send_aux1, EngineMode::Show, mask).is_ok());
+        assert!(mgr.authorize_param_with_aux_mask(&mon, aux13_fader, EngineMode::Show, mask).is_err());
+        assert!(mgr.authorize_param_with_aux_mask(&mon, send_aux13, EngineMode::Show, mask).is_err());
+        assert!(mgr.authorize_param_with_aux_mask(&mon, assign_aux13, EngineMode::Config, mask).is_err());
+
+        // Master Supervisor accesses all Auxes & ownership mask
+        assert!(mgr.authorize_param_with_aux_mask(&master, aux1_fader, EngineMode::Show, mask).is_ok());
+        assert!(mgr.authorize_param_with_aux_mask(&master, aux13_fader, EngineMode::Show, mask).is_ok());
+        assert!(mgr.authorize_param_with_aux_mask(&master, assign_aux13, EngineMode::Config, mask).is_ok());
+    }
+
 }

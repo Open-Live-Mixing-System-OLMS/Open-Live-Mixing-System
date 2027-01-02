@@ -64,6 +64,19 @@ enum class PanLaw : uint8_t {
     Neg6_0dB = 2,
 };
 
+// ADR-014 strictly two console operational modes (no redundant 3rd mode).
+enum class ConsoleMode : uint8_t {
+    SingleEngineer = 0,
+    DualEngineer   = 1,
+};
+
+// Per-channel Aux send tap point (ADR-014 latency guardrail).
+enum class AuxTapPoint : uint8_t {
+    PostInsert = 0,
+    PreInsert  = 1,
+    MonBranch  = 2,
+};
+
 struct HpfLpfConfig {
     float hpf_freq{80.0f};
     uint8_t hpf_slope{2}; // 1=12 dB/oct, 2=24 dB/oct
@@ -73,6 +86,17 @@ struct HpfLpfConfig {
     bool lpf_enabled{false};
 
     bool operator==(const HpfLpfConfig& o) const noexcept = default;
+};
+
+// Dormant MON shadow strip configuration (feeds Aux 1..16 only, never Main/Master).
+struct MonChannelConfig {
+    float trim_gain{1.0f};
+    float fader_gain{1.0f}; // Used in DualEngineer mode only (pre-Aux trim)
+    StripOrder order{StripOrder::GEC};
+    HpfLpfConfig hpf_lpf{};
+    bool polarity_invert{false};
+    bool mute{false};
+    bool solo_pfl{false};
 };
 
 struct ChannelConfig {
@@ -88,6 +112,12 @@ struct ChannelConfig {
     bool solo_pfl{false};
     bool solo_afl{false};
     bool vsc_playback{false};    // false=LIVE, true=PLAYBACK (Virtual Soundcheck)
+
+    // Dormant ADR-014 FOH/MON Split fields (0% CPU when mon_split_enabled == false)
+    bool mon_split_enabled{false};
+    bool mon_mute_linked{true};  // SingleEngineer safety: channel mute mutes FOH+MON
+    AuxTapPoint aux_tap{AuxTapPoint::PostInsert};
+    MonChannelConfig mon{};
 };
 
 struct BusConfig {
@@ -128,6 +158,16 @@ struct ConsoleScene {
     MonitorConfig monitor{};
     VcaConfig vca[kNumVca]{};
 
+    // Dormant ADR-014 Dual-Engineer rails (inactive by default, 0% CPU)
+    ConsoleMode console_mode{ConsoleMode::SingleEngineer};
+    uint8_t fx_mon_mask{0};        // bit f = FX slot f assigned to MON desk
+    uint16_t aux_mon_mask{0xFFFFu}; // bit a = Aux slot a owned by MON (0=FOH, original 01..16 numbering)
+    BusConfig talkback_b{};        // MON TalkBack (active=false, mute=true by default)
+    MonitorConfig monitor_b{};     // MON Stereo PFL cue bus
+    bool monitor_b_active{false};
+    bool intercom_foh_to_mon{false};
+    bool intercom_mon_to_foh{false};
+
     uint16_t active_mute_groups{0}; // 12-bit mask
     uint32_t ch_stereo_link{0};     // 24-bit mask: bit p links ch (2p, 2p+1)
     uint8_t aux_stereo_link{0};     // 8-bit mask: bit p links aux (2p, 2p+1)
@@ -136,6 +176,7 @@ struct ConsoleScene {
 
     // Pre-resolved effective post-fader gains (computed off-RT during commit)
     float eff_ch_gain[kNumChannels]{};
+    float eff_ch_mon_gain[kNumChannels]{};
     float eff_aux_gain[kNumAux]{};
     float eff_grp_gain[kNumGroups]{};
     float eff_mtx_gain[kNumMatrix]{};
@@ -144,7 +185,9 @@ struct ConsoleScene {
     float eff_media_a_gain{1.0f};
     float eff_media_b_gain{1.0f};
     float eff_talkback_gain{0.0f};
+    float eff_talkback_b_gain{0.0f};
     float eff_monitor_gain{1.0f};
+    float eff_monitor_b_gain{0.0f};
 
     // Full sparse matrix target gain table
     float matrix_gains[kMaxMatrixSends]{};

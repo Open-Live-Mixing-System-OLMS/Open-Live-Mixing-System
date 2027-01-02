@@ -118,7 +118,12 @@ function createAuthManager(fs, authFilePath) {
         session.locked = false;
         session.autoLocal = false;
         session.username = username;
-        session.role = uobj.role === "master" ? "master" : "musician";
+        const rawRole = String(uobj.role || "");
+        if (rawRole === "master" || rawRole === "foh" || rawRole === "monitor" || rawRole === "musician") {
+            session.role = rawRole;
+        } else {
+            session.role = "musician";
+        }
         session.token = String(uobj.token || "");
         if (session.role === "musician") {
             session.aux_sends = normalizeIntArray(uobj.aux_sends, 1, 16);
@@ -283,6 +288,11 @@ function createAuthManager(fs, authFilePath) {
                 return recordReject(s.username, address, "blocked in SHOW MODE");
             }
             return { allowed: true, session: s };
+        }
+
+        // ADR-014 Dual-Engineer roles: preserve role identity without elevating to master in OLMS-Core DIY UI.
+        if (s.role === "foh" || s.role === "monitor") {
+            return recordReject(s.username, address, `role '${s.role}' requires X-OLMS dual-desk UI / control-hub`);
         }
 
         // Musician role: STRICT allowlist (blocks ALL raw Ardour OSC & non-assigned controls)

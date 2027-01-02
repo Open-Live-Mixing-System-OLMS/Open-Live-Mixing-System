@@ -48,10 +48,13 @@ public:
     void process(const float* in, float* out, uint32_t nframes) noexcept;
 
     // Full pre-fader + post-fader mono processing (strictly zero-alloc RT path).
+    // Optional out_pre_insert captures a strictly 0-latency tap before the earliest
+    // non-zero-latency insert slot (zero cost when nullptr).
     void process_pre_post(const float* in,
                           float* out_pre,
                           float* out_post,
-                          uint32_t nframes) noexcept;
+                          uint32_t nframes,
+                          float* out_pre_insert = nullptr) noexcept;
 
     // Stereo-linked pair processing: L/R share max(|L|, |R|) sidechain detector
     // for both Gate and Compressor while keeping independent EQ/HPF/LPF and fader ramps.
@@ -63,7 +66,9 @@ public:
                                       float* pre_r,
                                       float* post_l,
                                       float* post_r,
-                                      uint32_t nframes) noexcept;
+                                      uint32_t nframes,
+                                      float* pre_ins_l = nullptr,
+                                      float* pre_ins_r = nullptr) noexcept;
 
     static constexpr size_t latency_samples() noexcept { return 0; }
 
@@ -83,9 +88,19 @@ public:
     control::StripOrder active_order() const noexcept { return active_order_; }
     control::StripOrder target_order() const noexcept { return target_order_; }
 
-    // Zero-cost coded insert slots (0..5 = INS-CH-01..06).
+    // Zero-cost coded insert slots (0..5 = INS-CH-01..06 or INS-MON-CH-01..06).
     MonoInsertSlot& insert_slot(uint32_t idx) noexcept { return ins_ch_[idx]; }
     const MonoInsertSlot& insert_slot(uint32_t idx) const noexcept { return ins_ch_[idx]; }
+    uint32_t total_insert_latency() const noexcept {
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < kNumInserts; ++i) {
+            if (ins_ch_[i].is_active()) total += ins_ch_[i].latency_samples;
+        }
+        return total;
+    }
+
+    // Wait-free, zero-alloc DSP clone for ADR-014 Clone FOH -> MON.
+    void clone_dsp_from(const ChannelStrip& src, uint32_t smooth_samples = 0) noexcept;
 
     // RT-safe smoothed target updates (click-free linear ramps).
     void set_gain(float linear_gain, uint32_t ramp_samples = kDefaultRampSamples) noexcept;
@@ -183,6 +198,27 @@ private:
     TptSvfHpfLpf hpf_lpf_{};
     TptSvfEq8 eq_{};
     lsp::dspu::Compressor comp_;
+
+    struct GateParams {
+        float open_db{-42.0f};
+        float close_db{-48.0f};
+        float reduction_db{-24.0f};
+        float attack_ms{1.5f};
+        float hold_ms{25.0f};
+        float release_ms{120.0f};
+    };
+    struct CompParams {
+        float thresh_db{-18.0f};
+        float knee_db{6.0f};
+        float ratio{3.0f};
+        float attack_ms{5.0f};
+        float release_ms{80.0f};
+        float hold_ms{0.0f};
+    };
+
+    EqBandParams eq_params_[kEqBands]{};
+    GateParams gate_params_{};
+    CompParams comp_params_{};
 
     MonoInsertSlot ins_ch_[kNumInserts]{};
     control::HpfLpfConfig cur_hpf_lpf_{};

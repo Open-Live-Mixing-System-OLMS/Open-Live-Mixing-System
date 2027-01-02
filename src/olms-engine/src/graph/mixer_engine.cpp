@@ -32,6 +32,7 @@ MixerEngine::~MixerEngine() {
     stop_workers();
     if (initialized_) {
         for (auto& s : strips_) s.destroy();
+        for (auto& s : mon_strips_) s.destroy();
         for (auto& b : aux_strips_) b.destroy();
         for (auto& b : grp_strips_) b.destroy();
         for (auto& b : mtx_strips_) b.destroy();
@@ -40,7 +41,9 @@ MixerEngine::~MixerEngine() {
         media_a_strip_.destroy();
         media_b_strip_.destroy();
         talkback_strip_.destroy();
+        talkback_b_strip_.destroy();
         monitor_strip_.destroy();
+        monitor_b_strip_.destroy();
         initialized_ = false;
     }
 }
@@ -62,13 +65,28 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     std::memset(vsc_buf_, 0, sizeof(vsc_buf_));
     std::memset(ch_mix_in_, 0, sizeof(ch_mix_in_));
     std::memset(ch_pre_, 0, sizeof(ch_pre_));
+    std::memset(ch_pre_ins_, 0, sizeof(ch_pre_ins_));
     std::memset(ch_post_, 0, sizeof(ch_post_));
     std::memset(ch_post_pdc_, 0, sizeof(ch_post_pdc_));
+    std::memset(ch_mon_pre_, 0, sizeof(ch_mon_pre_));
+    std::memset(ch_mon_post_, 0, sizeof(ch_mon_post_));
+    std::memset(ch_aux_blend_, 0, sizeof(ch_aux_blend_));
     std::memset(media_a_post_, 0, sizeof(media_a_post_));
     std::memset(media_a_pdc_, 0, sizeof(media_a_pdc_));
     std::memset(media_b_post_, 0, sizeof(media_b_post_));
     std::memset(media_b_pdc_, 0, sizeof(media_b_pdc_));
     std::memset(talkback_post_, 0, sizeof(talkback_post_));
+    std::memset(talkback_b_post_, 0, sizeof(talkback_b_post_));
+    std::memset(mon_b_in_, 0, sizeof(mon_b_in_));
+    std::memset(mon_b_post_, 0, sizeof(mon_b_post_));
+    std::memset(split_xfade_cur_, 0, sizeof(split_xfade_cur_));
+    std::memset(split_xfade_tgt_, 0, sizeof(split_xfade_tgt_));
+    std::memset(split_xfade_step_, 0, sizeof(split_xfade_step_));
+    std::memset(split_xfade_rem_, 0, sizeof(split_xfade_rem_));
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        aux_tap_rt_[c] = control::AuxTapPoint::PostInsert;
+        prev_mon_cfg_[c] = control::MonChannelConfig{};
+    }
     std::memset(aux_in_, 0, sizeof(aux_in_));
     std::memset(aux_post_, 0, sizeof(aux_post_));
     std::memset(grp_in_, 0, sizeof(grp_in_));
@@ -108,6 +126,7 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     matrix_src_ptrs_[kSrcMediaBL] = media_b_post_[0];
     matrix_src_ptrs_[kSrcMediaBR] = media_b_post_[1];
     matrix_src_ptrs_[kSrcTalkback] = talkback_post_;
+    matrix_src_ptrs_[kSrcTalkbackB] = talkback_b_post_;
     for (uint32_t i = 0; i < kNumGroups * 2; ++i) {
         matrix_src_ptrs_[kSrcGroupBase + i] = grp_post_[i];
     }
@@ -117,10 +136,16 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     matrix_src_ptrs_[kSrcMainL] = main_post_[0];
     matrix_src_ptrs_[kSrcMainR] = main_post_[1];
 
-    // Copy to main stage pointer table (retargeted only when Stage PDC is active)
+    // Copy to Aux, FX-MON, and Main stage pointer tables.
+    // Structural guarantee: ch_mon_* ONLY ever appears in matrix_src_ptrs_aux_ / matrix_src_ptrs_fx_mon_.
     for (uint32_t i = 0; i < kNumSrc; ++i) {
+        matrix_src_ptrs_aux_[i] = matrix_src_ptrs_[i];
+        matrix_src_ptrs_foh_aux_[i] = matrix_src_ptrs_[i];
+        matrix_src_ptrs_fx_mon_[i] = matrix_src_ptrs_[i];
         matrix_src_ptrs_main_[i] = matrix_src_ptrs_[i];
     }
+    // FOH-owned Auxes never receive TalkBack B or MON branch splits.
+    matrix_src_ptrs_foh_aux_[kSrcTalkbackB] = silence_buf_;
 
     // Wire sparse matrix destination pointers
     for (uint32_t i = 0; i < kNumAux; ++i) {
@@ -141,6 +166,7 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     const double sr = static_cast<double>(cfg_.sample_rate);
     for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
         if (!strips_[ch].init(sr)) return false;
+        if (!mon_strips_[ch].init(sr)) return false;
     }
     for (uint32_t i = 0; i < kNumAux; ++i) {
         if (!aux_strips_[i].init(sr, false, false, cfg_.buses_active_default)) return false;
@@ -159,7 +185,11 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     if (!media_b_strip_.init(sr, true, true, true)) return false;
     if (!talkback_strip_.init(sr, false, false, true)) return false;
     talkback_strip_.set_effective_gain(0.0f, 0); // muted by default for stage safety
+    if (!talkback_b_strip_.init(sr, false, false, false)) return false;
+    talkback_b_strip_.set_effective_gain(0.0f, 0);
     if (!monitor_strip_.init(sr, true, false, true)) return false;
+    if (!monitor_b_strip_.init(sr, true, false, false)) return false;
+    monitor_b_strip_.set_effective_gain(0.0f, 0);
 
     auto routing = matrix::SparseMatrix::build_canonical_48x48_routing(&logical_sends_);
     matrix_.init(matrix::layout::kNumDst, routing, true);
@@ -197,6 +227,17 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     graceful_mute_req_.store(false, std::memory_order_relaxed);
     output_silenced_.store(start_muted, std::memory_order_relaxed);
 
+    mon_split_mask_rt_ = 0;
+    mon_active_mask_rt_ = 0;
+    pending_mon_clone_mask_.store(0, std::memory_order_relaxed);
+    console_mode_rt_ = control::ConsoleMode::SingleEngineer;
+    fx_mon_mask_rt_ = 0;
+    aux_mon_mask_rt_ = 0xFFFFu;
+    monitor_b_active_rt_ = false;
+    talkback_b_active_rt_ = false;
+    intercom_foh_to_mon_rt_ = false;
+    intercom_mon_to_foh_rt_ = false;
+
     stage_main_pdc_active_ = false;
     stage_mtx_pdc_active_ = false;
     main_stage_max_lat_ = 0;
@@ -208,9 +249,119 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     return true;
 }
 
+bool MixerEngine::channel_has_active_aux_send(uint32_t ch) const noexcept {
+    if (ch >= kNumChannels) return false;
+    const auto& sc = scene_staging_.staging();
+    for (uint32_t a = 0; a < kNumAux; ++a) {
+        if ((sc.aux_mon_mask & (1u << a)) == 0u) continue;
+        const uint32_t m_idx = matrix_.find_send_index(
+            matrix::layout::kSrcChPostBase + ch,
+            matrix::layout::kDstAuxBase + a);
+        if (m_idx != matrix::SparseMatrix::kInvalidIndex &&
+            m_idx < control::kMaxMatrixSends &&
+            sc.matrix_gains[m_idx] > 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MixerEngine::is_channel_aux_unprotected(uint32_t ch) const noexcept {
+    if (ch >= kNumChannels) return false;
+    const auto& cc = scene_staging_.staging().ch[ch];
+    if (cc.mon_split_enabled || cc.aux_tap == control::AuxTapPoint::PreInsert) {
+        return false;
+    }
+    return channel_has_active_aux_send(ch);
+}
+
+void MixerEngine::clone_foh_to_mon(uint32_t ch) noexcept {
+    if (ch >= kNumChannels) return;
+    auto& sc = scene_staging_.staging();
+    sc.ch[ch].mon.trim_gain = sc.ch[ch].trim_gain;
+    sc.ch[ch].mon.polarity_invert = sc.ch[ch].polarity_invert;
+    sc.ch[ch].mon.order = sc.ch[ch].order;
+    sc.ch[ch].mon.hpf_lpf = sc.ch[ch].hpf_lpf;
+    pending_mon_clone_mask_.fetch_or(1ULL << ch, std::memory_order_release);
+}
+
+void MixerEngine::clone_all_foh_to_mon() noexcept {
+    auto& sc = scene_staging_.staging();
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        sc.ch[c].mon.trim_gain = sc.ch[c].trim_gain;
+        sc.ch[c].mon.polarity_invert = sc.ch[c].polarity_invert;
+        sc.ch[c].mon.order = sc.ch[c].order;
+        sc.ch[c].mon.hpf_lpf = sc.ch[c].hpf_lpf;
+    }
+    pending_mon_clone_mask_.fetch_or((1ULL << kNumChannels) - 1ULL, std::memory_order_release);
+}
+
+uint32_t MixerEngine::get_insert_latency_samples(dsp::InsertPointId id, uint32_t index) const noexcept {
+    if (!initialized_) return 0;
+    if (dsp::insert_point_is_foh_channel(id) && index < kNumChannels) {
+        const uint32_t s = static_cast<uint16_t>(id) - static_cast<uint16_t>(dsp::InsertPointId::CH_01);
+        return strips_[index].insert_slot(s).latency_samples;
+    }
+    if (dsp::insert_point_is_mon_channel(id) && index < kNumChannels) {
+        const uint32_t s = static_cast<uint16_t>(id) - static_cast<uint16_t>(dsp::InsertPointId::MON_CH_01);
+        return mon_strips_[index].insert_slot(s).latency_samples;
+    }
+    switch (id) {
+        case dsp::InsertPointId::AUX_01: return (index < kNumAux) ? aux_strips_[index].pre_insert_mono().latency_samples : 0;
+        case dsp::InsertPointId::AUX_02: return (index < kNumAux) ? aux_strips_[index].post_insert_mono().latency_samples : 0;
+        case dsp::InsertPointId::GRP_01: return (index < kNumGroups) ? grp_strips_[index].pre_insert_stereo().latency_samples : 0;
+        case dsp::InsertPointId::GRP_02: return (index < kNumGroups) ? grp_strips_[index].post_insert_stereo().latency_samples : 0;
+        case dsp::InsertPointId::FX_01:  return (index < kNumFx) ? fx_pre_insert_[index].latency_samples : 0;
+        case dsp::InsertPointId::FX_02:  return (index < kNumFx) ? fx_post_insert_[index].latency_samples : 0;
+        case dsp::InsertPointId::MTX_01: return (index < kNumMatrix) ? mtx_strips_[index].pre_insert_stereo().latency_samples : 0;
+        case dsp::InsertPointId::MTX_02: return (index < kNumMatrix) ? mtx_strips_[index].post_insert_stereo().latency_samples : 0;
+        case dsp::InsertPointId::MAIN_01: return main_strip_.pre_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MAIN_02: return main_strip_.post_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MST_01:  return master_strip_.pre_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MST_02:  return master_strip_.post_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MED_01:  return (index == 0) ? media_a_strip_.pre_insert_stereo().latency_samples : (index == 1 ? media_b_strip_.pre_insert_stereo().latency_samples : 0);
+        case dsp::InsertPointId::MED_02:  return (index == 0) ? media_a_strip_.post_insert_stereo().latency_samples : (index == 1 ? media_b_strip_.post_insert_stereo().latency_samples : 0);
+        case dsp::InsertPointId::TB_01:   return talkback_strip_.pre_insert_mono().latency_samples;
+        case dsp::InsertPointId::TB_B_01: return talkback_b_strip_.pre_insert_mono().latency_samples;
+        case dsp::InsertPointId::MON_01:  return monitor_strip_.pre_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MON_02:  return monitor_strip_.post_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MON_B_01: return monitor_b_strip_.pre_insert_stereo().latency_samples;
+        case dsp::InsertPointId::MON_B_02: return monitor_b_strip_.post_insert_stereo().latency_samples;
+        default: return 0;
+    }
+}
+
+void MixerEngine::update_fx_mon_main_mask() noexcept {
+    using namespace matrix::layout;
+    for (uint32_t f = 0; f < kNumFx; ++f) {
+        const bool is_mon = (fx_mon_mask_rt_ & (1u << f)) != 0u;
+        matrix_src_ptrs_main_[kSrcFxBase + f * 2]     = is_mon ? silence_buf_ : fx_out_[f * 2];
+        matrix_src_ptrs_main_[kSrcFxBase + f * 2 + 1] = is_mon ? silence_buf_ : fx_out_[f * 2 + 1];
+    }
+}
+
 control::ErrorCode MixerEngine::check_latency_policy(dsp::InsertPointId id,
+                                                     uint32_t index,
                                                      uint32_t latency_samples) const noexcept {
     if (latency_samples == 0) {
+        return control::ErrorCode::Ok;
+    }
+    // ADR-014 DSP Farm latency guardrail: FOH channel inserts may report non-zero latency
+    // ONLY in CONFIG MODE when musician IEMs are protected (Split FOH/MON, Aux PreInsert,
+    // or zero active Aux sends). MON branch & TB_B / MON_B remain strictly 0-latency forever.
+    if (dsp::insert_point_is_foh_channel(id)) {
+        if (index >= kNumChannels) {
+            return control::ErrorCode::InvalidArgument;
+        }
+        if (mode_.load(std::memory_order_acquire) != control::EngineMode::CONFIG) {
+            return control::ErrorCode::LockedInShowMode;
+        }
+        if (latency_samples >= kMaxPdcDelaySamples) {
+            return control::ErrorCode::InvalidArgument;
+        }
+        if (is_channel_aux_unprotected(index)) {
+            return control::ErrorCode::LatencyNotAllowed;
+        }
         return control::ErrorCode::Ok;
     }
     if (!dsp::insert_point_allows_nonzero_latency(id)) {
@@ -228,8 +379,13 @@ control::ErrorCode MixerEngine::check_latency_policy(dsp::InsertPointId id,
 void MixerEngine::recompute_stage_pdc() noexcept {
     using namespace matrix::layout;
 
-    // 1. Main Mix / Parallel Group / Media stage PDC
+    // 1. Main Mix / Parallel Channel / Group / Media stage PDC
     uint32_t max_main = 0;
+    uint32_t ch_lat[kNumChannels]{};
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        ch_lat[c] = strips_[c].total_insert_latency();
+        if (ch_lat[c] > max_main) max_main = ch_lat[c];
+    }
     uint32_t grp_lat[kNumGroups]{};
     for (uint32_t g = 0; g < kNumGroups; ++g) {
         grp_lat[g] = grp_strips_[g].pre_insert_stereo().latency_samples +
@@ -265,7 +421,7 @@ void MixerEngine::recompute_stage_pdc() noexcept {
         matrix_src_ptrs_main_[kSrcMediaBR] = media_b_post_[1];
     } else {
         for (uint32_t c = 0; c < kNumChannels; ++c) {
-            pdc_ch_[c].set_delay(max_main);
+            pdc_ch_[c].set_delay(max_main - ch_lat[c]);
             matrix_src_ptrs_main_[kSrcChPostBase + c] = ch_post_pdc_[c];
         }
         for (uint32_t g = 0; g < kNumGroups; ++g) {
@@ -310,7 +466,7 @@ control::ErrorCode MixerEngine::attach_mono_insert(dsp::InsertPointId id,
                                                    void* ctx,
                                                    uint32_t latency_samples) noexcept {
     if (!initialized_) return control::ErrorCode::NotInitialized;
-    const auto pol = check_latency_policy(id, latency_samples);
+    const auto pol = check_latency_policy(id, index, latency_samples);
     if (pol != control::ErrorCode::Ok) return pol;
 
     dsp::MonoInsertSlot* slot = nullptr;
@@ -326,6 +482,17 @@ control::ErrorCode MixerEngine::attach_mono_insert(dsp::InsertPointId id,
             slot = &strips_[index].insert_slot(ch_slot);
             break;
         }
+        case dsp::InsertPointId::MON_CH_01:
+        case dsp::InsertPointId::MON_CH_02:
+        case dsp::InsertPointId::MON_CH_03:
+        case dsp::InsertPointId::MON_CH_04:
+        case dsp::InsertPointId::MON_CH_05:
+        case dsp::InsertPointId::MON_CH_06: {
+            if (index >= kNumChannels) return control::ErrorCode::InvalidArgument;
+            const uint32_t ch_slot = static_cast<uint16_t>(id) - static_cast<uint16_t>(dsp::InsertPointId::MON_CH_01);
+            slot = &mon_strips_[index].insert_slot(ch_slot);
+            break;
+        }
         case dsp::InsertPointId::AUX_01:
             if (index >= kNumAux) return control::ErrorCode::InvalidArgument;
             slot = &aux_strips_[index].pre_insert_mono();
@@ -337,6 +504,10 @@ control::ErrorCode MixerEngine::attach_mono_insert(dsp::InsertPointId id,
         case dsp::InsertPointId::TB_01:
             if (index != 0) return control::ErrorCode::InvalidArgument;
             slot = &talkback_strip_.pre_insert_mono();
+            break;
+        case dsp::InsertPointId::TB_B_01:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &talkback_b_strip_.pre_insert_mono();
             break;
         default:
             return control::ErrorCode::InvalidArgument;
@@ -356,7 +527,7 @@ control::ErrorCode MixerEngine::attach_stereo_insert(dsp::InsertPointId id,
                                                      void* ctx,
                                                      uint32_t latency_samples) noexcept {
     if (!initialized_) return control::ErrorCode::NotInitialized;
-    const auto pol = check_latency_policy(id, latency_samples);
+    const auto pol = check_latency_policy(id, index, latency_samples);
     if (pol != control::ErrorCode::Ok) return pol;
 
     dsp::StereoInsertSlot* slot = nullptr;
@@ -419,6 +590,14 @@ control::ErrorCode MixerEngine::attach_stereo_insert(dsp::InsertPointId id,
             if (index != 0) return control::ErrorCode::InvalidArgument;
             slot = &monitor_strip_.post_insert_stereo();
             break;
+        case dsp::InsertPointId::MON_B_01:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &monitor_b_strip_.pre_insert_stereo();
+            break;
+        case dsp::InsertPointId::MON_B_02:
+            if (index != 0) return control::ErrorCode::InvalidArgument;
+            slot = &monitor_b_strip_.post_insert_stereo();
+            break;
         default:
             return control::ErrorCode::InvalidArgument;
     }
@@ -465,6 +644,13 @@ control::ErrorCode MixerEngine::detach_insert(dsp::InsertPointId id, uint32_t in
         case dsp::InsertPointId::AUX_01:
         case dsp::InsertPointId::AUX_02:
         case dsp::InsertPointId::TB_01:
+        case dsp::InsertPointId::MON_CH_01:
+        case dsp::InsertPointId::MON_CH_02:
+        case dsp::InsertPointId::MON_CH_03:
+        case dsp::InsertPointId::MON_CH_04:
+        case dsp::InsertPointId::MON_CH_05:
+        case dsp::InsertPointId::MON_CH_06:
+        case dsp::InsertPointId::TB_B_01:
             return attach_mono_insert(id, index, nullptr, nullptr, 0);
         case dsp::InsertPointId::SUM_01:
             return attach_sum_enc(index, nullptr, nullptr, 0);
@@ -572,6 +758,16 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
     ch_stereo_link_rt_ = sc.ch_stereo_link;
     aux_stereo_link_rt_ = sc.aux_stereo_link;
     active_scene_gen_ = sc.generation;
+    console_mode_rt_ = sc.console_mode;
+    fx_mon_mask_rt_ = sc.fx_mon_mask;
+    aux_mon_mask_rt_ = sc.aux_mon_mask;
+    update_fx_mon_main_mask();
+    monitor_b_active_rt_ = sc.monitor_b_active;
+    talkback_b_active_rt_ = sc.talkback_b.active;
+    intercom_foh_to_mon_rt_ = sc.intercom_foh_to_mon;
+    intercom_mon_to_foh_rt_ = sc.intercom_mon_to_foh;
+
+    const uint64_t clone_req = pending_mon_clone_mask_.exchange(0, std::memory_order_acq_rel);
 
     for (uint32_t c = 0; c < kNumChannels; ++c) {
         const auto& cc = sc.ch[c];
@@ -579,6 +775,56 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
             cc.trim_gain, cc.polarity_invert, sc.eff_ch_gain[c],
             cc.pan, cc.solo_pfl, cc.solo_afl,
             cc.order, cc.hpf_lpf, sc.global_pan_law, ramp);
+
+        const uint64_t bit = 1ULL << c;
+        const bool was_split = (mon_split_mask_rt_ & bit) != 0ULL;
+        const bool now_split = cc.mon_split_enabled;
+        aux_tap_rt_[c] = cc.aux_tap;
+
+        if (now_split && !was_split) {
+            // Atomic zero-click Clone FOH -> MON with 5-10 ms crossfade
+            mon_strips_[c].clone_dsp_from(strips_[c], 0);
+            mon_strips_[c].set_gain(sc.eff_ch_mon_gain[c], 0);
+            mon_strips_[c].set_mute(sc.eff_ch_mon_gain[c] == 0.0f, 0);
+            mon_strips_[c].set_solo(cc.mon.solo_pfl, false);
+            prev_mon_cfg_[c] = cc.mon;
+            mon_split_mask_rt_ |= bit;
+            mon_active_mask_rt_ |= bit;
+            split_xfade_tgt_[c] = 1.0f;
+            split_xfade_step_[c] = (1.0f - split_xfade_cur_[c]) / static_cast<float>(ramp);
+            split_xfade_rem_[c] = ramp;
+        } else if (!now_split && was_split) {
+            mon_split_mask_rt_ &= ~bit;
+            split_xfade_tgt_[c] = 0.0f;
+            split_xfade_step_[c] = -split_xfade_cur_[c] / static_cast<float>(ramp);
+            split_xfade_rem_[c] = ramp;
+        } else if (now_split) {
+            const bool explicit_clone = (clone_req & bit) != 0ULL;
+            if (explicit_clone) {
+                mon_strips_[c].clone_dsp_from(strips_[c], ramp);
+                prev_mon_cfg_[c] = cc.mon;
+            }
+            const bool dsp_changed =
+                (cc.mon.trim_gain != prev_mon_cfg_[c].trim_gain) ||
+                (cc.mon.polarity_invert != prev_mon_cfg_[c].polarity_invert) ||
+                (cc.mon.order != prev_mon_cfg_[c].order) ||
+                !(cc.mon.hpf_lpf == prev_mon_cfg_[c].hpf_lpf);
+            if (!explicit_clone && dsp_changed) {
+                mon_strips_[c].apply_targets(
+                    cc.mon.trim_gain, cc.mon.polarity_invert, sc.eff_ch_mon_gain[c],
+                    0.0f, cc.mon.solo_pfl, false,
+                    cc.mon.order, cc.mon.hpf_lpf, sc.global_pan_law, ramp);
+                prev_mon_cfg_[c] = cc.mon;
+            } else {
+                // Keep cloned EQ/HPF/trim/polarity/order untouched; update MON gain & solo.
+                mon_strips_[c].set_gain(sc.eff_ch_mon_gain[c], ramp);
+                mon_strips_[c].set_mute(sc.eff_ch_mon_gain[c] == 0.0f, ramp);
+                mon_strips_[c].set_solo(cc.mon.solo_pfl, false);
+            }
+        } else if ((clone_req & bit) != 0ULL) {
+            mon_strips_[c].clone_dsp_from(strips_[c], 0);
+            prev_mon_cfg_[c] = cc.mon;
+        }
 
         const float vsc_t = cc.vsc_playback ? 1.0f : 0.0f;
         if (vsc_t != vsc_tgt_[c]) {
@@ -627,8 +873,15 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
     talkback_strip_.apply_targets(
         sc.talkback.trim_gain, sc.eff_talkback_gain, 0.0f,
         false, false, false, ramp);
+    talkback_b_strip_.set_active(sc.talkback_b.active);
+    talkback_b_strip_.apply_targets(
+        sc.talkback_b.trim_gain, sc.eff_talkback_b_gain, 0.0f,
+        false, false, false, ramp);
     monitor_strip_.apply_targets(
         1.0f, sc.eff_monitor_gain, 0.0f, false, false, false, ramp);
+    monitor_b_strip_.set_active(sc.monitor_b_active);
+    monitor_b_strip_.apply_targets(
+        1.0f, sc.eff_monitor_b_gain, 0.0f, false, false, false, ramp);
 
     if (sc.apply_matrix && sc.matrix_send_count > 0) {
         matrix_.apply_target_gains(sc.matrix_gains, sc.matrix_send_count, ramp);
@@ -667,9 +920,42 @@ void MixerEngine::mix_vsc_input(uint32_t ch, const float* live, float* dst, uint
     if (rem == 0) vsc_step_[ch] = 0.0f;
 }
 
+void MixerEngine::run_split_xfade_channel(uint32_t ch, const float* foh_aux_src, uint32_t nframes) noexcept {
+    using namespace matrix::layout;
+    float m = split_xfade_cur_[ch];
+    const float step = split_xfade_step_[ch];
+    uint32_t rem = split_xfade_rem_[ch];
+    const float* mon_src = ch_mon_post_[ch];
+    float* dst = ch_aux_blend_[ch];
+    for (uint32_t i = 0; i < nframes; ++i) {
+        if (rem > 0) {
+            m += step;
+            --rem;
+            if (rem == 0) m = split_xfade_tgt_[ch];
+        }
+        dst[i] = (1.0f - m) * foh_aux_src[i] + m * mon_src[i];
+    }
+    split_xfade_cur_[ch] = m;
+    split_xfade_rem_[ch] = rem;
+    if (rem == 0) {
+        split_xfade_step_[ch] = 0.0f;
+        if (m <= 0.0f) {
+            // Split fully faded out -> park MON shadow strip back to 0% CPU.
+            mon_active_mask_rt_ &= ~(1ULL << ch);
+            matrix_src_ptrs_aux_[kSrcChPostBase + ch] = foh_aux_src;
+            matrix_src_ptrs_fx_mon_[kSrcChPostBase + ch] = foh_aux_src;
+            return;
+        }
+    }
+    matrix_src_ptrs_aux_[kSrcChPostBase + ch] = dst;
+    matrix_src_ptrs_fx_mon_[kSrcChPostBase + ch] = dst;
+}
+
 void MixerEngine::run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint32_t nframes) noexcept {
+    using namespace matrix::layout;
     const bool has_vsc = vsc_player_.is_playing();
     const uint32_t link_mask = ch_stereo_link_rt_;
+    const uint64_t mon_active = mon_active_mask_rt_;
 
     for (uint32_t p = pair_begin; p < pair_end; ++p) {
         const uint32_t l = p * 2;
@@ -688,13 +974,67 @@ void MixerEngine::run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint3
             in_r = ch_mix_in_[r];
         }
 
+        const bool pre_ins_l = (aux_tap_rt_[l] == control::AuxTapPoint::PreInsert);
+        const bool pre_ins_r = (aux_tap_rt_[r] == control::AuxTapPoint::PreInsert);
+        float* tap_l = __builtin_expect(pre_ins_l, 0) ? ch_pre_ins_[l] : nullptr;
+        float* tap_r = __builtin_expect(pre_ins_r, 0) ? ch_pre_ins_[r] : nullptr;
+
         if ((link_mask & (1u << p)) != 0) {
             dsp::ChannelStrip::process_stereo_linked(
                 strips_[l], strips_[r], in_l, in_r,
-                ch_pre_[l], ch_pre_[r], ch_post_[l], ch_post_[r], nframes);
+                ch_pre_[l], ch_pre_[r], ch_post_[l], ch_post_[r], nframes,
+                tap_l, tap_r);
         } else {
-            strips_[l].process_pre_post(in_l, ch_pre_[l], ch_post_[l], nframes);
-            strips_[r].process_pre_post(in_r, ch_pre_[r], ch_post_[r], nframes);
+            strips_[l].process_pre_post(in_l, ch_pre_[l], ch_post_[l], nframes, tap_l);
+            strips_[r].process_pre_post(in_r, ch_pre_[r], ch_post_[r], nframes, tap_r);
+        }
+
+        // Default zero-cost Aux/FX-MON pointers (FOH branch or PreInsert tap)
+        const float* foh_aux_l = pre_ins_l ? ch_pre_ins_[l] : ch_post_[l];
+        const float* foh_aux_r = pre_ins_r ? ch_pre_ins_[r] : ch_post_[r];
+
+        const bool mon_l = __builtin_expect((mon_active & (1ULL << l)) != 0ULL, 0);
+        const bool mon_r = __builtin_expect((mon_active & (1ULL << r)) != 0ULL, 0);
+
+        if (__builtin_expect(!mon_l && !mon_r, 1)) {
+            matrix_src_ptrs_aux_[kSrcChPostBase + l] = foh_aux_l;
+            matrix_src_ptrs_aux_[kSrcChPostBase + r] = foh_aux_r;
+            matrix_src_ptrs_fx_mon_[kSrcChPostBase + l] = foh_aux_l;
+            matrix_src_ptrs_fx_mon_[kSrcChPostBase + r] = foh_aux_r;
+            continue;
+        }
+
+        if (mon_l && mon_r && (link_mask & (1u << p)) != 0) {
+            dsp::ChannelStrip::process_stereo_linked(
+                mon_strips_[l], mon_strips_[r], in_l, in_r,
+                ch_mon_pre_[l], ch_mon_pre_[r], ch_mon_post_[l], ch_mon_post_[r], nframes);
+        } else {
+            if (mon_l) mon_strips_[l].process_pre_post(in_l, ch_mon_pre_[l], ch_mon_post_[l], nframes);
+            if (mon_r) mon_strips_[r].process_pre_post(in_r, ch_mon_pre_[r], ch_mon_post_[r], nframes);
+        }
+
+        if (mon_l) {
+            if (split_xfade_rem_[l] > 0) {
+                run_split_xfade_channel(l, foh_aux_l, nframes);
+            } else {
+                matrix_src_ptrs_aux_[kSrcChPostBase + l] = ch_mon_post_[l];
+                matrix_src_ptrs_fx_mon_[kSrcChPostBase + l] = ch_mon_post_[l];
+            }
+        } else {
+            matrix_src_ptrs_aux_[kSrcChPostBase + l] = foh_aux_l;
+            matrix_src_ptrs_fx_mon_[kSrcChPostBase + l] = foh_aux_l;
+        }
+
+        if (mon_r) {
+            if (split_xfade_rem_[r] > 0) {
+                run_split_xfade_channel(r, foh_aux_r, nframes);
+            } else {
+                matrix_src_ptrs_aux_[kSrcChPostBase + r] = ch_mon_post_[r];
+                matrix_src_ptrs_fx_mon_[kSrcChPostBase + r] = ch_mon_post_[r];
+            }
+        } else {
+            matrix_src_ptrs_aux_[kSrcChPostBase + r] = foh_aux_r;
+            matrix_src_ptrs_fx_mon_[kSrcChPostBase + r] = foh_aux_r;
         }
     }
 }
@@ -710,6 +1050,11 @@ void MixerEngine::run_system_inputs(uint32_t nframes) noexcept {
 
     const float* tb = (cur_bufs_ && cur_bufs_->talkback_in) ? cur_bufs_->talkback_in : silence_buf_;
     talkback_strip_.process_mono(tb, talkback_post_, nframes);
+
+    if (__builtin_expect(talkback_b_active_rt_, 0)) {
+        const float* tbb = (cur_bufs_ && cur_bufs_->talkback_b_in) ? cur_bufs_->talkback_b_in : silence_buf_;
+        talkback_b_strip_.process_mono(tbb, talkback_b_post_, nframes);
+    }
 }
 
 void MixerEngine::run_fx_range(uint32_t begin, uint32_t end, uint32_t nframes) noexcept {
@@ -759,8 +1104,18 @@ void MixerEngine::worker_stage2(void* ctx, uint32_t nframes) noexcept {
         self->grp_strips_[g].process_stereo(self->grp_in_[g * 2], self->grp_in_[g * 2 + 1],
                                             self->grp_post_[g * 2], self->grp_post_[g * 2 + 1], nframes);
     }
-    self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_,
-                             kDstFxBase + 8, kDstFxBase + 16, nframes);
+    if (__builtin_expect((self->fx_mon_mask_rt_ & 0xF0u) == 0u, 1)) {
+        self->matrix_.pull_range(self->matrix_src_ptrs_, self->matrix_dst_ptrs_,
+                                 kDstFxBase + 8, kDstFxBase + 16, nframes);
+    } else {
+        for (uint32_t f = 4; f < kNumFx; ++f) {
+            const float* const* srcs = ((self->fx_mon_mask_rt_ & (1u << f)) != 0u)
+                                           ? self->matrix_src_ptrs_fx_mon_
+                                           : self->matrix_src_ptrs_;
+            self->matrix_.pull_range(srcs, self->matrix_dst_ptrs_,
+                                     kDstFxBase + f * 2, kDstFxBase + f * 2 + 2, nframes);
+        }
+    }
     self->run_fx_range(4, kNumFx, nframes);
 }
 
@@ -829,15 +1184,55 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
     using namespace matrix::layout;
     if (use_worker) {
         worker_.dispatch(&MixerEngine::worker_stage2, this, nframes);
-        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstAuxBase, kDstGroupBase, nframes);
+        if (__builtin_expect(aux_mon_mask_rt_ == 0xFFFFu, 1)) {
+            matrix_.pull_range(matrix_src_ptrs_aux_, matrix_dst_ptrs_, kDstAuxBase, kDstGroupBase, nframes);
+        } else {
+            for (uint32_t a = 0; a < kNumAux; ++a) {
+                const float* const* srcs = ((aux_mon_mask_rt_ & (1u << a)) != 0u)
+                                               ? matrix_src_ptrs_aux_
+                                               : matrix_src_ptrs_foh_aux_;
+                matrix_.pull_range(srcs, matrix_dst_ptrs_, kDstAuxBase + a, kDstAuxBase + a + 1, nframes);
+            }
+        }
         for (uint32_t a = 0; a < kNumAux; ++a) {
             aux_strips_[a].process_mono(aux_in_[a], aux_post_[a], nframes);
         }
-        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstFxBase, kDstFxBase + 8, nframes);
+        if (__builtin_expect((fx_mon_mask_rt_ & 0x0Fu) == 0u, 1)) {
+            matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstFxBase, kDstFxBase + 8, nframes);
+        } else {
+            for (uint32_t f = 0; f < 4; ++f) {
+                const float* const* srcs = ((fx_mon_mask_rt_ & (1u << f)) != 0u)
+                                               ? matrix_src_ptrs_fx_mon_
+                                               : matrix_src_ptrs_;
+                matrix_.pull_range(srcs, matrix_dst_ptrs_,
+                                   kDstFxBase + f * 2, kDstFxBase + f * 2 + 2, nframes);
+            }
+        }
         run_fx_range(0, 4, nframes);
         worker_.wait();
     } else {
-        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstAuxBase, kDstMatrixBase, nframes);
+        if (__builtin_expect(aux_mon_mask_rt_ == 0xFFFFu, 1)) {
+            matrix_.pull_range(matrix_src_ptrs_aux_, matrix_dst_ptrs_, kDstAuxBase, kDstGroupBase, nframes);
+        } else {
+            for (uint32_t a = 0; a < kNumAux; ++a) {
+                const float* const* srcs = ((aux_mon_mask_rt_ & (1u << a)) != 0u)
+                                               ? matrix_src_ptrs_aux_
+                                               : matrix_src_ptrs_foh_aux_;
+                matrix_.pull_range(srcs, matrix_dst_ptrs_, kDstAuxBase + a, kDstAuxBase + a + 1, nframes);
+            }
+        }
+        matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstGroupBase, kDstFxBase, nframes);
+        if (__builtin_expect(fx_mon_mask_rt_ == 0u, 1)) {
+            matrix_.pull_range(matrix_src_ptrs_, matrix_dst_ptrs_, kDstFxBase, kDstMatrixBase, nframes);
+        } else {
+            for (uint32_t f = 0; f < kNumFx; ++f) {
+                const float* const* srcs = ((fx_mon_mask_rt_ & (1u << f)) != 0u)
+                                               ? matrix_src_ptrs_fx_mon_
+                                               : matrix_src_ptrs_;
+                matrix_.pull_range(srcs, matrix_dst_ptrs_,
+                                   kDstFxBase + f * 2, kDstFxBase + f * 2 + 2, nframes);
+            }
+        }
         for (uint32_t a = 0; a < kNumAux; ++a) {
             aux_strips_[a].process_mono(aux_in_[a], aux_post_[a], nframes);
         }
@@ -848,8 +1243,11 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         run_fx_range(0, kNumFx, nframes);
     }
 
-    // Optional Stage-Level PDC alignment before Main Mix (0 cycles when inactive!)
-    const float* const* main_srcs = matrix_src_ptrs_;
+    // Optional Stage-Level PDC alignment & ADR-014 MON-FX Main Mix isolation (0 cycles when inactive!)
+    const float* const* main_srcs =
+        __builtin_expect(stage_main_pdc_active_ || fx_mon_mask_rt_ != 0u, 0)
+            ? matrix_src_ptrs_main_
+            : matrix_src_ptrs_;
     if (__builtin_expect(stage_main_pdc_active_, 0)) {
         for (uint32_t c = 0; c < kNumChannels; ++c) {
             pdc_ch_[c].process(ch_post_[c], ch_post_pdc_[c], nframes);
@@ -861,7 +1259,6 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
             pdc_media_a_[ch].process(media_a_post_[ch], media_a_pdc_[ch], nframes);
             pdc_media_b_[ch].process(media_b_post_[ch], media_b_pdc_[ch], nframes);
         }
-        main_srcs = matrix_src_ptrs_main_;
     }
 
     // Barrier 2 -> Stage 3 (Core 2):
@@ -881,7 +1278,7 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         }
     }
 
-    //   3) Monitor/Solo bus (any active PFL/AFL overrides Main Mix fallback)
+    //   3) Monitor A/Solo bus (any active PFL/AFL overrides Main Mix fallback)
     bool any_solo = false;
     std::memset(mon_in_[0], 0, sizeof(float) * nframes);
     std::memset(mon_in_[1], 0, sizeof(float) * nframes);
@@ -894,6 +1291,16 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
             for (uint32_t i = 0; i < nframes; ++i) {
                 mon_in_[0][i] += src[i] * pl;
                 mon_in_[1][i] += src[i] * pr;
+            }
+        }
+        // In SingleEngineer mode (Monitor B inactive), PFL MON routes to Monitor A.
+        if (__builtin_expect(!monitor_b_active_rt_ &&
+                             ((mon_active_mask_rt_ & (1ULL << c)) != 0ULL) &&
+                             mon_strips_[c].solo_pfl(), 0)) {
+            any_solo = true;
+            for (uint32_t i = 0; i < nframes; ++i) {
+                mon_in_[0][i] += ch_mon_pre_[c][i];
+                mon_in_[1][i] += ch_mon_pre_[c][i];
             }
         }
     }
@@ -912,7 +1319,9 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         }
     }
     for (uint32_t a = 0; a < kNumAux; ++a) {
-        if (aux_strips_[a].solo_pfl() || aux_strips_[a].solo_afl()) {
+        const bool is_foh_aux = (aux_mon_mask_rt_ & (1u << a)) == 0u;
+        if ((!monitor_b_active_rt_ || is_foh_aux) &&
+            (aux_strips_[a].solo_pfl() || aux_strips_[a].solo_afl())) {
             any_solo = true;
             for (uint32_t i = 0; i < nframes; ++i) {
                 mon_in_[0][i] += aux_post_[a][i];
@@ -942,7 +1351,44 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         std::memcpy(mon_in_[0], main_post_[0], sizeof(float) * nframes);
         std::memcpy(mon_in_[1], main_post_[1], sizeof(float) * nframes);
     }
+    // ADR-014 Intercom MON -> FOH (TalkBack B -> Monitor A)
+    if (__builtin_expect(intercom_mon_to_foh_rt_ && talkback_b_active_rt_, 0)) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            mon_in_[0][i] += talkback_b_post_[i];
+            mon_in_[1][i] += talkback_b_post_[i];
+        }
+    }
     monitor_strip_.process_stereo(mon_in_[0], mon_in_[1], mon_post_[0], mon_post_[1], nframes);
+
+    //   3b) Dormant ADR-014 Monitor B (Stereo MON cue bus, 0% CPU when inactive)
+    if (__builtin_expect(monitor_b_active_rt_, 0)) {
+        std::memset(mon_b_in_[0], 0, sizeof(float) * nframes);
+        std::memset(mon_b_in_[1], 0, sizeof(float) * nframes);
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            if (((mon_active_mask_rt_ & (1ULL << c)) != 0ULL) && mon_strips_[c].solo_pfl()) {
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    mon_b_in_[0][i] += ch_mon_pre_[c][i];
+                    mon_b_in_[1][i] += ch_mon_pre_[c][i];
+                }
+            }
+        }
+        for (uint32_t a = 0; a < kNumAux; ++a) {
+            if (((aux_mon_mask_rt_ & (1u << a)) != 0u) &&
+                (aux_strips_[a].solo_pfl() || aux_strips_[a].solo_afl())) {
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    mon_b_in_[0][i] += aux_post_[a][i];
+                    mon_b_in_[1][i] += aux_post_[a][i];
+                }
+            }
+        }
+        if (intercom_foh_to_mon_rt_) {
+            for (uint32_t i = 0; i < nframes; ++i) {
+                mon_b_in_[0][i] += talkback_post_[i];
+                mon_b_in_[1][i] += talkback_post_[i];
+            }
+        }
+        monitor_b_strip_.process_stereo(mon_b_in_[0], mon_b_in_[1], mon_b_post_[0], mon_b_post_[1], nframes);
+    }
 
     //   4) Output safety mute ramp (CONFIG MODE or SIGTERM graceful teardown)
     const bool mute_all = graceful_mute_req_.load(std::memory_order_acquire) ||
@@ -964,6 +1410,17 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
     }
     if (bufs.monitor_out[1]) {
         for (uint32_t i = 0; i < nframes; ++i) bufs.monitor_out[1][i] = mon_post_[1][i] * safety_buf_[i];
+    }
+    if (__builtin_expect(monitor_b_active_rt_, 0)) {
+        if (bufs.monitor_b_out[0]) {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.monitor_b_out[0][i] = mon_b_post_[0][i] * safety_buf_[i];
+        }
+        if (bufs.monitor_b_out[1]) {
+            for (uint32_t i = 0; i < nframes; ++i) bufs.monitor_b_out[1][i] = mon_b_post_[1][i] * safety_buf_[i];
+        }
+    } else {
+        if (bufs.monitor_b_out[0]) std::memset(bufs.monitor_b_out[0], 0, sizeof(float) * nframes);
+        if (bufs.monitor_b_out[1]) std::memset(bufs.monitor_b_out[1], 0, sizeof(float) * nframes);
     }
     for (uint32_t a = 0; a < kNumAux; ++a) {
         if (bufs.aux_out[a]) {
@@ -1008,6 +1465,16 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
     snap.master_lim_gr = master_strip_.limiter_gr();
     snap.monitor_l_peak = monitor_strip_.peak_l();
     snap.monitor_r_peak = monitor_strip_.peak_r();
+    if (__builtin_expect(mon_active_mask_rt_ != 0ULL, 0)) {
+        for (uint32_t ch = 0; ch < kNumChannels; ++ch) {
+            if ((mon_active_mask_rt_ & (1ULL << ch)) != 0ULL) {
+                snap.ch_mon_peak[ch] = mon_strips_[ch].peak_level();
+            }
+        }
+    }
+    snap.talkback_b_peak = talkback_b_active_rt_ ? talkback_b_strip_.peak_max() : 0.0f;
+    snap.monitor_b_l_peak = monitor_b_active_rt_ ? monitor_b_strip_.peak_l() : 0.0f;
+    snap.monitor_b_r_peak = monitor_b_active_rt_ ? monitor_b_strip_.peak_r() : 0.0f;
     meters_.store(snap);
     if (__builtin_expect(shm_meter_bridge_ != nullptr, 0)) {
         shm_meter_bridge_->publish_rt(snap,

@@ -327,6 +327,45 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
                 case ParamField::StripOrder:
                     sc.ch[idx].order = static_cast<StripOrder>(std::clamp<int>(static_cast<int>(value), 0, 5));
                     return true;
+                case ParamField::MonSplit:
+                    sc.ch[idx].mon_split_enabled = (value >= 0.5f);
+                    if (sc.ch[idx].mon_split_enabled) {
+                        sc.ch[idx].aux_tap = AuxTapPoint::MonBranch;
+                    } else if (sc.ch[idx].aux_tap == AuxTapPoint::MonBranch) {
+                        sc.ch[idx].aux_tap = AuxTapPoint::PostInsert;
+                    }
+                    return true;
+                case ParamField::MonMuteLinked:
+                    sc.ch[idx].mon_mute_linked = (value >= 0.5f);
+                    return true;
+                case ParamField::AuxTapPoint:
+                    sc.ch[idx].aux_tap = static_cast<AuxTapPoint>(std::clamp<int>(static_cast<int>(value), 0, 2));
+                    return true;
+                default: return false;
+            }
+        case ParamDomain::MonChannel:
+            if (idx >= kNumChannels) return false;
+            switch (field) {
+                case ParamField::FaderGain:     sc.ch[idx].mon.fader_gain = value; return true;
+                case ParamField::TrimGain:      sc.ch[idx].mon.trim_gain = value; return true;
+                case ParamField::Mute:          sc.ch[idx].mon.mute = (value >= 0.5f); return true;
+                case ParamField::SoloPfl:       sc.ch[idx].mon.solo_pfl = (value >= 0.5f); return true;
+                case ParamField::Polarity:      sc.ch[idx].mon.polarity_invert = (value >= 0.5f); return true;
+                case ParamField::StripOrder:
+                    sc.ch[idx].mon.order = static_cast<StripOrder>(std::clamp<int>(static_cast<int>(value), 0, 5));
+                    return true;
+                case ParamField::MonSplit:
+                    sc.ch[idx].mon_split_enabled = (value >= 0.5f);
+                    if (sc.ch[idx].mon_split_enabled) {
+                        sc.ch[idx].aux_tap = AuxTapPoint::MonBranch;
+                    } else if (sc.ch[idx].aux_tap == AuxTapPoint::MonBranch) {
+                        sc.ch[idx].aux_tap = AuxTapPoint::PostInsert;
+                    }
+                    return true;
+                case ParamField::MonMuteLinked: sc.ch[idx].mon_mute_linked = (value >= 0.5f); return true;
+                case ParamField::AuxTapPoint:
+                    sc.ch[idx].aux_tap = static_cast<AuxTapPoint>(std::clamp<int>(static_cast<int>(value), 0, 2));
+                    return true;
                 default: return false;
             }
         case ParamDomain::Aux:      return (idx < kNumAux) ? apply_bus(sc.aux[idx]) : false;
@@ -387,11 +426,68 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
             return apply_bus(bus);
         }
         case ParamDomain::Talkback: return apply_bus(sc.talkback);
+        case ParamDomain::TalkbackB: return apply_bus(sc.talkback_b);
         case ParamDomain::Monitor:
             if (field == ParamField::FaderGain) { sc.monitor.level_gain = value; return true; }
             if (field == ParamField::Mute) { sc.monitor.mute = (value >= 0.5f); return true; }
             if (field == ParamField::Dim) { sc.monitor.dim = (value >= 0.5f); return true; }
             return false;
+        case ParamDomain::MonitorB:
+            if (field == ParamField::FaderGain) { sc.monitor_b.level_gain = value; return true; }
+            if (field == ParamField::Mute) { sc.monitor_b.mute = (value >= 0.5f); return true; }
+            if (field == ParamField::Dim) { sc.monitor_b.dim = (value >= 0.5f); return true; }
+            if (field == ParamField::Active) { sc.monitor_b_active = (value >= 0.5f); return true; }
+            return false;
+        case ParamDomain::Console:
+            switch (field) {
+                case ParamField::ConsoleMode: {
+                    const bool dual = (value >= 0.5f);
+                    sc.console_mode = dual ? ConsoleMode::DualEngineer : ConsoleMode::SingleEngineer;
+                    if (dual) {
+                        sc.monitor_b_active = true;
+                        sc.talkback_b.active = true;
+                    } else {
+                        sc.monitor_b_active = false;
+                        sc.talkback_b.active = false;
+                    }
+                    return true;
+                }
+                case ParamField::FxAssignMon:
+                    if (idx >= kNumFx) return false;
+                    if (value >= 0.5f) sc.fx_mon_mask |= static_cast<uint8_t>(1u << idx);
+                    else sc.fx_mon_mask &= static_cast<uint8_t>(~(1u << idx));
+                    return true;
+                case ParamField::AuxAssignMon:
+                    if (idx >= kNumAux) return false;
+                    if (value >= 0.5f) sc.aux_mon_mask |= static_cast<uint16_t>(1u << idx);
+                    else sc.aux_mon_mask &= static_cast<uint16_t>(~(1u << idx));
+                    return true;
+                case ParamField::IntercomFohToMon:
+                    sc.intercom_foh_to_mon = (value >= 0.5f);
+                    return true;
+                case ParamField::IntercomMonToFoh:
+                    sc.intercom_mon_to_foh = (value >= 0.5f);
+                    return true;
+                case ParamField::FxAuxSend: {
+                    const uint8_t sub = param_sub(param_id);
+                    if (idx >= kNumFx || sub >= kNumAux) return false;
+                    const float g = (value < 0.0f) ? 0.0f : value;
+                    const uint32_t ml = engine_.matrix().find_send_index(
+                        matrix::layout::kSrcFxBase + idx * 2u,
+                        matrix::layout::kDstAuxBase + sub);
+                    const uint32_t mr = engine_.matrix().find_send_index(
+                        matrix::layout::kSrcFxBase + idx * 2u + 1u,
+                        matrix::layout::kDstAuxBase + sub);
+                    if (ml == matrix::SparseMatrix::kInvalidIndex || ml >= kMaxMatrixSends ||
+                        mr == matrix::SparseMatrix::kInvalidIndex || mr >= kMaxMatrixSends) {
+                        return false;
+                    }
+                    sc.matrix_gains[ml] = g;
+                    sc.matrix_gains[mr] = g;
+                    return true;
+                }
+                default: return false;
+            }
         case ParamDomain::Vca:
             if (idx >= kNumVca) return false;
             if (field == ParamField::FaderGain) { sc.vca[idx].gain = value; return true; }
@@ -603,7 +699,12 @@ void ControlHubServer::dispatch_frame(int fd,
                     if (ch.solo_afl) fl |= static_cast<uint8_t>(kSceneFlagChSoloAfl);
                     if (ch.polarity_invert) fl |= static_cast<uint8_t>(kSceneFlagChPolarity);
                     if (ch.vsc_playback) fl |= static_cast<uint8_t>(kSceneFlagChVsc);
+                    if (ch.mon_split_enabled) fl |= static_cast<uint8_t>(kSceneFlagChMonSplit);
+                    if (ch.mon_mute_linked) fl |= static_cast<uint8_t>(kSceneFlagChMonMuteLinked);
+                    if (ch.mon.mute) fl |= static_cast<uint8_t>(kSceneFlagChMonMute);
                     it.flags = fl;
+                    it.aux_tap = static_cast<uint8_t>(ch.aux_tap);
+                    it.mon_flags = (ch.mon.polarity_invert ? 1u : 0u) | (ch.mon.solo_pfl ? 2u : 0u);
                     std::memcpy(buf + sizeof(rh) + i * sizeof(it), &it, sizeof(it));
                 }
                 body_bytes = cnt * sizeof(ChannelStateItem);
@@ -640,7 +741,9 @@ void ControlHubServer::dispatch_frame(int fd,
                 gs.monitor_dim = sc.monitor.dim ? 1u : 0u;
                 gs.monitor_mute = sc.monitor.mute ? 1u : 0u;
                 gs.global_pan_law = static_cast<uint8_t>(sc.global_pan_law);
+                gs.console_mode = static_cast<uint8_t>(sc.console_mode);
                 gs.active_mute_groups = sc.active_mute_groups;
+                gs.fx_mon_mask = static_cast<uint16_t>(sc.fx_mon_mask);
                 gs.ch_stereo_link = sc.ch_stereo_link;
                 gs.aux_stereo_link = static_cast<uint32_t>(sc.aux_stereo_link);
                 gs.ramp_samples = sc.ramp_samples;
@@ -649,6 +752,11 @@ void ControlHubServer::dispatch_frame(int fd,
                     gs.vca_gain[v] = sc.vca[v].gain;
                     gs.vca_mute[v] = sc.vca[v].mute ? 1u : 0u;
                 }
+                gs.dual_desk_flags =
+                    (sc.monitor_b_active ? kDualFlagMonitorBActive : 0u) |
+                    (sc.talkback_b.active ? kDualFlagTalkbackBActive : 0u) |
+                    (sc.intercom_foh_to_mon ? kDualFlagIntercomFohToMon : 0u) |
+                    (sc.intercom_mon_to_foh ? kDualFlagIntercomMonToFoh : 0u);
                 rh.start_idx = 0;
                 rh.count = 1;
                 rh.total = 1;
@@ -692,6 +800,54 @@ void ControlHubServer::dispatch_frame(int fd,
                     std::memcpy(buf + sizeof(rh) + i * sizeof(float), &g, sizeof(float));
                 }
                 body_bytes = cnt * sizeof(float);
+            } else if (kind == SceneChunkKind::MonChannels) {
+                const uint32_t total = kNumChannels;
+                const uint32_t start = std::min(req.start_idx, total);
+                const uint32_t max_items = static_cast<uint32_t>(
+                    (kCtrlMaxPayload - sizeof(GetSceneChunkReplyHeader)) / sizeof(MonChannelStateItem));
+                const uint32_t req_cnt = (req.count == 0) ? total : req.count;
+                const uint32_t cnt = std::min({req_cnt, total - start, max_items});
+                rh.start_idx = start;
+                rh.count = cnt;
+                rh.total = total;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const auto& ch = sc.ch[start + i];
+                    MonChannelStateItem it{};
+                    it.fader_gain = ch.mon.fader_gain;
+                    it.trim_gain = ch.mon.trim_gain;
+                    it.order = static_cast<uint8_t>(ch.mon.order);
+                    uint8_t fl = 0;
+                    if (ch.mon.polarity_invert) fl |= 1u << 0;
+                    if (ch.mon.mute) fl |= 1u << 1;
+                    if (ch.mon.solo_pfl) fl |= 1u << 2;
+                    if (ch.mon_split_enabled) fl |= 1u << 3;
+                    if (ch.mon_mute_linked) fl |= 1u << 4;
+                    it.flags = fl;
+                    it.aux_tap = static_cast<uint8_t>(ch.aux_tap);
+                    std::memcpy(buf + sizeof(rh) + i * sizeof(it), &it, sizeof(it));
+                }
+                body_bytes = cnt * sizeof(MonChannelStateItem);
+            } else if (kind == SceneChunkKind::DualDeskAux) {
+                DualDeskAuxState ds{};
+                ds.talkback_b_fader_gain = sc.talkback_b.fader_gain;
+                ds.talkback_b_trim_gain = sc.talkback_b.trim_gain;
+                ds.monitor_b_level_gain = sc.monitor_b.level_gain;
+                ds.console_mode = static_cast<uint8_t>(sc.console_mode);
+                ds.fx_mon_mask = sc.fx_mon_mask;
+                ds.monitor_b_dim = sc.monitor_b.dim ? 1u : 0u;
+                ds.monitor_b_mute = sc.monitor_b.mute ? 1u : 0u;
+                ds.talkback_b_mute = sc.talkback_b.mute ? 1u : 0u;
+                ds.dual_desk_flags = static_cast<uint8_t>(
+                    (sc.monitor_b_active ? kDualFlagMonitorBActive : 0u) |
+                    (sc.talkback_b.active ? kDualFlagTalkbackBActive : 0u) |
+                    (sc.intercom_foh_to_mon ? kDualFlagIntercomFohToMon : 0u) |
+                    (sc.intercom_mon_to_foh ? kDualFlagIntercomMonToFoh : 0u));
+                ds.aux_mon_mask = sc.aux_mon_mask;
+                rh.start_idx = 0;
+                rh.count = 1;
+                rh.total = 1;
+                std::memcpy(buf + sizeof(rh), &ds, sizeof(ds));
+                body_bytes = sizeof(ds);
             } else {
                 ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
                 send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
@@ -799,6 +955,49 @@ void ControlHubServer::dispatch_frame(int fd,
             ms.vsc_playing = engine_.vsc_is_playing() ? 1u : 0u;
             ms.vsc_eof = engine_.vsc_eof() ? 1u : 0u;
             send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, &ms, sizeof(ms));
+            break;
+        }
+        case CtrlOpcode::CloneFohToMon: {
+            if (hdr.payload_len < sizeof(CloneFohToMonPayload)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            CloneFohToMonPayload cp{};
+            std::memcpy(&cp, payload, sizeof(cp));
+            if (cp.clone_all != 0) {
+                engine_.clone_all_foh_to_mon();
+            } else if (cp.channel < kNumChannels) {
+                engine_.clone_foh_to_mon(cp.channel);
+            } else {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            const uint64_t gen = engine_.commit_scene(false);
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, &gen, sizeof(gen));
+            break;
+        }
+        case CtrlOpcode::GetInsertLatency: {
+            if (hdr.payload_len < sizeof(InsertLatencyReq)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            InsertLatencyReq ir{};
+            std::memcpy(&ir, payload, sizeof(ir));
+            const auto id = static_cast<dsp::InsertPointId>(ir.insert_id);
+            const uint32_t samples = engine_.get_insert_latency_samples(id, ir.index);
+            const uint32_t sr = engine_.sample_rate() > 0 ? engine_.sample_rate() : 48000u;
+            InsertLatencyReply rep{};
+            rep.latency_samples = samples;
+            rep.latency_ms = (static_cast<float>(samples) * 1000.0f) / static_cast<float>(sr);
+            rep.aux_unprotected = (dsp::insert_point_is_foh_channel(id) &&
+                                   ir.index < kNumChannels &&
+                                   engine_.is_channel_aux_unprotected(ir.index)) ? 1u : 0u;
+            rep.allows_nonzero = (dsp::insert_point_allows_nonzero_latency(id) ||
+                                  (dsp::insert_point_is_foh_channel(id) && !rep.aux_unprotected)) ? 1u : 0u;
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, &rep, sizeof(rep));
             break;
         }
         default: {

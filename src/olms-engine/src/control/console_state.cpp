@@ -58,6 +58,16 @@ void ConsoleScene::init_defaults() noexcept {
         ch[c].pan = 0.0f;
         ch[c].order = StripOrder::GEC;
         ch[c].hpf_lpf = HpfLpfConfig{};
+        ch[c].mon_split_enabled = false;
+        ch[c].mon_mute_linked = true;
+        ch[c].aux_tap = AuxTapPoint::PostInsert;
+        ch[c].mon.trim_gain = 1.0f;
+        ch[c].mon.fader_gain = 1.0f;
+        ch[c].mon.order = StripOrder::GEC;
+        ch[c].mon.hpf_lpf = HpfLpfConfig{};
+        ch[c].mon.polarity_invert = false;
+        ch[c].mon.mute = false;
+        ch[c].mon.solo_pfl = false;
     }
 
     // Per jack-routing.md: 48 mix buses pre-allocated, initial state INACTIVE.
@@ -107,6 +117,21 @@ void ConsoleScene::init_defaults() noexcept {
     monitor.dim = false;
     monitor.mute = false;
 
+    // Dormant ADR-014 Dual-Engineer buses (inactive by default, 0% CPU)
+    console_mode = ConsoleMode::SingleEngineer;
+    fx_mon_mask = 0;
+    aux_mon_mask = 0xFFFFu;
+    talkback_b.trim_gain = 1.0f;
+    talkback_b.fader_gain = 1.0f;
+    talkback_b.active = false;
+    talkback_b.mute = true;
+    monitor_b.level_gain = 1.0f;
+    monitor_b.dim = false;
+    monitor_b.mute = false;
+    monitor_b_active = false;
+    intercom_foh_to_mon = false;
+    intercom_mon_to_foh = false;
+
     for (uint32_t v = 0; v < kNumVca; ++v) {
         vca[v].gain = 1.0f;
         vca[v].mute = false;
@@ -136,6 +161,10 @@ void ConsoleScene::resolve_effective_gains() noexcept {
             ch[r].vsc_playback = ch[l].vsc_playback;
             ch[r].order = ch[l].order;
             ch[r].hpf_lpf = ch[l].hpf_lpf;
+            ch[r].mon_split_enabled = ch[l].mon_split_enabled;
+            ch[r].mon_mute_linked = ch[l].mon_mute_linked;
+            ch[r].aux_tap = ch[l].aux_tap;
+            ch[r].mon = ch[l].mon;
             // Mirror stereo pan around center
             const float mag = std::fabs(ch[l].pan);
             ch[l].pan = (mag > 0.0f) ? -mag : -1.0f;
@@ -175,13 +204,25 @@ void ConsoleScene::resolve_effective_gains() noexcept {
     };
 
     for (uint32_t c = 0; c < kNumChannels; ++c) {
-        if (ch[c].mute || ((ch[c].mg_mask & mgs) != 0)) {
+        const bool mg_muted = ((ch[c].mg_mask & mgs) != 0);
+        if (ch[c].mute || mg_muted) {
             eff_ch_gain[c] = 0.0f;
-            continue;
+        } else {
+            bool vca_muted = false;
+            const float vm = compute_vca_multiplier(ch[c].vca_mask, vca, vca_muted);
+            eff_ch_gain[c] = vca_muted ? 0.0f : (ch[c].fader_gain * vm);
         }
-        bool vca_muted = false;
-        const float vm = compute_vca_multiplier(ch[c].vca_mask, vca, vca_muted);
-        eff_ch_gain[c] = vca_muted ? 0.0f : (ch[c].fader_gain * vm);
+
+        // ADR-014 MON branch effective gain:
+        // Global/emergency Mute Groups always mute both FOH and MON.
+        if (mg_muted || ch[c].mon.mute) {
+            eff_ch_mon_gain[c] = 0.0f;
+        } else if (console_mode == ConsoleMode::DualEngineer) {
+            eff_ch_mon_gain[c] = ch[c].mon.fader_gain;
+        } else {
+            // SingleEngineer: no second PA fader; optional linked FOH safety mute.
+            eff_ch_mon_gain[c] = (ch[c].mon_mute_linked && ch[c].mute) ? 0.0f : 1.0f;
+        }
     }
 
     for (uint32_t i = 0; i < kNumAux; ++i) eff_aux_gain[i] = resolve_bus(aux[i]);
@@ -193,7 +234,11 @@ void ConsoleScene::resolve_effective_gains() noexcept {
     eff_media_a_gain = resolve_bus(media_a);
     eff_media_b_gain = resolve_bus(media_b);
     eff_talkback_gain = talkback.mute ? 0.0f : talkback.fader_gain;
+    eff_talkback_b_gain = (!talkback_b.active || talkback_b.mute) ? 0.0f : talkback_b.fader_gain;
     eff_monitor_gain = monitor.mute ? 0.0f : (monitor.level_gain * (monitor.dim ? 0.1f : 1.0f));
+    eff_monitor_b_gain = (!monitor_b_active || monitor_b.mute)
+                             ? 0.0f
+                             : (monitor_b.level_gain * (monitor_b.dim ? 0.1f : 1.0f));
 }
 
 void SceneStaging::init(const ConsoleScene& initial) noexcept {

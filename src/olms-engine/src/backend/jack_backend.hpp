@@ -69,10 +69,12 @@ private:
     jack_port_t* media_a_in_[2]{};
     jack_port_t* media_b_in_[2]{};
     jack_port_t* talkback_in_{nullptr};
+    jack_port_t* talkback_b_in_{nullptr};
 
-    // Output ports: Master L/R + Monitor L/R + Aux 1..16 + Matrix 1..8 L/R
+    // Output ports: Master L/R + Monitor L/R + Monitor B L/R + Aux 1..16 + Matrix 1..8 L/R
     jack_port_t* master_out_[2]{};
     jack_port_t* monitor_out_[2]{};
+    jack_port_t* monitor_b_out_[2]{};
     jack_port_t* aux_out_[16]{};
     jack_port_t* matrix_out_[16]{};
     jack_port_t* net_ins_send_[ProcessBuffers::kMaxNetInserts][2]{};

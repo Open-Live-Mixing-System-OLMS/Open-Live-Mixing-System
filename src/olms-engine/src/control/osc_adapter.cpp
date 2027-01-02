@@ -774,6 +774,66 @@ void OscAdapter::handle_message(const char* path,
         }
         return;
     }
+    // Dormant ADR-014 OSC hooks for scripting & verification
+    if (std::strcmp(path, "/olms/ch/mon_split") == 0 && argc >= 2) {
+        const int ch = arg_as_int(types, argv, 0) - 1;
+        const bool en = (arg_as_int(types, argv, 1) != 0);
+        if (ch >= 0 && ch < static_cast<int>(kNumChannels)) {
+            sc.ch[ch].mon_split_enabled = en;
+            if (en) sc.ch[ch].aux_tap = AuxTapPoint::MonBranch;
+            else if (sc.ch[ch].aux_tap == AuxTapPoint::MonBranch) sc.ch[ch].aux_tap = AuxTapPoint::PostInsert;
+            engine_.commit_scene(false);
+        }
+        return;
+    }
+    if (std::strcmp(path, "/olms/ch/mon_clone") == 0 && argc >= 1) {
+        const int ch = arg_as_int(types, argv, 0);
+        if (ch == 0) {
+            engine_.clone_all_foh_to_mon();
+            engine_.commit_scene(false);
+        } else if (ch >= 1 && ch <= static_cast<int>(kNumChannels)) {
+            engine_.clone_foh_to_mon(static_cast<uint32_t>(ch - 1));
+            engine_.commit_scene(false);
+        }
+        return;
+    }
+    if (std::strcmp(path, "/olms/ch/aux_tap") == 0 && argc >= 2) {
+        const int ch = arg_as_int(types, argv, 0) - 1;
+        const int tap = std::clamp(arg_as_int(types, argv, 1), 0, 2);
+        if (ch >= 0 && ch < static_cast<int>(kNumChannels)) {
+            sc.ch[ch].aux_tap = static_cast<AuxTapPoint>(tap);
+            engine_.commit_scene(false);
+        }
+        return;
+    }
+    if (std::strcmp(path, "/olms/console/mode") == 0 && argc >= 1) {
+        const bool dual = (arg_as_int(types, argv, 0) != 0);
+        sc.console_mode = dual ? ConsoleMode::DualEngineer : ConsoleMode::SingleEngineer;
+        sc.monitor_b_active = dual;
+        sc.talkback_b.active = dual;
+        engine_.commit_scene(false);
+        return;
+    }
+    if (std::strcmp(path, "/olms/intercom/foh_to_mon") == 0 && argc >= 1) {
+        sc.intercom_foh_to_mon = (arg_as_int(types, argv, 0) != 0);
+        engine_.commit_scene(false);
+        return;
+    }
+    if (std::strcmp(path, "/olms/intercom/mon_to_foh") == 0 && argc >= 1) {
+        sc.intercom_mon_to_foh = (arg_as_int(types, argv, 0) != 0);
+        engine_.commit_scene(false);
+        return;
+    }
+    if (std::strcmp(path, "/olms/aux/assign_mon") == 0 && argc >= 2) {
+        const int aux = arg_as_int(types, argv, 0) - 1;
+        const bool is_mon = (arg_as_int(types, argv, 1) != 0);
+        if (aux >= 0 && aux < static_cast<int>(kNumAux)) {
+            if (is_mon) sc.aux_mon_mask |= static_cast<uint16_t>(1u << aux);
+            else sc.aux_mon_mask &= static_cast<uint16_t>(~(1u << aux));
+            engine_.commit_scene(false);
+        }
+        return;
+    }
     if (std::strcmp(path, "/strip/plugin/activate") == 0 ||
         std::strcmp(path, "/strip/plugin/deactivate") == 0) {
         return;

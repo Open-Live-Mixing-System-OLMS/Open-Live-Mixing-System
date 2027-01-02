@@ -43,6 +43,21 @@ pub const SCENE_FLAG_CH_SOLO_PFL: u8 = 1 << 1;
 pub const SCENE_FLAG_CH_SOLO_AFL: u8 = 1 << 2;
 pub const SCENE_FLAG_CH_POLARITY: u8 = 1 << 3;
 pub const SCENE_FLAG_CH_VSC: u8 = 1 << 4;
+#[allow(dead_code)]
+pub const SCENE_FLAG_CH_MON_SPLIT: u8 = 1 << 5;
+#[allow(dead_code)]
+pub const SCENE_FLAG_CH_MON_MUTE_LINKED: u8 = 1 << 6;
+#[allow(dead_code)]
+pub const SCENE_FLAG_CH_MON_MUTE: u8 = 1 << 7;
+
+#[allow(dead_code)]
+pub const DUAL_FLAG_MONITOR_B_ACTIVE: u32 = 1 << 0;
+#[allow(dead_code)]
+pub const DUAL_FLAG_TALKBACK_B_ACTIVE: u32 = 1 << 1;
+#[allow(dead_code)]
+pub const DUAL_FLAG_INTERCOM_FOH_TO_MON: u32 = 1 << 2;
+#[allow(dead_code)]
+pub const DUAL_FLAG_INTERCOM_MON_TO_FOH: u32 = 1 << 3;
 
 pub const SCENE_FLAG_BUS_ACTIVE: u8 = 1 << 0;
 pub const SCENE_FLAG_BUS_MUTE: u8 = 1 << 1;
@@ -67,6 +82,10 @@ pub enum ParamDomain {
     Vca = 11,
     MuteGrp = 12,
     Send = 13,
+    MonChannel = 14,
+    MonitorB = 15,
+    TalkbackB = 16,
+    Console = 17,
 }
 
 impl ParamDomain {
@@ -85,6 +104,10 @@ impl ParamDomain {
             11 => Some(Self::Vca),
             12 => Some(Self::MuteGrp),
             13 => Some(Self::Send),
+            14 => Some(Self::MonChannel),
+            15 => Some(Self::MonitorB),
+            16 => Some(Self::TalkbackB),
+            17 => Some(Self::Console),
             _ => None,
         }
     }
@@ -107,6 +130,15 @@ pub enum ParamField {
     SendGain = 12,
     PanLaw = 13,
     EqBypass = 14,
+    MonSplit = 15,
+    MonMuteLinked = 16,
+    AuxTapPoint = 17,
+    ConsoleMode = 18,
+    FxAssignMon = 19,
+    IntercomFohToMon = 20,
+    IntercomMonToFoh = 21,
+    FxAuxSend = 22,
+    AuxAssignMon = 23,
 }
 
 impl ParamField {
@@ -126,6 +158,15 @@ impl ParamField {
             12 => Some(Self::SendGain),
             13 => Some(Self::PanLaw),
             14 => Some(Self::EqBypass),
+            15 => Some(Self::MonSplit),
+            16 => Some(Self::MonMuteLinked),
+            17 => Some(Self::AuxTapPoint),
+            18 => Some(Self::ConsoleMode),
+            19 => Some(Self::FxAssignMon),
+            20 => Some(Self::IntercomFohToMon),
+            21 => Some(Self::IntercomMonToFoh),
+            22 => Some(Self::FxAuxSend),
+            23 => Some(Self::AuxAssignMon),
             _ => None,
         }
     }
@@ -178,6 +219,8 @@ pub enum CtrlOpcode {
     VscClose = 16,
     VscSeek = 17,
     GetMultitrackStatus = 18,
+    CloneFohToMon = 19,
+    GetInsertLatency = 20,
     ReplyOk = 100,
     ReplyErr = 101,
 }
@@ -191,6 +234,8 @@ pub enum SceneChunkKind {
     Global = 3,
     MatrixGains = 4,
     ChAuxSends = 5,
+    MonChannels = 6,
+    DualDeskAux = 7,
 }
 
 #[repr(u32)]
@@ -304,7 +349,8 @@ pub struct ChannelStateItem {
     pub mg_mask: u16,
     pub order: u8,
     pub flags: u8,
-    pub reserved: u16,
+    pub aux_tap: u8,
+    pub mon_flags: u8,
 }
 
 #[repr(C)]
@@ -326,16 +372,73 @@ pub struct GlobalSceneState {
     pub monitor_dim: u8,
     pub monitor_mute: u8,
     pub global_pan_law: u8,
-    pub reserved0: u8,
+    pub console_mode: u8,
     pub active_mute_groups: u16,
-    pub reserved1: u16,
+    pub fx_mon_mask: u16,
     pub ch_stereo_link: u32,
     pub aux_stereo_link: u32,
     pub ramp_samples: u32,
     pub matrix_send_count: u32,
     pub vca_gain: [f32; 12],
     pub vca_mute: [u8; 12],
-    pub reserved2: u32,
+    pub dual_desk_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct CloneFohToMonPayload {
+    pub channel: u32,
+    pub clone_all: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct InsertLatencyReq {
+    pub insert_id: u16,
+    pub index: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct InsertLatencyReply {
+    pub latency_samples: u32,
+    pub latency_ms: f32,
+    pub aux_unprotected: u8,
+    pub allows_nonzero: u8,
+    pub reserved: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct MonChannelStateItem {
+    pub fader_gain: f32,
+    pub trim_gain: f32,
+    pub order: u8,
+    pub flags: u8,
+    pub aux_tap: u8,
+    pub reserved0: u8,
+    pub reserved1: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct DualDeskAuxState {
+    pub talkback_b_fader_gain: f32,
+    pub talkback_b_trim_gain: f32,
+    pub monitor_b_level_gain: f32,
+    pub console_mode: u8,
+    pub fx_mon_mask: u8,
+    pub monitor_b_dim: u8,
+    pub monitor_b_mute: u8,
+    pub talkback_b_mute: u8,
+    pub dual_desk_flags: u8,
+    pub aux_mon_mask: u16,
+    pub reserved1: u32,
 }
 
 #[repr(C)]
@@ -464,6 +567,11 @@ const _: () = assert!(size_of::<GetSceneChunkReplyHeader>() == 24);
 const _: () = assert!(size_of::<ChannelStateItem>() == 20);
 const _: () = assert!(size_of::<BusStateItem>() == 20);
 const _: () = assert!(size_of::<GlobalSceneState>() == 92);
+const _: () = assert!(size_of::<CloneFohToMonPayload>() == 8);
+const _: () = assert!(size_of::<InsertLatencyReq>() == 4);
+const _: () = assert!(size_of::<InsertLatencyReply>() == 12);
+const _: () = assert!(size_of::<MonChannelStateItem>() == 16);
+const _: () = assert!(size_of::<DualDeskAuxState>() == 24);
 const _: () = assert!(size_of::<ShmMeterPayload>() == 832);
 const _: () = assert!(size_of::<ShmMeterBlock>() == 960);
 const _: () = assert!(offset_of!(ShmMeterBlock, seq) == 64);

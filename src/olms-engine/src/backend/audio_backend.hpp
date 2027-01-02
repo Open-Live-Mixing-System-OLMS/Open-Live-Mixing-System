@@ -31,9 +31,11 @@ struct ProcessBuffers {
     const float* media_a_in[2]{};
     const float* media_b_in[2]{};
     const float* talkback_in{nullptr};
+    const float* talkback_b_in{nullptr}; // Dormant ADR-014 Dual-Engineer MON TalkBack
 
     float* master_out[2]{};
     float* monitor_out[2]{};
+    float* monitor_b_out[2]{};           // Dormant ADR-014 Dual-Engineer MON cue bus
     float* aux_out[16]{};
     float* matrix_out[16]{}; // 8 stereo L/R pairs: [2*m], [2*m+1]
 

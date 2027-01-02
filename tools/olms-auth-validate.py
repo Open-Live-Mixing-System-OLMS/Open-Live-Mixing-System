@@ -26,7 +26,7 @@ import json
 import sys
 from pathlib import Path
 
-VALID_ROLES = {"master", "musician"}
+VALID_ROLES = {"master", "musician", "foh", "monitor"}
 MAX_USERS = 20
 MAX_AUX = 16
 MAX_CHANNELS = 48

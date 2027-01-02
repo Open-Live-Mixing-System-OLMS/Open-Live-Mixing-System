@@ -76,6 +76,11 @@ struct MeterSnapshot {
     float master_lim_gr{1.0f};
     float monitor_l_peak{0.0f};
     float monitor_r_peak{0.0f};
+    // Dormant ADR-014 internal telemetry (ShmMeterPayload ABI v1 remains unchanged)
+    float ch_mon_peak[48]{};
+    float talkback_b_peak{0.0f};
+    float monitor_b_l_peak{0.0f};
+    float monitor_b_r_peak{0.0f};
 };
 
 // Complete 48ch/48bus clean-room OLMS Gate 2.5 RT audio graph:
@@ -176,6 +181,15 @@ public:
         return (slot < kNumFx) ? net_inserts_[slot].fallback_events.load(std::memory_order_relaxed) : 0u;
     }
 
+    // Dormant ADR-014 FOH/MON Split & latency metadata helpers
+    void clone_foh_to_mon(uint32_t ch) noexcept;
+    void clone_all_foh_to_mon() noexcept;
+    uint32_t get_insert_latency_samples(dsp::InsertPointId id, uint32_t index) const noexcept;
+    bool channel_has_active_aux_send(uint32_t ch) const noexcept;
+    bool is_channel_aux_unprotected(uint32_t ch) const noexcept;
+    uint64_t mon_split_mask_rt() const noexcept { return mon_split_mask_rt_; }
+    uint64_t mon_active_mask_rt() const noexcept { return mon_active_mask_rt_; }
+
     bool is_main_stage_pdc_active() const noexcept { return stage_main_pdc_active_; }
     uint32_t main_stage_max_latency() const noexcept { return main_stage_max_lat_; }
     uint32_t mtx_stage_max_latency() const noexcept { return mtx_stage_max_lat_; }
@@ -225,6 +239,7 @@ public:
 
     // Accessors for targeted unit tests
     dsp::ChannelStrip& strip(uint32_t ch) noexcept { return strips_[ch]; }
+    dsp::ChannelStrip& mon_strip(uint32_t ch) noexcept { return mon_strips_[ch]; }
     dsp::BusStrip& aux_strip(uint32_t i) noexcept { return aux_strips_[i]; }
     dsp::BusStrip& grp_strip(uint32_t i) noexcept { return grp_strips_[i]; }
     dsp::BusStrip& mtx_strip(uint32_t i) noexcept { return mtx_strips_[i]; }
@@ -233,7 +248,9 @@ public:
     dsp::BusStrip& media_a_strip() noexcept { return media_a_strip_; }
     dsp::BusStrip& media_b_strip() noexcept { return media_b_strip_; }
     dsp::BusStrip& talkback_strip() noexcept { return talkback_strip_; }
+    dsp::BusStrip& talkback_b_strip() noexcept { return talkback_b_strip_; }
     dsp::BusStrip& monitor_strip() noexcept { return monitor_strip_; }
+    dsp::BusStrip& monitor_b_strip() noexcept { return monitor_b_strip_; }
     matrix::SparseMatrix& matrix() noexcept { return matrix_; }
     fx::StereoFxRack& fx_rack() noexcept { return fx_rack_; }
 
@@ -278,7 +295,11 @@ private:
     void mix_vsc_input(uint32_t ch, const float* live, float* dst, uint32_t nframes) noexcept;
     void update_output_safety_ramp(float target, uint32_t nframes) noexcept;
     void recompute_stage_pdc() noexcept;
-    control::ErrorCode check_latency_policy(dsp::InsertPointId id, uint32_t latency_samples) const noexcept;
+    control::ErrorCode check_latency_policy(dsp::InsertPointId id,
+                                            uint32_t index,
+                                            uint32_t latency_samples) const noexcept;
+    void run_split_xfade_channel(uint32_t ch, const float* foh_aux_src, uint32_t nframes) noexcept;
+    void update_fx_mon_main_mask() noexcept;
 
     EngineConfig cfg_{};
     size_t logical_sends_{0};
@@ -309,8 +330,27 @@ private:
     float vsc_step_[kNumChannels]{};
     uint32_t vsc_rem_[kNumChannels]{};
 
+    // Dormant ADR-014 FOH/MON Split & Dual-Desk RT state (0% CPU when unused)
+    uint64_t mon_split_mask_rt_{0};
+    uint64_t mon_active_mask_rt_{0}; // stays set during 5-10 ms fade-out
+    float split_xfade_cur_[kNumChannels]{};
+    float split_xfade_tgt_[kNumChannels]{};
+    float split_xfade_step_[kNumChannels]{};
+    uint32_t split_xfade_rem_[kNumChannels]{};
+    control::AuxTapPoint aux_tap_rt_[kNumChannels]{};
+    control::MonChannelConfig prev_mon_cfg_[kNumChannels]{};
+    std::atomic<uint64_t> pending_mon_clone_mask_{0};
+    control::ConsoleMode console_mode_rt_{control::ConsoleMode::SingleEngineer};
+    uint8_t fx_mon_mask_rt_{0};
+    uint16_t aux_mon_mask_rt_{0xFFFFu};
+    bool monitor_b_active_rt_{false};
+    bool talkback_b_active_rt_{false};
+    bool intercom_foh_to_mon_rt_{false};
+    bool intercom_mon_to_foh_rt_{false};
+
     // DSP objects (all pre-allocated off-RT)
     alignas(64) std::array<dsp::ChannelStrip, kNumChannels> strips_{};
+    alignas(64) std::array<dsp::ChannelStrip, kNumChannels> mon_strips_{};
     alignas(64) std::array<dsp::BusStrip, kNumAux> aux_strips_{};
     alignas(64) std::array<dsp::BusStrip, kNumGroups> grp_strips_{};
     alignas(64) std::array<dsp::BusStrip, kNumMatrix> mtx_strips_{};
@@ -319,7 +359,9 @@ private:
     dsp::BusStrip media_a_strip_{};
     dsp::BusStrip media_b_strip_{};
     dsp::BusStrip talkback_strip_{};
+    dsp::BusStrip talkback_b_strip_{};
     dsp::BusStrip monitor_strip_{};
+    dsp::BusStrip monitor_b_strip_{};
 
     std::array<dsp::StereoInsertSlot, kNumFx> fx_pre_insert_{};
     std::array<dsp::StereoInsertSlot, kNumFx> fx_post_insert_{};
@@ -351,13 +393,18 @@ private:
     alignas(64) float vsc_buf_[kNumChannels][kMaxBlock]{};
     alignas(64) float ch_mix_in_[kNumChannels][kMaxBlock]{};
     alignas(64) float ch_pre_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_pre_ins_[kNumChannels][kMaxBlock]{};
     alignas(64) float ch_post_[kNumChannels][kMaxBlock]{};
     alignas(64) float ch_post_pdc_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_mon_pre_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_mon_post_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_aux_blend_[kNumChannels][kMaxBlock]{};
     alignas(64) float media_a_post_[2][kMaxBlock]{};
     alignas(64) float media_a_pdc_[2][kMaxBlock]{};
     alignas(64) float media_b_post_[2][kMaxBlock]{};
     alignas(64) float media_b_pdc_[2][kMaxBlock]{};
     alignas(64) float talkback_post_[kMaxBlock]{};
+    alignas(64) float talkback_b_post_[kMaxBlock]{};
     alignas(64) float aux_in_[kNumAux][kMaxBlock]{};
     alignas(64) float aux_post_[kNumAux][kMaxBlock]{};
     alignas(64) float grp_in_[kNumGroups * 2][kMaxBlock]{};
@@ -372,9 +419,14 @@ private:
     alignas(64) float master_post_[2][kMaxBlock]{};
     alignas(64) float mon_in_[2][kMaxBlock]{};
     alignas(64) float mon_post_[2][kMaxBlock]{};
+    alignas(64) float mon_b_in_[2][kMaxBlock]{};
+    alignas(64) float mon_b_post_[2][kMaxBlock]{};
     alignas(64) float silence_buf_[kMaxBlock]{};
 
     const float* matrix_src_ptrs_[matrix::layout::kNumSrc]{};
+    const float* matrix_src_ptrs_aux_[matrix::layout::kNumSrc]{};
+    const float* matrix_src_ptrs_foh_aux_[matrix::layout::kNumSrc]{};
+    const float* matrix_src_ptrs_fx_mon_[matrix::layout::kNumSrc]{};
     const float* matrix_src_ptrs_main_[matrix::layout::kNumSrc]{};
     float* matrix_dst_ptrs_[matrix::layout::kNumDst]{};
 };

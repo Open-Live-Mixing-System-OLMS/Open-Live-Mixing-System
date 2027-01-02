@@ -1216,8 +1216,11 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                             let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthenticated" }).to_string());
                             continue;
                         };
-                        let mode = state.ipc.snapshot.read().await.mode();
-                        if let Err(e) = state.auth.authorize_param(s, param_id, mode) {
+                        let (mode, aux_mask) = {
+                            let sg = state.ipc.snapshot.read().await;
+                            (sg.mode(), sg.aux_mon_mask)
+                        };
+                        if let Err(e) = state.auth.authorize_param_with_aux_mask(s, param_id, mode, aux_mask) {
                             let _ = ctrl_tx.try_send(json!({ "type": "error", "error": e.as_str() }).to_string());
                             continue;
                         }
@@ -1239,11 +1242,14 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                             let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthenticated" }).to_string());
                             continue;
                         };
-                        let mode = state.ipc.snapshot.read().await.mode();
+                        let (mode, aux_mask) = {
+                            let sg = state.ipc.snapshot.read().await;
+                            (sg.mode(), sg.aux_mon_mask)
+                        };
                         let mut valid = Vec::with_capacity(params.len());
                         let mut denied = false;
                         for pair in params {
-                            if state.auth.authorize_param(s, pair.param_id, mode).is_err() {
+                            if state.auth.authorize_param_with_aux_mask(s, pair.param_id, mode, aux_mask).is_err() {
                                 denied = true;
                                 break;
                             }

@@ -361,3 +361,9 @@ target_include_directories(test_p3_plugin_rack PRIVATE "${CMAKE_CURRENT_SOURCE_D
 target_compile_options(test_p3_plugin_rack PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(test_p3_plugin_rack PRIVATE olms_engine_core)
 
+# ADR-014 FOH/MON Split, Dual-Desk & DSP Farm latency guardrail test
+add_executable(test_adr014_foh_mon_split tests/test_adr014_foh_mon_split.cpp)
+target_include_directories(test_adr014_foh_mon_split PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_adr014_foh_mon_split PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_adr014_foh_mon_split PRIVATE olms_engine_core)
+

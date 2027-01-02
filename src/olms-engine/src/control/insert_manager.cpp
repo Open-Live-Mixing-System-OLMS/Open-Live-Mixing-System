@@ -60,8 +60,17 @@ bool InsertManager::parse_insert_code(const std::string& code, dsp::InsertPointI
         {"INS-MED-01",  dsp::InsertPointId::MED_01},
         {"INS-MED-02",  dsp::InsertPointId::MED_02},
         {"INS-TB-01",   dsp::InsertPointId::TB_01},
-        {"INS-MON-01",  dsp::InsertPointId::MON_01},
-        {"INS-MON-02",  dsp::InsertPointId::MON_02},
+        {"INS-MON-01",    dsp::InsertPointId::MON_01},
+        {"INS-MON-02",    dsp::InsertPointId::MON_02},
+        {"INS-MON-CH-01", dsp::InsertPointId::MON_CH_01},
+        {"INS-MON-CH-02", dsp::InsertPointId::MON_CH_02},
+        {"INS-MON-CH-03", dsp::InsertPointId::MON_CH_03},
+        {"INS-MON-CH-04", dsp::InsertPointId::MON_CH_04},
+        {"INS-MON-CH-05", dsp::InsertPointId::MON_CH_05},
+        {"INS-MON-CH-06", dsp::InsertPointId::MON_CH_06},
+        {"INS-TB-B-01",   dsp::InsertPointId::TB_B_01},
+        {"INS-MON-B-01",  dsp::InsertPointId::MON_B_01},
+        {"INS-MON-B-02",  dsp::InsertPointId::MON_B_02},
     };
     for (const auto& kv : kTable) {
         if (code == kv.name) {
@@ -83,6 +92,13 @@ bool InsertManager::is_mono_insert(dsp::InsertPointId id) noexcept {
         case dsp::InsertPointId::AUX_01:
         case dsp::InsertPointId::AUX_02:
         case dsp::InsertPointId::TB_01:
+        case dsp::InsertPointId::MON_CH_01:
+        case dsp::InsertPointId::MON_CH_02:
+        case dsp::InsertPointId::MON_CH_03:
+        case dsp::InsertPointId::MON_CH_04:
+        case dsp::InsertPointId::MON_CH_05:
+        case dsp::InsertPointId::MON_CH_06:
+        case dsp::InsertPointId::TB_B_01:
             return true;
         default:
             return false;

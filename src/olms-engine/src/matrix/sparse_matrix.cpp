@@ -105,9 +105,14 @@ bool SparseMatrix::is_route_allowed(uint32_t src_idx, uint32_t dst_idx) noexcept
     const bool dst_is_mtx = (dst_idx >= kDstMatrixBase && dst_idx < kDstMainL);
     const bool dst_is_main = (dst_idx == kDstMainL || dst_idx == kDstMainR);
 
-    // TalkBack: ONLY Aux and Matrix (hard isolation from Main Mix, Group, FX)
+    // TalkBack A: ONLY Aux and Matrix (hard isolation from Main Mix, Group, FX)
     if (src_idx == kSrcTalkback) {
         return dst_is_aux || dst_is_mtx;
+    }
+
+    // TalkBack B (ADR-014): STRICTLY Aux 1..16 only (never Main, Master, Group, FX, Matrix)
+    if (src_idx == kSrcTalkbackB) {
+        return dst_is_aux;
     }
 
     // Media A/B: ONLY Aux, Matrix, Main Mix (strictly excluded from FX and Group)
@@ -125,9 +130,9 @@ bool SparseMatrix::is_route_allowed(uint32_t src_idx, uint32_t dst_idx) noexcept
         return dst_is_mtx;
     }
 
-    // FX returns feed Main Mix and Matrix only (no FX->FX feedback)
+    // FX returns feed Main Mix, Matrix, and Aux (for ADR-014 MON-assigned FX; no FX->FX feedback)
     if (src_idx >= kSrcFxBase && src_idx < kSrcMainL) {
-        return dst_is_main || dst_is_mtx;
+        return dst_is_main || dst_is_mtx || dst_is_aux;
     }
 
     // Groups feed Main Mix and Matrix only
@@ -460,7 +465,7 @@ SparseMatrix::build_canonical_48x48_routing(size_t* out_logical_sends) {
         specs.push_back({kSrcMediaBR, kDstMatrixBase + m * 2 + 1, 0.0f});
     }
 
-    // TalkBack -> Aux 1..16 (pre-fader, default 0.0f) and Matrix 1..8 (default 0.0f).
+    // TalkBack A -> Aux 1..16 (pre-fader, default 0.0f) and Matrix 1..8 (default 0.0f).
     // Strictly ZERO routes to Main Mix, Group, or FX.
     for (uint32_t aux = 0; aux < 16; ++aux) {
         specs.push_back({kSrcTalkback, kDstAuxBase + aux, 0.0f});
@@ -468,6 +473,19 @@ SparseMatrix::build_canonical_48x48_routing(size_t* out_logical_sends) {
     for (uint32_t m = 0; m < 8; ++m) {
         specs.push_back({kSrcTalkback, kDstMatrixBase + m * 2,     0.0f});
         specs.push_back({kSrcTalkback, kDstMatrixBase + m * 2 + 1, 0.0f});
+    }
+
+    // Dormant ADR-014: TalkBack B -> Aux 1..16 only (default 0.0f; zero routes to Main/Grp/FX/Mtx).
+    for (uint32_t aux = 0; aux < 16; ++aux) {
+        specs.push_back({kSrcTalkbackB, kDstAuxBase + aux, 0.0f});
+    }
+
+    // Dormant ADR-014: FX 1..8 L/R -> Aux 1..16 (default 0.0f, 0% CPU when muted/inactive).
+    for (uint32_t f = 0; f < 8; ++f) {
+        for (uint32_t aux = 0; aux < 16; ++aux) {
+            specs.push_back({kSrcFxBase + f * 2,     kDstAuxBase + aux, 0.0f});
+            specs.push_back({kSrcFxBase + f * 2 + 1, kDstAuxBase + aux, 0.0f});
+        }
     }
 
     if (out_logical_sends) {

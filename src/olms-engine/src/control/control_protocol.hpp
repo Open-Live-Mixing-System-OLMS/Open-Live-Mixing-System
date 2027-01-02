@@ -47,25 +47,40 @@ enum class ParamDomain : uint8_t {
     Talkback = 9,
     Monitor  = 10,
     Vca      = 11,
-    MuteGrp  = 12,
-    Send     = 13,
+    MuteGrp    = 12,
+    Send       = 13,
+    // Additive ADR-014 FOH/MON Split & Dual-Desk domains
+    MonChannel = 14,
+    MonitorB   = 15,
+    TalkbackB  = 16,
+    Console    = 17,
 };
 
 enum class ParamField : uint8_t {
-    FaderGain    = 1,
-    TrimGain     = 2,
-    Pan          = 3,
-    Mute         = 4,
-    SoloPfl      = 5,
-    SoloAfl      = 6,
-    Polarity     = 7,
-    VscPlayback  = 8,
-    StripOrder   = 9,
-    Dim          = 10,
-    Active       = 11,
-    SendGain     = 12,
-    PanLaw       = 13,
-    EqBypass     = 14,
+    FaderGain        = 1,
+    TrimGain         = 2,
+    Pan              = 3,
+    Mute             = 4,
+    SoloPfl          = 5,
+    SoloAfl          = 6,
+    Polarity         = 7,
+    VscPlayback      = 8,
+    StripOrder       = 9,
+    Dim              = 10,
+    Active           = 11,
+    SendGain         = 12,
+    PanLaw           = 13,
+    EqBypass         = 14,
+    // Additive ADR-014 fields
+    MonSplit         = 15,
+    MonMuteLinked    = 16,
+    AuxTapPoint      = 17,
+    ConsoleMode      = 18,
+    FxAssignMon      = 19,
+    IntercomFohToMon = 20,
+    IntercomMonToFoh = 21,
+    FxAuxSend        = 22,
+    AuxAssignMon     = 23,
 };
 
 inline constexpr uint32_t make_param_id(ParamDomain dom,
@@ -110,6 +125,9 @@ enum class CtrlOpcode : uint16_t {
     VscClose            = 16,
     VscSeek             = 17,
     GetMultitrackStatus = 18,
+    // Additive ADR-014 opcodes
+    CloneFohToMon       = 19,
+    GetInsertLatency    = 20,
     ReplyOk             = 100,
     ReplyErr        = 101,
 };
@@ -198,13 +216,23 @@ enum class SceneChunkKind : uint32_t {
     Global      = 3, // 1 GlobalSceneState (92 B)
     MatrixGains = 4, // float matrix_gains[0..matrix_send_count] (raw CSR table)
     ChAuxSends  = 5, // float ch_aux[ch * 16 + aux] (768 canonical ch->aux sends)
+    MonChannels = 6, // 48 MonChannelStateItem (16 B each)
+    DualDeskAux = 7, // 1 DualDeskAuxState (24 B)
 };
 
-static constexpr uint32_t kSceneFlagChMute     = 1u << 0;
-static constexpr uint32_t kSceneFlagChSoloPfl  = 1u << 1;
-static constexpr uint32_t kSceneFlagChSoloAfl  = 1u << 2;
-static constexpr uint32_t kSceneFlagChPolarity = 1u << 3;
-static constexpr uint32_t kSceneFlagChVsc      = 1u << 4;
+static constexpr uint32_t kSceneFlagChMute          = 1u << 0;
+static constexpr uint32_t kSceneFlagChSoloPfl       = 1u << 1;
+static constexpr uint32_t kSceneFlagChSoloAfl       = 1u << 2;
+static constexpr uint32_t kSceneFlagChPolarity      = 1u << 3;
+static constexpr uint32_t kSceneFlagChVsc           = 1u << 4;
+static constexpr uint32_t kSceneFlagChMonSplit      = 1u << 5;
+static constexpr uint32_t kSceneFlagChMonMuteLinked = 1u << 6;
+static constexpr uint32_t kSceneFlagChMonMute       = 1u << 7;
+
+static constexpr uint32_t kDualFlagMonitorBActive   = 1u << 0;
+static constexpr uint32_t kDualFlagTalkbackBActive  = 1u << 1;
+static constexpr uint32_t kDualFlagIntercomFohToMon = 1u << 2;
+static constexpr uint32_t kDualFlagIntercomMonToFoh = 1u << 3;
 
 static constexpr uint32_t kSceneFlagBusActive  = 1u << 0;
 static constexpr uint32_t kSceneFlagBusMute    = 1u << 1;
@@ -234,7 +262,8 @@ struct ChannelStateItem {
     uint16_t mg_mask;
     uint8_t order;
     uint8_t flags;
-    uint16_t reserved;
+    uint8_t aux_tap;
+    uint8_t mon_flags;
 };
 
 struct BusStateItem {
@@ -252,16 +281,59 @@ struct GlobalSceneState {
     uint8_t monitor_dim;
     uint8_t monitor_mute;
     uint8_t global_pan_law;
-    uint8_t reserved0;
+    uint8_t console_mode; // ADR-014: 0=SingleEngineer, 1=DualEngineer
     uint16_t active_mute_groups;
-    uint16_t reserved1;
+    uint16_t fx_mon_mask; // ADR-014: bit f = FX slot f assigned to MON
     uint32_t ch_stereo_link;
     uint32_t aux_stereo_link;
     uint32_t ramp_samples;
     uint32_t matrix_send_count;
     float vca_gain[12];
     uint8_t vca_mute[12];
-    uint32_t reserved2;
+    uint32_t dual_desk_flags; // kDualFlag*
+};
+
+// Additive ADR-014 payloads & snapshot structs
+struct CloneFohToMonPayload {
+    uint32_t channel; // 0..47 when clone_all == 0
+    uint32_t clone_all;
+};
+
+struct InsertLatencyReq {
+    uint16_t insert_id;
+    uint16_t index;
+};
+
+struct InsertLatencyReply {
+    uint32_t latency_samples;
+    float latency_ms;
+    uint8_t aux_unprotected;
+    uint8_t allows_nonzero;
+    uint16_t reserved;
+};
+
+struct MonChannelStateItem {
+    float fader_gain;
+    float trim_gain;
+    uint8_t order;
+    uint8_t flags; // bit0=polarity, bit1=mute, bit2=solo_pfl, bit3=split_enabled, bit4=mute_linked
+    uint8_t aux_tap;
+    uint8_t reserved0;
+    uint32_t reserved1;
+};
+
+struct DualDeskAuxState {
+    float talkback_b_fader_gain;
+    float talkback_b_trim_gain;
+    float monitor_b_level_gain;
+    uint8_t console_mode;
+    uint8_t fx_mon_mask;
+    uint8_t monitor_b_dim;
+    uint8_t monitor_b_mute;
+    uint8_t talkback_b_mute;
+    uint8_t dual_desk_flags;
+    uint16_t aux_mon_mask; // bit a = Aux a assigned to MON (0=FOH)
+    uint32_t reserved1;
 };
 
 // Fixed-size POD mirror of MeterSnapshot for POSIX SHM SeqLock readers (Phase B).
@@ -316,6 +388,11 @@ static_assert(sizeof(GetSceneChunkReplyHeader) == 24, "GetSceneChunkReplyHeader 
 static_assert(sizeof(ChannelStateItem) == 20, "ChannelStateItem ABI mismatch");
 static_assert(sizeof(BusStateItem) == 20, "BusStateItem ABI mismatch");
 static_assert(sizeof(GlobalSceneState) == 92, "GlobalSceneState ABI mismatch");
+static_assert(sizeof(CloneFohToMonPayload) == 8, "CloneFohToMonPayload ABI mismatch");
+static_assert(sizeof(InsertLatencyReq) == 4, "InsertLatencyReq ABI mismatch");
+static_assert(sizeof(InsertLatencyReply) == 12, "InsertLatencyReply ABI mismatch");
+static_assert(sizeof(MonChannelStateItem) == 16, "MonChannelStateItem ABI mismatch");
+static_assert(sizeof(DualDeskAuxState) == 24, "DualDeskAuxState ABI mismatch");
 static_assert(sizeof(ShmMeterPayload) == 832, "ShmMeterPayload ABI mismatch");
 static_assert(sizeof(ShmMeterBlock) == 960, "ShmMeterBlock ABI mismatch");
 static_assert(offsetof(ShmMeterBlock, seq) == 64, "ShmMeterBlock::seq offset mismatch");

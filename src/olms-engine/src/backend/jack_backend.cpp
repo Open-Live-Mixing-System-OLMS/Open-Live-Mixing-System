@@ -134,12 +134,15 @@ int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
     bufs.media_a_in[1] = static_cast<const float*>(jack_port_get_buffer(self->media_a_in_[1], nframes));
     bufs.media_b_in[0] = static_cast<const float*>(jack_port_get_buffer(self->media_b_in_[0], nframes));
     bufs.media_b_in[1] = static_cast<const float*>(jack_port_get_buffer(self->media_b_in_[1], nframes));
-    bufs.talkback_in   = static_cast<const float*>(jack_port_get_buffer(self->talkback_in_, nframes));
+    bufs.talkback_in    = static_cast<const float*>(jack_port_get_buffer(self->talkback_in_, nframes));
+    bufs.talkback_b_in  = static_cast<const float*>(jack_port_get_buffer(self->talkback_b_in_, nframes));
 
-    bufs.master_out[0]  = static_cast<float*>(jack_port_get_buffer(self->master_out_[0], nframes));
-    bufs.master_out[1]  = static_cast<float*>(jack_port_get_buffer(self->master_out_[1], nframes));
-    bufs.monitor_out[0] = static_cast<float*>(jack_port_get_buffer(self->monitor_out_[0], nframes));
-    bufs.monitor_out[1] = static_cast<float*>(jack_port_get_buffer(self->monitor_out_[1], nframes));
+    bufs.master_out[0]    = static_cast<float*>(jack_port_get_buffer(self->master_out_[0], nframes));
+    bufs.master_out[1]    = static_cast<float*>(jack_port_get_buffer(self->master_out_[1], nframes));
+    bufs.monitor_out[0]   = static_cast<float*>(jack_port_get_buffer(self->monitor_out_[0], nframes));
+    bufs.monitor_out[1]   = static_cast<float*>(jack_port_get_buffer(self->monitor_out_[1], nframes));
+    bufs.monitor_b_out[0] = static_cast<float*>(jack_port_get_buffer(self->monitor_b_out_[0], nframes));
+    bufs.monitor_b_out[1] = static_cast<float*>(jack_port_get_buffer(self->monitor_b_out_[1], nframes));
     for (uint32_t a = 0; a < 16; ++a) {
         bufs.aux_out[a] = static_cast<float*>(jack_port_get_buffer(self->aux_out_[a], nframes));
     }
@@ -231,16 +234,21 @@ bool JackBackend::run(graph::MixerEngine& engine,
     media_a_in_[1] = reg("media_a_in_R", JackPortIsInput);
     media_b_in_[0] = reg("media_b_in_L", JackPortIsInput);
     media_b_in_[1] = reg("media_b_in_R", JackPortIsInput);
-    talkback_in_   = reg("talkback_in",  JackPortIsInput);
-    if (!media_a_in_[0] || !media_a_in_[1] || !media_b_in_[0] || !media_b_in_[1] || !talkback_in_) {
+    talkback_in_   = reg("talkback_in",   JackPortIsInput);
+    talkback_b_in_ = reg("talkback_b_in", JackPortIsInput);
+    if (!media_a_in_[0] || !media_a_in_[1] || !media_b_in_[0] || !media_b_in_[1] ||
+        !talkback_in_ || !talkback_b_in_) {
         return false;
     }
 
-    master_out_[0]  = reg("master_L",  JackPortIsOutput);
-    master_out_[1]  = reg("master_R",  JackPortIsOutput);
-    monitor_out_[0] = reg("monitor_L", JackPortIsOutput);
-    monitor_out_[1] = reg("monitor_R", JackPortIsOutput);
-    if (!master_out_[0] || !master_out_[1] || !monitor_out_[0] || !monitor_out_[1]) {
+    master_out_[0]    = reg("master_L",    JackPortIsOutput);
+    master_out_[1]    = reg("master_R",    JackPortIsOutput);
+    monitor_out_[0]   = reg("monitor_L",   JackPortIsOutput);
+    monitor_out_[1]   = reg("monitor_R",   JackPortIsOutput);
+    monitor_b_out_[0] = reg("monitor_b_L", JackPortIsOutput);
+    monitor_b_out_[1] = reg("monitor_b_R", JackPortIsOutput);
+    if (!master_out_[0] || !master_out_[1] || !monitor_out_[0] || !monitor_out_[1] ||
+        !monitor_b_out_[0] || !monitor_b_out_[1]) {
         return false;
     }
     for (uint32_t a = 0; a < 16; ++a) {

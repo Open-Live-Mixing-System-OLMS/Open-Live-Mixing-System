@@ -53,7 +53,8 @@ constexpr uint32_t kSrcGroupBase    = 101;  // 32
 constexpr uint32_t kSrcFxBase       = 133;  // 16
 constexpr uint32_t kSrcMainL        = 149;
 constexpr uint32_t kSrcMainR        = 150;
-constexpr uint32_t kNumSrc          = 151;
+constexpr uint32_t kSrcTalkbackB    = 151; // Dormant ADR-014 MON TalkBack (Aux only)
+constexpr uint32_t kNumSrc          = 152;
 
 constexpr uint32_t kDstAuxBase      = 0;    // 16
 constexpr uint32_t kDstGroupBase    = 16;   // 32

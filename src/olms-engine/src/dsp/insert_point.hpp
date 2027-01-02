@@ -50,8 +50,20 @@ enum class InsertPointId : uint16_t {
     MED_01  = 0x0901,
     MED_02  = 0x0902,
     TB_01   = 0x0A01,
-    MON_01  = 0x0B01,
-    MON_02  = 0x0B02,
+    MON_01    = 0x0B01,
+    MON_02    = 0x0B02,
+
+    // Dormant ADR-014 FOH/MON Split & Dual-Desk insert points (additive, strictly 0-latency).
+    // Kept outside canonical kNumInsertPointCodes (25).
+    MON_CH_01 = 0x0C01,
+    MON_CH_02 = 0x0C02,
+    MON_CH_03 = 0x0C03,
+    MON_CH_04 = 0x0C04,
+    MON_CH_05 = 0x0C05,
+    MON_CH_06 = 0x0C06,
+    TB_B_01   = 0x0D01,
+    MON_B_01  = 0x0E01,
+    MON_B_02  = 0x0E02,
 };
 
 static constexpr size_t kNumInsertPointCodes = 25;
@@ -81,8 +93,17 @@ inline constexpr const char* insert_point_code(InsertPointId id) noexcept {
         case InsertPointId::MED_01:  return "INS-MED-01";
         case InsertPointId::MED_02:  return "INS-MED-02";
         case InsertPointId::TB_01:   return "INS-TB-01";
-        case InsertPointId::MON_01:  return "INS-MON-01";
-        case InsertPointId::MON_02:  return "INS-MON-02";
+        case InsertPointId::MON_01:    return "INS-MON-01";
+        case InsertPointId::MON_02:    return "INS-MON-02";
+        case InsertPointId::MON_CH_01: return "INS-MON-CH-01";
+        case InsertPointId::MON_CH_02: return "INS-MON-CH-02";
+        case InsertPointId::MON_CH_03: return "INS-MON-CH-03";
+        case InsertPointId::MON_CH_04: return "INS-MON-CH-04";
+        case InsertPointId::MON_CH_05: return "INS-MON-CH-05";
+        case InsertPointId::MON_CH_06: return "INS-MON-CH-06";
+        case InsertPointId::TB_B_01:   return "INS-TB-B-01";
+        case InsertPointId::MON_B_01:  return "INS-MON-B-01";
+        case InsertPointId::MON_B_02:  return "INS-MON-B-02";
     }
     return "INS-UNKNOWN";
 }
@@ -117,9 +138,30 @@ inline constexpr bool insert_point_allows_nonzero_latency(InsertPointId id) noex
         case InsertPointId::TB_01:
         case InsertPointId::MON_01:
         case InsertPointId::MON_02:
+        case InsertPointId::MON_CH_01:
+        case InsertPointId::MON_CH_02:
+        case InsertPointId::MON_CH_03:
+        case InsertPointId::MON_CH_04:
+        case InsertPointId::MON_CH_05:
+        case InsertPointId::MON_CH_06:
+        case InsertPointId::TB_B_01:
+        case InsertPointId::MON_B_01:
+        case InsertPointId::MON_B_02:
             return false;
     }
     return false;
+}
+
+inline constexpr bool insert_point_is_foh_channel(InsertPointId id) noexcept {
+    const uint16_t v = static_cast<uint16_t>(id);
+    return v >= static_cast<uint16_t>(InsertPointId::CH_01) &&
+           v <= static_cast<uint16_t>(InsertPointId::CH_06);
+}
+
+inline constexpr bool insert_point_is_mon_channel(InsertPointId id) noexcept {
+    const uint16_t v = static_cast<uint16_t>(id);
+    return v >= static_cast<uint16_t>(InsertPointId::MON_CH_01) &&
+           v <= static_cast<uint16_t>(InsertPointId::MON_CH_06);
 }
 
 using MonoInsertFn   = void (*)(void* ctx, float* buf, uint32_t nframes) noexcept;

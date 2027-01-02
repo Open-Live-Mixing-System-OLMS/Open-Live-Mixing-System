@@ -44,6 +44,7 @@ pub struct ConsoleSnapshot {
     pub buses: Vec<BusStateItem>,
     pub ch_aux_sends: Vec<f32>,
     pub global: GlobalSceneState,
+    pub aux_mon_mask: u16,
 }
 
 impl Default for ConsoleSnapshot {
@@ -58,6 +59,7 @@ impl Default for ConsoleSnapshot {
             buses: vec![BusStateItem::default(); TOTAL_BUSES],
             ch_aux_sends: vec![0.0; TOTAL_CH_AUX_SENDS],
             global: GlobalSceneState::default(),
+            aux_mon_mask: 0xFFFF,
         }
     }
 }
@@ -190,12 +192,30 @@ impl EngineIpcClient {
         }
         ch_aux_sends.resize(TOTAL_CH_AUX_SENDS, 0.0);
 
+        let dd_req = GetSceneChunkReq {
+            kind: SceneChunkKind::DualDeskAux as u32,
+            start_idx: 0,
+            count: 1,
+        };
+        let aux_mon_mask = match self
+            .rpc_on_stream(&mut st, CtrlOpcode::GetSceneChunk, as_bytes(&dd_req))
+            .await
+        {
+            Ok(bytes) => decode_chunk_items::<crate::protocol::DualDeskAuxState>(&bytes)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|d| d.aux_mon_mask)
+                .unwrap_or(0xFFFF),
+            Err(_) => 0xFFFF,
+        };
+
         let snap = ConsoleSnapshot {
             summary,
             channels,
             buses,
             ch_aux_sends,
             global,
+            aux_mon_mask,
         };
         {
             let mut guard = self.stream.lock().await;
@@ -436,6 +456,38 @@ impl EngineIpcClient {
                     sc.ch_aux_sends[idx * NUM_AUX + sub] = value.max(0.0);
                 }
             }
+            ParamDomain::Console => {
+                if field == ParamField::ConsoleMode {
+                    let dual = value >= 0.5;
+                    sc.global.console_mode = if dual { 1 } else { 0 };
+                    let mask = crate::protocol::DUAL_FLAG_MONITOR_B_ACTIVE
+                        | crate::protocol::DUAL_FLAG_TALKBACK_B_ACTIVE;
+                    if dual {
+                        sc.global.dual_desk_flags |= mask;
+                    } else {
+                        sc.global.dual_desk_flags &= !mask;
+                    }
+                } else if field == ParamField::FxAssignMon && idx < 8 {
+                    if value >= 0.5 {
+                        sc.global.fx_mon_mask |= 1u16 << idx;
+                    } else {
+                        sc.global.fx_mon_mask &= !(1u16 << idx);
+                    }
+                } else if field == ParamField::AuxAssignMon && idx < 16 {
+                    if value >= 0.5 {
+                        sc.aux_mon_mask |= 1u16 << idx;
+                    } else {
+                        sc.aux_mon_mask &= !(1u16 << idx);
+                    }
+                } else if field == ParamField::IntercomFohToMon {
+                    let b = crate::protocol::DUAL_FLAG_INTERCOM_FOH_TO_MON;
+                    if value >= 0.5 { sc.global.dual_desk_flags |= b; } else { sc.global.dual_desk_flags &= !b; }
+                } else if field == ParamField::IntercomMonToFoh {
+                    let b = crate::protocol::DUAL_FLAG_INTERCOM_MON_TO_FOH;
+                    if value >= 0.5 { sc.global.dual_desk_flags |= b; } else { sc.global.dual_desk_flags &= !b; }
+                }
+            }
+            ParamDomain::MonChannel | ParamDomain::MonitorB | ParamDomain::TalkbackB => {}
         }
     }
 
