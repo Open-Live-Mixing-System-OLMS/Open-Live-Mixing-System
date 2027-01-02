@@ -96,3 +96,12 @@ OLMS_NET_TELEMETRY_PORT="8095"
 # Optional comma-separated secondary local ALSA cards (e.g. "hw:2,0") bridged via
 # zita-a2j/zita-j2a (-Q 48). Strictly confined to local USB nodes (ignored on --dsp-node).
 OLMS_NET_USB_SECONDARY_CARDS=""
+
+# Two-tier Core 0 mirroring (strictly separates Hot-Standby vs Warm-Standby):
+#   off                                = disabled (zero overhead)
+#   primary | standby                  = Hot-Standby AoIP (15 ms HB + audio takeover; USB-less dsp-node/plugin-rack ONLY)
+#   state-primary | state-standby      = Warm-Standby state-only mirror (audio_failover=0; master/dsp-node/plugin-rack)
+#                                        Complements OLMS-KEY for rapid USB swap today and future USB-to-AES67 HW adapters.
+OLMS_NET_REDUNDANCY_MODE="off"
+OLMS_NET_MIRROR_TARGET=""
+OLMS_NET_MIRROR_PORT="8096"

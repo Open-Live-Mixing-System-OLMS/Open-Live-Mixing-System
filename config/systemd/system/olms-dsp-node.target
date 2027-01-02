@@ -16,7 +16,7 @@
 
 [Unit]
 Description=OLMS Headless DSP Farm Node Target (zero Ardour, zero USB)
-Wants=olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-jack@net.service olms-dsp-node.service olms-aoip-bridge.service
+Wants=olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-jack@net.service olms-dsp-node.service olms-aoip-bridge.service olms-aoip-mirror.service
 After=multi-user.target network-online.target
 
 [Install]

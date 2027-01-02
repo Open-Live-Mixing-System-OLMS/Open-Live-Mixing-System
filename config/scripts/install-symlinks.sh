@@ -134,6 +134,9 @@ SYSTEMD_UNITS=(
     "olms-dsp-node.target"
     "olms-dsp-node.service"
     "olms-aoip-bridge.service"
+    "olms-aoip-mirror.service"
+    "olms-plugin-rack.service"
+    "olms-plugin-rack.target"
 )
 for unit in "${SYSTEMD_UNITS[@]}"; do
     install_item "${REPO_ROOT}/config/systemd/system/${unit}" "/etc/systemd/system/${unit}" 0644
@@ -162,6 +165,9 @@ LIB_EXEC_FILES=(
     "dsp-node-start.sh"
     "aoip-check.sh"
     "aoip-bridge.py"
+    "aoip-mirror-check.sh"
+    "aoip-mirror.py"
+    "plugin-rack-start.sh"
 )
 for f in "${LIB_EXEC_FILES[@]}"; do
     install_item "${REPO_ROOT}/lib/olms/${f}" "/usr/lib/olms/${f}" 0755

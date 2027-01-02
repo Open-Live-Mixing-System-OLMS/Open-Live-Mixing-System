@@ -1,0 +1,34 @@
+# Copyright (C) 2026 Francesco Nano
+#
+# This file is part of the Open Live Mixing System (OLMS).
+#
+# OLMS is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# Created with AI collaboration. Visit: https://openlivemixingsystem.org/
+
+[Unit]
+Description=OLMS Core 0 Hot-Standby AoIP & Warm-Standby State Mirror Service
+PartOf=olms-prod.target olms-dsp-node.target olms-plugin-rack.target
+After=network-online.target avahi-daemon.service
+
+[Service]
+Type=simple
+User=olms
+Group=audio
+Slice=system.slice
+AllowedCPUs=0
+Nice=5
+ExecCondition=/usr/lib/olms/aoip-mirror-check.sh
+ExecStart=/usr/bin/python3 /usr/lib/olms/aoip-mirror.py
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Restart=always
+RestartSec=1

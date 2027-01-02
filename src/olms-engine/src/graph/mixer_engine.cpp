@@ -557,10 +557,13 @@ control::ErrorCode MixerEngine::reconfigure_sample_rate(uint32_t sample_rate) no
     if (mode_.load(std::memory_order_acquire) != control::EngineMode::CONFIG) {
         return control::ErrorCode::LockedInShowMode;
     }
-    if (sample_rate != 44100 && sample_rate != 48000 && sample_rate != 96000) {
+    if (sample_rate != 44100 && sample_rate != 48000 && sample_rate != 88200 && sample_rate != 96000) {
         return control::ErrorCode::InvalidArgument;
     }
     cfg_.sample_rate = sample_rate;
+    for (uint32_t f = 0; f < kNumFx; ++f) {
+        net_inserts_[f].configure(sample_rate, 5, 16);
+    }
     return control::ErrorCode::Ok;
 }
 

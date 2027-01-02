@@ -345,6 +345,7 @@ target_link_libraries(olms-dsp-node PRIVATE
     olms_plugin_hosts
     olms_engine_core
     PkgConfig::JACK
+    PkgConfig::LIBLO
     Threads::Threads
 )
 add_dependencies(olms-dsp-node olms-plugin-sandbox)
@@ -353,3 +354,10 @@ add_dependencies(olms-dsp-node olms-plugin-sandbox)
 add_executable(test_p3_net_insert tests/test_p3_net_insert.cpp)
 target_include_directories(test_p3_net_insert PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(test_p3_net_insert PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+
+# P3-01 Block 4C: plugin-rack 44.1/48/88.2/96 kHz + Peak Headroom unit test
+add_executable(test_p3_plugin_rack tests/test_p3_plugin_rack.cpp)
+target_include_directories(test_p3_plugin_rack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_p3_plugin_rack PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_p3_plugin_rack PRIVATE olms_engine_core)
+

@@ -55,11 +55,33 @@ OSC_PORT = int(os.environ.get("OLMS_OSC_PORT", "3819"))
 NODES_FILE = Path(os.environ.get("OLMS_NODES_FILE", "/run/olms/nodes.json"))
 NETWORK_CONF = Path(os.environ.get("OLMS_NETWORK_CONF", "/etc/olms/network.conf"))
 DSP_NODE_STATUS = Path("/run/olms/dsp-node.json")
+MIRROR_STATUS = Path(os.environ.get("OLMS_MIRROR_STATUS_FILE", "/run/olms/mirror.json"))
 
 SPEED_OF_SOUND_M_PER_MS = 0.340  # 340 m/s -> 0.340 m/ms
 RATIO_RE = re.compile(r"ratio[:=\s]+([0-9]+\.[0-9]+)", re.IGNORECASE)
 
 g_stop = False
+
+
+def compute_rt_cpus() -> Set[int]:
+    """Match olms-cpu-shield.sh: Core 2+ on >=4c, {2} on 3c, {1} on 2c, else {0}."""
+    n = os.cpu_count() or 1
+    if n >= 4:
+        return set(range(2, n))
+    if n == 3:
+        return {2}
+    if n == 2:
+        return {1}
+    return {0}
+
+
+def _pin_affinity(cpus: Optional[Set[int]]) -> None:
+    if not cpus or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        os.sched_setaffinity(0, cpus)
+    except OSError:
+        pass
 
 
 def _handle_sig(_sig, _frame):
@@ -87,6 +109,9 @@ def load_shell_conf(path: Path) -> Dict[str, str]:
         "OLMS_NET_INSERT_SLOTS": "4",
         "OLMS_NET_TELEMETRY_PORT": "8095",
         "OLMS_NET_USB_SECONDARY_CARDS": "",
+        "OLMS_NET_REDUNDANCY_MODE": "off",
+        "OLMS_NET_MIRROR_TARGET": "",
+        "OLMS_NET_MIRROR_PORT": "8096",
     }
     if path.is_file():
         for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -353,9 +378,10 @@ def parse_avahi_peers(audio_nic: str, self_node_id: str) -> Dict[str, Dict[str, 
 class ManagedProc:
     """Non-blocking supervised subprocess with stdout/stderr ASRC ratio scraping."""
 
-    def __init__(self, key: str, cmd: List[str]):
+    def __init__(self, key: str, cmd: List[str], cpu_affinity: Optional[Set[int]] = None):
         self.key = key
         self.cmd = cmd
+        self.cpu_affinity = set(cpu_affinity) if cpu_affinity else None
         self.proc: Optional[subprocess.Popen] = None
         self.last_start = 0.0
         self.asrc_ratio: Optional[float] = None
@@ -370,6 +396,8 @@ class ManagedProc:
             return False
         self.last_start = now
         try:
+            aff = self.cpu_affinity
+            preexec = (lambda: _pin_affinity(aff)) if aff else None
             self.proc = subprocess.Popen(
                 self.cmd,
                 env=JACK_ENV,
@@ -377,6 +405,7 @@ class ManagedProc:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                preexec_fn=preexec,
             )
             if self.proc.stdout is not None:
                 fd = self.proc.stdout.fileno()
@@ -448,6 +477,8 @@ class AoipBridgeDaemon:
         self.netmanager_attempted = False
         self.last_cpu_tot, self.last_cpu_idle = read_cpu_sample()
         self.cpu_pct = 0.0
+        self.rt_cpus = compute_rt_cpus()
+        self.redundancy_mode = cfg.get("OLMS_NET_REDUNDANCY_MODE", "off")
         self.self_ip = get_nic_ipv4(self.audio_nic) or "127.0.0.1"
 
         self.telem_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -502,12 +533,14 @@ class AoipBridgeDaemon:
                         in_key,
                         ["zita-a2j", "-j", f"olms-usb-in-{safe}", "-d", dev,
                          "-r", "48000", "-p", "64", "-n", "3", "-Q", "48"],
+                        cpu_affinity=self.rt_cpus,
                     )
                 if out_key not in self.procs:
                     self.procs[out_key] = ManagedProc(
                         out_key,
                         ["zita-j2a", "-j", f"olms-usb-out-{safe}", "-d", dev,
                          "-r", "48000", "-p", "64", "-n", "3", "-Q", "48"],
+                        cpu_affinity=self.rt_cpus,
                     )
                 self.procs[in_key].ensure_running()
                 self.procs[out_key].ensure_running()
@@ -567,6 +600,15 @@ class AoipBridgeDaemon:
                     self.netmanager_attempted = True
 
         nj_clients = self._find_netjack_clients(ports)
+        def _nj_rank(item: Tuple[str, str, str]) -> Tuple[int, str]:
+            cname = item[0]
+            rmode = self.peers.get(cname, {}).get("redundancy_mode", "off")
+            if rmode == "primary":
+                return (0, cname)
+            if rmode == "standby":
+                return (2, cname)
+            return (1, cname)
+        nj_clients.sort(key=_nj_rank)
         pri_client = nj_clients[0] if len(nj_clients) >= 1 else None
         stb_client = nj_clients[1] if len(nj_clients) >= 2 else None
 
@@ -634,12 +676,14 @@ class AoipBridgeDaemon:
                     rx_key,
                     ["zita-n2j", "--jname", rx_name, "--chan", f"1..{ch_up}",
                      "--buff", str(self.zita_buff), self.self_ip, str(port_up)],
+                    cpu_affinity=self.rt_cpus,
                 )
             if tx_key not in self.procs and peer_ip:
                 self.procs[tx_key] = ManagedProc(
                     tx_key,
                     ["zita-j2n", "--jname", tx_name, "--chan", str(ch_dn),
                      "--24bit", "--ipv4", peer_ip, str(port_dn)],
+                    cpu_affinity=self.rt_cpus,
                 )
             if rx_key in self.procs:
                 self.procs[rx_key].ensure_running()
@@ -687,12 +731,14 @@ class AoipBridgeDaemon:
                 "zita_tx_master",
                 ["zita-j2n", "--jname", "olms-tx-master", "--chan", str(self.ch_up),
                  "--24bit", "--ipv4", master_ip, str(port_up)],
+                cpu_affinity=self.rt_cpus,
             )
         if "zita_rx_master" not in self.procs:
             self.procs["zita_rx_master"] = ManagedProc(
                 "zita_rx_master",
                 ["zita-n2j", "--jname", "olms-rx-master", "--chan", f"1..{self.ch_down}",
                  "--buff", str(self.zita_buff), self.self_ip, str(port_dn)],
+                cpu_affinity=self.rt_cpus,
             )
         self.procs["zita_tx_master"].ensure_running()
         self.procs["zita_rx_master"].ensure_running()
@@ -725,6 +771,12 @@ class AoipBridgeDaemon:
         else:
             est_ms = round((self.nj_lat + 1) * (64.0 / 48.0), 2)
 
+        mirror_info: Dict[str, object] = {}
+        if MIRROR_STATUS.is_file():
+            try:
+                mirror_info = json.loads(MIRROR_STATUS.read_text(encoding="utf-8"))
+            except Exception:
+                mirror_info = {}
         asrc_ratio = None
         for proc in self.procs.values():
             if proc.asrc_ratio is not None:
@@ -750,6 +802,9 @@ class AoipBridgeDaemon:
             "est_latency_ms": est_ms,
             "est_air_meters": round(est_ms * SPEED_OF_SOUND_M_PER_MS, 2),
             "mix_minus_excluded": self.mix_minus_applied,
+            "redundancy_mode": self.redundancy_mode,
+            "mirror_state": mirror_info.get("state", "off"),
+            "standby_ready": bool(mirror_info.get("standby_ready", False)),
         }
 
     def _broadcast_and_write(self, self_telem: Dict[str, object]) -> None:
@@ -788,6 +843,9 @@ class AoipBridgeDaemon:
                 "est_latency_ms": rt.get("est_latency_ms", 0.0),
                 "est_air_meters": rt.get("est_air_meters", 0.0),
                 "mix_minus_excluded": self.mix_minus_applied.get(nid, []),
+                "redundancy_mode": rt.get("redundancy_mode") or av.get("redundancy_mode", "off"),
+                "mirror_state": rt.get("mirror_state", "off"),
+                "standby_ready": bool(rt.get("standby_ready", False)),
             }
             nodes_list.append(entry)
 
@@ -808,7 +866,8 @@ class AoipBridgeDaemon:
         signal.signal(signal.SIGINT, _handle_sig)
         last_avahi = 0.0
         last_telem = 0.0
-        print(f"[aoip-bridge] Started (node={self.node_id}, role={self.role}, transport={self.transport}, nic={self.audio_nic})", flush=True)
+        _pin_affinity({0})
+        print(f"[aoip-bridge] Started (node={self.node_id}, role={self.role}, transport={self.transport}, nic={self.audio_nic}, rt_cpus={sorted(self.rt_cpus)})", flush=True)
 
         while not g_stop:
             now = time.monotonic()

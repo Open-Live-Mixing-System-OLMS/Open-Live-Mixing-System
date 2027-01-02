@@ -49,6 +49,10 @@ Options:
   --local-channels <range>     Slave local channels excluded from Master Mix-Minus
   --return-aux <1..15>         Master Aux index for Slave Band Mix return
   --usb-secondary <cards>      Local secondary ALSA cards for zita-ajbridge (-Q 48)
+  --redundancy <off|primary|standby|state-primary|state-standby>
+                               Hot-Standby AoIP (dsp-node/plugin-rack) or Warm-Standby state mirror (master+)
+  --mirror-target <node_id>    Paired primary node_id for standby mirroring
+  --mirror-port <port>         TCP sync port for AoIP mirroring (heartbeat = port+1)
   --ptp <off|auto|strict>      PTPv2 verification policy for net-check
   --preserve-ip                Keep current IPv4 address on audio-nic when applying
   --apply                      Save /etc/olms/network.conf AND apply runtime settings
@@ -76,7 +80,10 @@ CLI_ZITA_BUFF=""
 CLI_INSERT_SLOTS=""
 CLI_LOCAL_CH=""
 CLI_RET_AUX=""
-CLI_USB_SEC="" 
+CLI_USB_SEC=""
+CLI_REDUNDANCY=""
+CLI_MIRROR_TARGET=""
+CLI_MIRROR_PORT="" 
 CLI_PRESERVE_IP=0
 DO_APPLY=0
 DO_EMERGENCY=0
@@ -141,6 +148,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --usb-secondary)
             CLI_USB_SEC="$2"
+            shift 2
+            ;;
+        --redundancy)
+            CLI_REDUNDANCY="${2,,}"
+            shift 2
+            ;;
+        --mirror-target)
+            CLI_MIRROR_TARGET="$2"
+            shift 2
+            ;;
+        --mirror-port)
+            CLI_MIRROR_PORT="$2"
             shift 2
             ;;
         --ptp)
@@ -220,6 +239,7 @@ show_status() {
     echo "  ptp_mode       : ${OLMS_NET_PTP_MODE}"
     echo "  coalesce_usecs : ${OLMS_NET_COALESCE_USECS}"
     echo "  lab_allow_100m : ${OLMS_NET_LAB_ALLOW_100M}"
+    echo "  redundancy     : ${OLMS_NET_REDUNDANCY_MODE} (target=${OLMS_NET_MIRROR_TARGET:-<unset>}, port=${OLMS_NET_MIRROR_PORT})"
     if [[ -n "${resolved_audio}" ]]; then
         echo "--- Runtime state (${resolved_audio}) ---"
         ip -br addr show "${resolved_audio}" 2>/dev/null || true
@@ -273,7 +293,10 @@ fi
 [[ -n "${CLI_INSERT_SLOTS}" ]] && OLMS_NET_INSERT_SLOTS="${CLI_INSERT_SLOTS}"
 [[ -n "${CLI_LOCAL_CH}" ]] && OLMS_NET_SLAVE_LOCAL_CHANNELS="${CLI_LOCAL_CH}"
 [[ -n "${CLI_RET_AUX}" ]] && OLMS_NET_SLAVE_RETURN_AUX="${CLI_RET_AUX}"
-[[ -n "${CLI_USB_SEC}" ]] && OLMS_NET_USB_SECONDARY_CARDS="${CLI_USB_SEC}" 
+[[ -n "${CLI_USB_SEC}" ]] && OLMS_NET_USB_SECONDARY_CARDS="${CLI_USB_SEC}"
+[[ -n "${CLI_REDUNDANCY}" ]] && OLMS_NET_REDUNDANCY_MODE="${CLI_REDUNDANCY}"
+[[ -n "${CLI_MIRROR_TARGET}" ]] && OLMS_NET_MIRROR_TARGET="${CLI_MIRROR_TARGET}"
+[[ -n "${CLI_MIRROR_PORT}" ]] && OLMS_NET_MIRROR_PORT="${CLI_MIRROR_PORT}" 
 if [[ -n "${CLI_AOIP}" ]]; then
     case "${CLI_AOIP}" in
         on|1|true|yes)  OLMS_NET_AOIP_ACTIVE="1" ;;
@@ -305,6 +328,26 @@ case "${OLMS_NET_PTP_MODE}" in
     off|auto|strict) ;;
     *) log_err "Invalid ptp mode '${OLMS_NET_PTP_MODE}' (expected off|auto|strict)"; exit 1 ;;
 esac
+case "${OLMS_NET_REDUNDANCY_MODE}" in
+    off|primary|standby|state-primary|state-standby) ;;
+    *) log_err "Invalid redundancy mode '${OLMS_NET_REDUNDANCY_MODE}' (expected off|primary|standby|state-primary|state-standby)"; exit 1 ;;
+esac
+if [[ ! "${OLMS_NET_MIRROR_PORT}" =~ ^[0-9]+$ ]] || (( OLMS_NET_MIRROR_PORT < 1024 || OLMS_NET_MIRROR_PORT > 65534 )); then
+    log_err "Invalid mirror-port '${OLMS_NET_MIRROR_PORT}' (expected 1024..65534)"
+    exit 1
+fi
+if [[ "${OLMS_NET_REDUNDANCY_MODE}" == "primary" || "${OLMS_NET_REDUNDANCY_MODE}" == "standby" ]]; then
+    if [[ "${OLMS_NET_NODE_ROLE}" != "dsp-node" && "${OLMS_NET_NODE_ROLE}" != "plugin-rack" ]]; then
+        log_err "Hot-Standby AoIP (--redundancy ${OLMS_NET_REDUNDANCY_MODE}) is restricted strictly to USB-less dsp-node/plugin-rack roles (got '${OLMS_NET_NODE_ROLE}')."
+        log_err "For USB Master Warm-Standby state mirroring (no audio takeover), use: --redundancy state-primary|state-standby"
+        exit 1
+    fi
+elif [[ "${OLMS_NET_REDUNDANCY_MODE}" == "state-primary" || "${OLMS_NET_REDUNDANCY_MODE}" == "state-standby" ]]; then
+    if [[ "${OLMS_NET_NODE_ROLE}" != "master" && "${OLMS_NET_NODE_ROLE}" != "dsp-node" && "${OLMS_NET_NODE_ROLE}" != "plugin-rack" ]]; then
+        log_err "Warm-Standby state mirroring (--redundancy ${OLMS_NET_REDUNDANCY_MODE}) is not supported for role '${OLMS_NET_NODE_ROLE}'."
+        exit 1
+    fi
+fi
 
 # Resolve audio/control NICs from MAC if needed
 if [[ -z "${OLMS_NET_AUDIO_NIC}" && -n "${OLMS_NET_AUDIO_MAC}" ]]; then
@@ -428,7 +471,10 @@ OLMS_NET_SLAVE_LOCAL_CHANNELS="${OLMS_NET_SLAVE_LOCAL_CHANNELS}"
 OLMS_NET_SLAVE_RETURN_AUX="${OLMS_NET_SLAVE_RETURN_AUX}"
 OLMS_NET_INSERT_SLOTS="${OLMS_NET_INSERT_SLOTS}"
 OLMS_NET_TELEMETRY_PORT="${OLMS_NET_TELEMETRY_PORT}"
-OLMS_NET_USB_SECONDARY_CARDS="${OLMS_NET_USB_SECONDARY_CARDS}" 
+OLMS_NET_USB_SECONDARY_CARDS="${OLMS_NET_USB_SECONDARY_CARDS}"
+OLMS_NET_REDUNDANCY_MODE="${OLMS_NET_REDUNDANCY_MODE}"
+OLMS_NET_MIRROR_TARGET="${OLMS_NET_MIRROR_TARGET}"
+OLMS_NET_MIRROR_PORT="${OLMS_NET_MIRROR_PORT}"
 EOF_CONF
 )"
     if (( DRY_RUN )); then
@@ -574,6 +620,10 @@ write_avahi_service() {
     <txt-record>local_channels=${OLMS_NET_SLAVE_LOCAL_CHANNELS}</txt-record>
     <txt-record>return_aux=${OLMS_NET_SLAVE_RETURN_AUX}</txt-record>
     <txt-record>telemetry_port=${OLMS_NET_TELEMETRY_PORT}</txt-record>
+    <txt-record>redundancy_mode=${OLMS_NET_REDUNDANCY_MODE}</txt-record>
+    <txt-record>audio_failover=$([[ "${OLMS_NET_REDUNDANCY_MODE}" == "primary" || "${OLMS_NET_REDUNDANCY_MODE}" == "standby" ]] && echo 1 || echo 0)</txt-record>
+    <txt-record>mirror_target=${OLMS_NET_MIRROR_TARGET}</txt-record>
+    <txt-record>mirror_port=${OLMS_NET_MIRROR_PORT}</txt-record>
     <txt-record>version=${OLMS_VERSION}</txt-record>
   </service>
 </service-group>

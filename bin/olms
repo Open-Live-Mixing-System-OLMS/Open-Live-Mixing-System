@@ -89,6 +89,8 @@ Networking (AoIP / DSP Farm):
   net-check [args]        Run 6-check Network Doctor (/run/olms/network.json GREEN/YELLOW/RED)
   net-guide [args]        Generate offline checklists, OpenWrt UCI & switch reference cards
   dsp-node                Start headless USB-less DSP Farm node (--dsp-node, zero Ardour)
+  plugin-rack [opts]      Start standalone Live Rack (--backend, --sr, --slots)
+  mirror <action>         Control Core 0 AoIP node mirroring (start|stop|restart|status)
   slave                   Start local-audio stagebox Slave (zita-njbridge + Mix-Minus)
   aoip <action>           Control Core 0 AoIP auto-patcher (start|stop|status)
   nodes [--json]          Show 1 Hz AoIP DSP Farm & stagebox node telemetry
@@ -260,7 +262,7 @@ cmd_virtual() {
 cmd_idle() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-dsp-node.target olms-dsp-node.service olms-aoip-bridge.service olms-controllers.service olms-control-hub.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-plugin-rack.target olms-plugin-rack.service olms-dsp-node.target olms-dsp-node.service olms-aoip-mirror.service olms-aoip-bridge.service olms-controllers.service olms-control-hub.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     run_ctl restart olms-webui.service
     log_info "OLMS audio engine stopped (idle). Web UI active at $(olms_get_webui_url idle)."
@@ -269,7 +271,7 @@ cmd_idle() {
 cmd_stop() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-dsp-node.target olms-prod.target olms-dsp-node.service olms-aoip-bridge.service olms-player.service olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-plugin-rack.target olms-dsp-node.target olms-prod.target olms-plugin-rack.service olms-dsp-node.service olms-aoip-mirror.service olms-aoip-bridge.service olms-player.service olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     log_info "OLMS stopped cleanly (all services including Web UI)."
 }
@@ -319,7 +321,7 @@ EOF_PY
     local tls_ready="no"
     [[ -r /etc/olms/tls/olms.crt && -r /etc/olms/tls/olms.key ]] && tls_ready="yes"
     echo "  https_8443  : tls_cert=${tls_ready} (gateway=${mg_state:-inactive})"
-    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service olms-player.service; do
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service olms-player.service olms-aoip-bridge.service olms-aoip-mirror.service olms-dsp-node.service olms-plugin-rack.service; do
         printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
     done
 }
@@ -494,6 +496,42 @@ cmd_slave() {
     log_info "OLMS stagebox Slave active (zita-njbridge, independent local IEM clock)."
 }
 
+cmd_plugin_rack() {
+    local backend="alsa" sr="" slots=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --backend) backend="$2"; shift 2 ;;
+            --sr) sr="$2"; shift 2 ;;
+            --slots) slots="$2"; shift 2 ;;
+            *) log_err "Usage: olms plugin-rack [--backend alsa|dummy|net] [--sr 44100|48000|88200|96000] [--slots 1..32]"; exit 1 ;;
+        esac
+    done
+    case "${backend}" in alsa|dummy|net) ;; *) log_err "Invalid --backend '${backend}'"; exit 1 ;; esac
+    if [[ -n "${sr}" ]]; then
+        case "${sr}" in 44100|48000|88200|96000) ;; *) log_err "Invalid --sr '${sr}'"; exit 1 ;; esac
+        run_ctl set-environment OLMS_SAMPLE_RATE="${sr}"
+    fi
+    if [[ -n "${slots}" ]]; then
+        run_ctl set-environment OLMS_RACK_SLOTS="${slots}"
+    fi
+    run_ctl stop olms-prod.target olms-dsp-node.target olms-engine.service olms-ardour.service "olms-jack@*.service" || true
+    olms_update_status mode=plugin-rack engine=plugin-rack phase=03 ready=false message="Starting standalone OLMS Live Rack (${backend})..."
+    run_ctl start "olms-jack@${backend}.service" olms-plugin-rack.target
+    log_info "OLMS Live Rack active (backend=${backend}${sr:+, sr=${sr}}${slots:+, slots=${slots}})."
+}
+
+cmd_mirror() {
+    local action="${1:-status}"
+    case "${action}" in
+        start|stop|restart) run_ctl "${action}" olms-aoip-mirror.service ;;
+        status)
+            systemctl status olms-aoip-mirror.service --no-pager || true
+            [[ -f /run/olms/mirror.json ]] && cat /run/olms/mirror.json
+            ;;
+        *) log_err "Usage: olms mirror {start|stop|restart|status}"; exit 1 ;;
+    esac
+}
+
 cmd_aoip() {
     local action="${1:-status}"
     case "${action}" in
@@ -522,6 +560,9 @@ for n in d.get("nodes", []):
     lat = f"{n.get('est_latency_ms', 0):.2f}ms/{n.get('est_air_meters', 0):.2f}m"
     asrc = f"{n['asrc_ratio']:.6f}" if n.get("asrc_ratio") is not None else "-"
     print(f"{n.get('node_id','?'):<18} {n.get('role','?'):<15} {n.get('transport','?'):<14} {n.get('ip',''):<16} {n.get('state','?'):<10} {n.get('cpu_pct',0):>5.1f} {n.get('xruns',0):>5} {lat:>14} {asrc:>10}")
+    rm = n.get("redundancy_mode", "off")
+    if rm and rm != "off":
+        print(f"   -> Mirror: mode={rm} state={n.get('mirror_state','?')} ready={n.get('standby_ready',False)}")
     mm = n.get("mix_minus_excluded")
     if isinstance(mm, list) and mm:
         print(f"   -> Mix-Minus excluded local ch: {mm}")
@@ -534,6 +575,8 @@ EOF_ND
 
 case "${1:-}" in
     dsp-node|--dsp-node) shift; cmd_dsp_node "$@" ;;
+    plugin-rack|--plugin-rack) shift; cmd_plugin_rack "$@" ;;
+    mirror)       shift; cmd_mirror "$@" ;;
     slave)        shift; cmd_slave "$@" ;;
     aoip)         shift; cmd_aoip "$@" ;;
     nodes)        shift; cmd_nodes "$@" ;;

@@ -51,6 +51,10 @@ read -r CFG_BUFFER CFG_RATE CFG_DEPTH < <(read_active_cfg)
 
 BUFFER_CFG="${OLMS_BUFFER_CONFIG:-${CFG_BUFFER}}"
 SAMPLE_RATE="${OLMS_SAMPLE_RATE:-${CFG_RATE}}"
+case "${SAMPLE_RATE}" in
+    44100|48000|88200|96000) ;;
+    *) log_warn "Unsupported sample rate '${SAMPLE_RATE}'; defaulting to 48000 Hz."; SAMPLE_RATE=48000 ;;
+esac
 BIT_DEPTH="${OLMS_BIT_DEPTH:-${CFG_DEPTH}}"
 FRAMES="${BUFFER_CFG%%:*}"
 PERIODS="${BUFFER_CFG##*:}"
