@@ -244,6 +244,66 @@ int main(int, char** argv) {
                   rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
                   rp.size() == sizeof(olms::control::StateSummaryPayload),
               "GET_STATE_SUMMARY failed");
+
+        // Phase B: ParamDomain::Send (ch 2 -> aux 3), PanLaw, and GetSceneChunk (kinds 1..5)
+        olms::control::SetParamPayload snd_p{};
+        snd_p.param_id = olms::control::make_param_id(
+            olms::control::ParamDomain::Send, 2, 3, olms::control::ParamField::SendGain);
+        snd_p.value = 0.42f;
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::SetParam, 9, &snd_p, sizeof(snd_p), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "SET_PARAM SendGain failed");
+
+        olms::control::SetParamPayload pl_p{};
+        pl_p.param_id = olms::control::make_param_id(
+            olms::control::ParamDomain::Master, 0, 0, olms::control::ParamField::PanLaw);
+        pl_p.value = 2.0f; // -6.0 dB
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::SetParam, 10, &pl_p, sizeof(pl_p), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "SET_PARAM PanLaw failed");
+
+        olms::control::CommitScenePayload cp_mx{1};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::CommitScene, 11, &cp_mx, sizeof(cp_mx), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "COMMIT_SCENE with matrix failed");
+
+        olms::control::GetSceneChunkReq creq{static_cast<uint32_t>(olms::control::SceneChunkKind::Channels), 0, 48};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetSceneChunk, 12, &creq, sizeof(creq), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
+                  rp.size() == sizeof(olms::control::GetSceneChunkReplyHeader) + 48 * sizeof(olms::control::ChannelStateItem),
+              "GetSceneChunk Channels failed");
+        olms::control::ChannelStateItem ch0{};
+        std::memcpy(&ch0, rp.data() + sizeof(olms::control::GetSceneChunkReplyHeader), sizeof(ch0));
+        CHECK(std::fabs(ch0.fader_gain - 0.75f) < 1e-4f, "GetSceneChunk ch0 fader mismatch");
+
+        creq = {static_cast<uint32_t>(olms::control::SceneChunkKind::Buses), 0, 45};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetSceneChunk, 13, &creq, sizeof(creq), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
+                  rp.size() == sizeof(olms::control::GetSceneChunkReplyHeader) + 45 * sizeof(olms::control::BusStateItem),
+              "GetSceneChunk Buses failed");
+
+        creq = {static_cast<uint32_t>(olms::control::SceneChunkKind::Global), 0, 1};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetSceneChunk, 14, &creq, sizeof(creq), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
+                  rp.size() == sizeof(olms::control::GetSceneChunkReplyHeader) + sizeof(olms::control::GlobalSceneState),
+              "GetSceneChunk Global failed");
+        olms::control::GlobalSceneState gs{};
+        std::memcpy(&gs, rp.data() + sizeof(olms::control::GetSceneChunkReplyHeader), sizeof(gs));
+        CHECK(gs.global_pan_law == 2u, "GetSceneChunk Global pan_law mismatch");
+
+        creq = {static_cast<uint32_t>(olms::control::SceneChunkKind::MatrixGains), 0, 400};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetSceneChunk, 15, &creq, sizeof(creq), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk),
+              "GetSceneChunk MatrixGains failed");
+
+        creq = {static_cast<uint32_t>(olms::control::SceneChunkKind::ChAuxSends), 0, 384};
+        CHECK(unix_rpc(fd, olms::control::CtrlOpcode::GetSceneChunk, 16, &creq, sizeof(creq), rh, rp) &&
+                  rh.opcode == static_cast<uint16_t>(olms::control::CtrlOpcode::ReplyOk) &&
+                  rp.size() == sizeof(olms::control::GetSceneChunkReplyHeader) + 384 * sizeof(float),
+              "GetSceneChunk ChAuxSends failed");
+        float s_val = 0.0f;
+        std::memcpy(&s_val, rp.data() + sizeof(olms::control::GetSceneChunkReplyHeader) + (2 * 16 + 3) * sizeof(float), sizeof(float));
+        CHECK(std::fabs(s_val - 0.42f) < 1e-4f, "GetSceneChunk ChAuxSends[2,3] mismatch");
         close(fd);
         std::fprintf(stdout, "[PASS] AF_UNIX binary v1: ctrl_msgs=%u, SHOW lock & attach/detach OK\n",
                      server.ctrl_msgs_handled());

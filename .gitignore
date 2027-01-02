@@ -34,3 +34,5 @@ src/olms-engine/*.o
 src/olms-engine/*.a
 src/olms-control-hub/target/
 src/olms-engine/*.clap
+src/olms-control-hub/vendor/
+src/olms-control-hub/.cargo/config.toml

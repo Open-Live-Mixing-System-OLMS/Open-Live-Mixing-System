@@ -29,6 +29,7 @@
 
 #include "control/insert_manager.hpp"
 #include "graph/mixer_engine.hpp"
+#include "matrix/sparse_matrix.hpp"
 #include "rt/rt_utils.hpp"
 
 namespace olms::control {
@@ -292,8 +293,18 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
         case ParamDomain::Aux:      return (idx < kNumAux) ? apply_bus(sc.aux[idx]) : false;
         case ParamDomain::Group:    return (idx < kNumGroups) ? apply_bus(sc.grp[idx]) : false;
         case ParamDomain::Matrix:   return (idx < kNumMatrix) ? apply_bus(sc.mtx[idx]) : false;
-        case ParamDomain::MainMix:  return apply_bus(sc.main_mix);
-        case ParamDomain::Master:   return apply_bus(sc.master);
+        case ParamDomain::MainMix:
+            if (field == ParamField::PanLaw) {
+                sc.global_pan_law = static_cast<PanLaw>(std::clamp<int>(static_cast<int>(value), 0, 2));
+                return true;
+            }
+            return apply_bus(sc.main_mix);
+        case ParamDomain::Master:
+            if (field == ParamField::PanLaw) {
+                sc.global_pan_law = static_cast<PanLaw>(std::clamp<int>(static_cast<int>(value), 0, 2));
+                return true;
+            }
+            return apply_bus(sc.master);
         case ParamDomain::MediaA:   return apply_bus(sc.media_a);
         case ParamDomain::MediaB:   return apply_bus(sc.media_b);
         case ParamDomain::Talkback: return apply_bus(sc.talkback);
@@ -312,6 +323,19 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
             if (value >= 0.5f) sc.active_mute_groups |= static_cast<uint16_t>(1u << idx);
             else sc.active_mute_groups &= static_cast<uint16_t>(~(1u << idx));
             return true;
+        case ParamDomain::Send: {
+            if (field != ParamField::SendGain) return false;
+            const uint8_t sub = param_sub(param_id);
+            if (idx >= kNumChannels || sub >= kNumAux) return false;
+            const uint32_t m_idx = engine_.matrix().find_send_index(
+                matrix::layout::kSrcChPostBase + idx,
+                matrix::layout::kDstAuxBase + sub);
+            if (m_idx == matrix::SparseMatrix::kInvalidIndex || m_idx >= kMaxMatrixSends) {
+                return false;
+            }
+            sc.matrix_gains[m_idx] = (value < 0.0f) ? 0.0f : value;
+            return true;
+        }
         default:
             return false;
     }
@@ -440,6 +464,162 @@ void ControlHubServer::dispatch_frame(int fd,
             sp.cpu_load_pct = engine_.cpu_load_pct();
             sp.master_fader_gain = engine_.stage_scene().master.fader_gain;
             send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, &sp, sizeof(sp));
+            break;
+        }
+        case CtrlOpcode::GetSceneChunk: {
+            if (hdr.payload_len < sizeof(GetSceneChunkReq)) {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            GetSceneChunkReq req{};
+            std::memcpy(&req, payload, sizeof(req));
+            const auto& sc = engine_.stage_scene();
+            uint8_t buf[kCtrlMaxPayload]{};
+            GetSceneChunkReplyHeader rh{};
+            rh.kind = req.kind;
+            rh.scene_generation = engine_.committed_scene_generation();
+            size_t body_bytes = 0;
+
+            auto pack_bus = [](const BusConfig& b) noexcept -> BusStateItem {
+                BusStateItem it{};
+                it.fader_gain = b.fader_gain;
+                it.trim_gain = b.trim_gain;
+                it.pan = b.pan;
+                it.vca_mask = b.vca_mask;
+                it.mg_mask = b.mg_mask;
+                uint8_t fl = 0;
+                if (b.active) fl |= static_cast<uint8_t>(kSceneFlagBusActive);
+                if (b.mute) fl |= static_cast<uint8_t>(kSceneFlagBusMute);
+                if (b.solo_pfl) fl |= static_cast<uint8_t>(kSceneFlagBusSoloPfl);
+                if (b.solo_afl) fl |= static_cast<uint8_t>(kSceneFlagBusSoloAfl);
+                if (b.limiter_enabled) fl |= static_cast<uint8_t>(kSceneFlagBusLimiter);
+                it.flags = fl;
+                return it;
+            };
+
+            const auto kind = static_cast<SceneChunkKind>(req.kind);
+            if (kind == SceneChunkKind::Channels) {
+                const uint32_t total = kNumChannels;
+                const uint32_t start = std::min(req.start_idx, total);
+                const uint32_t max_items = static_cast<uint32_t>(
+                    (kCtrlMaxPayload - sizeof(GetSceneChunkReplyHeader)) / sizeof(ChannelStateItem));
+                const uint32_t req_cnt = (req.count == 0) ? total : req.count;
+                const uint32_t cnt = std::min({req_cnt, total - start, max_items});
+                rh.start_idx = start;
+                rh.count = cnt;
+                rh.total = total;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const auto& ch = sc.ch[start + i];
+                    ChannelStateItem it{};
+                    it.fader_gain = ch.fader_gain;
+                    it.trim_gain = ch.trim_gain;
+                    it.pan = ch.pan;
+                    it.vca_mask = ch.vca_mask;
+                    it.mg_mask = ch.mg_mask;
+                    it.order = static_cast<uint8_t>(ch.order);
+                    uint8_t fl = 0;
+                    if (ch.mute) fl |= static_cast<uint8_t>(kSceneFlagChMute);
+                    if (ch.solo_pfl) fl |= static_cast<uint8_t>(kSceneFlagChSoloPfl);
+                    if (ch.solo_afl) fl |= static_cast<uint8_t>(kSceneFlagChSoloAfl);
+                    if (ch.polarity_invert) fl |= static_cast<uint8_t>(kSceneFlagChPolarity);
+                    if (ch.vsc_playback) fl |= static_cast<uint8_t>(kSceneFlagChVsc);
+                    it.flags = fl;
+                    std::memcpy(buf + sizeof(rh) + i * sizeof(it), &it, sizeof(it));
+                }
+                body_bytes = cnt * sizeof(ChannelStateItem);
+            } else if (kind == SceneChunkKind::Buses) {
+                constexpr uint32_t kTotalBuses = kNumAux + kNumGroups + kNumMatrix + 5u;
+                const uint32_t start = std::min(req.start_idx, kTotalBuses);
+                const uint32_t max_items = static_cast<uint32_t>(
+                    (kCtrlMaxPayload - sizeof(GetSceneChunkReplyHeader)) / sizeof(BusStateItem));
+                const uint32_t req_cnt = (req.count == 0) ? kTotalBuses : req.count;
+                const uint32_t cnt = std::min({req_cnt, kTotalBuses - start, max_items});
+                rh.start_idx = start;
+                rh.count = cnt;
+                rh.total = kTotalBuses;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint32_t bi = start + i;
+                    BusStateItem it{};
+                    if (bi < kNumAux) it = pack_bus(sc.aux[bi]);
+                    else if (bi < kNumAux + kNumGroups) it = pack_bus(sc.grp[bi - kNumAux]);
+                    else if (bi < kNumAux + kNumGroups + kNumMatrix) it = pack_bus(sc.mtx[bi - kNumAux - kNumGroups]);
+                    else {
+                        const uint32_t tail = bi - (kNumAux + kNumGroups + kNumMatrix);
+                        if (tail == 0) it = pack_bus(sc.main_mix);
+                        else if (tail == 1) it = pack_bus(sc.master);
+                        else if (tail == 2) it = pack_bus(sc.media_a);
+                        else if (tail == 3) it = pack_bus(sc.media_b);
+                        else it = pack_bus(sc.talkback);
+                    }
+                    std::memcpy(buf + sizeof(rh) + i * sizeof(it), &it, sizeof(it));
+                }
+                body_bytes = cnt * sizeof(BusStateItem);
+            } else if (kind == SceneChunkKind::Global) {
+                GlobalSceneState gs{};
+                gs.monitor_level_gain = sc.monitor.level_gain;
+                gs.monitor_dim = sc.monitor.dim ? 1u : 0u;
+                gs.monitor_mute = sc.monitor.mute ? 1u : 0u;
+                gs.global_pan_law = static_cast<uint8_t>(sc.global_pan_law);
+                gs.active_mute_groups = sc.active_mute_groups;
+                gs.ch_stereo_link = sc.ch_stereo_link;
+                gs.aux_stereo_link = static_cast<uint32_t>(sc.aux_stereo_link);
+                gs.ramp_samples = sc.ramp_samples;
+                gs.matrix_send_count = sc.matrix_send_count;
+                for (uint32_t v = 0; v < kNumVca; ++v) {
+                    gs.vca_gain[v] = sc.vca[v].gain;
+                    gs.vca_mute[v] = sc.vca[v].mute ? 1u : 0u;
+                }
+                rh.start_idx = 0;
+                rh.count = 1;
+                rh.total = 1;
+                std::memcpy(buf + sizeof(rh), &gs, sizeof(gs));
+                body_bytes = sizeof(gs);
+            } else if (kind == SceneChunkKind::MatrixGains) {
+                const uint32_t total = std::min(sc.matrix_send_count, kMaxMatrixSends);
+                const uint32_t start = std::min(req.start_idx, total);
+                const uint32_t max_items = static_cast<uint32_t>(
+                    (kCtrlMaxPayload - sizeof(GetSceneChunkReplyHeader)) / sizeof(float));
+                const uint32_t req_cnt = (req.count == 0) ? max_items : req.count;
+                const uint32_t cnt = std::min({req_cnt, total - start, max_items});
+                rh.start_idx = start;
+                rh.count = cnt;
+                rh.total = total;
+                if (cnt > 0) {
+                    std::memcpy(buf + sizeof(rh), sc.matrix_gains + start, cnt * sizeof(float));
+                }
+                body_bytes = cnt * sizeof(float);
+            } else if (kind == SceneChunkKind::ChAuxSends) {
+                constexpr uint32_t kTotalSends = kNumChannels * kNumAux;
+                const uint32_t start = std::min(req.start_idx, kTotalSends);
+                const uint32_t max_items = static_cast<uint32_t>(
+                    (kCtrlMaxPayload - sizeof(GetSceneChunkReplyHeader)) / sizeof(float));
+                const uint32_t req_cnt = (req.count == 0) ? max_items : req.count;
+                const uint32_t cnt = std::min({req_cnt, kTotalSends - start, max_items});
+                rh.start_idx = start;
+                rh.count = cnt;
+                rh.total = kTotalSends;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const uint32_t flat = start + i;
+                    const uint32_t ch = flat / kNumAux;
+                    const uint32_t aux = flat % kNumAux;
+                    const uint32_t m_idx = engine_.matrix().find_send_index(
+                        matrix::layout::kSrcChPostBase + ch,
+                        matrix::layout::kDstAuxBase + aux);
+                    float g = 0.0f;
+                    if (m_idx != matrix::SparseMatrix::kInvalidIndex && m_idx < kMaxMatrixSends) {
+                        g = sc.matrix_gains[m_idx];
+                    }
+                    std::memcpy(buf + sizeof(rh) + i * sizeof(float), &g, sizeof(float));
+                }
+                body_bytes = cnt * sizeof(float);
+            } else {
+                ReplyErrPayload e{static_cast<uint32_t>(ErrorCode::InvalidArgument)};
+                send_reply(fd, CtrlOpcode::ReplyErr, hdr.seq, &e, sizeof(e));
+                return;
+            }
+            std::memcpy(buf, &rh, sizeof(rh));
+            send_reply(fd, CtrlOpcode::ReplyOk, hdr.seq, buf, static_cast<uint32_t>(sizeof(rh) + body_bytes));
             break;
         }
         default: {

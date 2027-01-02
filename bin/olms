@@ -109,6 +109,7 @@ ensure_prod_target_mode() {
     fi
     run_ctl start olms-prod.target
     run_ctl restart olms-webui.service
+        systemctl is-active --quiet olms-control-hub.service 2>/dev/null && run_ctl restart olms-control-hub.service || true
     run_ctl restart olms-controllers.service || true
 }
 
@@ -249,7 +250,7 @@ cmd_virtual() {
 cmd_idle() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-controllers.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-controllers.service olms-control-hub.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     run_ctl restart olms-webui.service
     log_info "OLMS audio engine stopped (idle). Web UI active at $(olms_get_webui_url idle)."
@@ -258,7 +259,7 @@ cmd_idle() {
 cmd_stop() {
     local port
     port="$(olms_get_webui_port)"
-    run_ctl stop olms-prod.target olms-media-gateway.service olms-controllers.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
+    run_ctl stop olms-prod.target olms-media-gateway.service olms-controllers.service olms-control-hub.service olms-webui.service olms-engine.service olms-ardour.service "olms-jack@*.service" olms-audio-prep.service olms-health-guard.service olms-irq-pinning.service olms-dma-latency.service olms-rt-tuning.service || true
     olms_update_status mode=idle phase=idle ready=false webui_port="${port}" missing_usb="" message="OLMS engine stopped (idle)."
     log_info "OLMS stopped cleanly (all services including Web UI)."
 }
@@ -308,7 +309,7 @@ EOF_PY
     local tls_ready="no"
     [[ -r /etc/olms/tls/olms.crt && -r /etc/olms/tls/olms.key ]] && tls_ready="yes"
     echo "  https_8443  : tls_cert=${tls_ready} (gateway=${mg_state:-inactive})"
-    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-controllers.service olms-media-gateway.service; do
+    for u in olms-rt-tuning.service olms-dma-latency.service olms-irq-pinning.service olms-health-guard.service olms-audio-prep.service olms-jack@alsa.service olms-jack@aloop.service olms-jack@dummy.service olms-engine.service olms-ardour.service olms-webui.service olms-control-hub.service olms-controllers.service olms-media-gateway.service; do
         printf "  %-28s %s\n" "${u}" "$(systemctl is-active "${u}" 2>/dev/null || true)"
     done
 }

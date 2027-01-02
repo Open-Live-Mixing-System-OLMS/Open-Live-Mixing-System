@@ -88,6 +88,9 @@ fi
 if [[ ! -e "${DESTDIR}/etc/olms/webui.conf" ]]; then
     install -m 0644 "${REPO_ROOT}/config/webui.conf.example" "${DESTDIR}/etc/olms/webui.conf"
 fi
+if [[ ! -e "${DESTDIR}/etc/olms/control-hub.conf" ]]; then
+    install -m 0644 "${REPO_ROOT}/config/control-hub.conf.example" "${DESTDIR}/etc/olms/control-hub.conf"
+fi
 if [[ ! -e "${DESTDIR}/etc/olms/auth.json" ]]; then
     install -m 0644 "${REPO_ROOT}/config/auth.json.example" "${DESTDIR}/etc/olms/auth.json"
 fi
@@ -118,6 +121,7 @@ SYSTEMD_UNITS=(
     "olms-engine.service"
     "olms-ardour.service"
     "olms-webui.service"
+    "olms-control-hub.service"
     "olms-controllers.service"
     "olms-media-gateway.service"
 )
@@ -140,6 +144,7 @@ LIB_EXEC_FILES=(
     "ardour-start.sh"
     "health-guard.sh"
     "webui-start.sh"
+    "control-hub-start.sh"
     "controller-bridge.py"
     "media-gateway-start.sh"
 )
@@ -165,6 +170,9 @@ if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-engine" ]]; then
 fi
 if [[ -x "${REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" ]]; then
     install_item "${REPO_ROOT}/src/olms-engine/build-release/olms-plugin-sandbox" "/usr/lib/olms/olms-plugin-sandbox" 0755
+fi
+if [[ -x "${REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub" ]]; then
+    install_item "${REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub" "/usr/lib/olms/olms-control-hub" 0755
 fi
 
 # Tools under /usr/share/olms/tools/

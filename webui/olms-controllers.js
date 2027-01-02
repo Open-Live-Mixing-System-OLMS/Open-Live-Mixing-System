@@ -23,6 +23,8 @@
 
 "use strict";
 
+const { Buffer } = typeof nativeRequire === "function" ? nativeRequire("buffer") : require("buffer");
+
 const DEFAULT_CTRL_DIR = process.env.OLMS_CONTROLLERS_DIR || "/etc/olms/controllers";
 const DEFAULT_CTRL_PORT = Number(process.env.OLMS_CTRL_OSC_PORT || "8001");
 

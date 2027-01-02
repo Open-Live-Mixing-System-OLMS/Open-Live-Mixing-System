@@ -39,6 +39,7 @@ OLMS_SPONSOR_MANIFEST_FILE="${OLMS_SPONSOR_MANIFEST_FILE:-/var/lib/olms/sponsor-
 OLMS_ENGINE_CONF="${OLMS_ENGINE_CONF:-/etc/olms/engine.conf}"
 OLMS_CONTROL_SOCK="${OLMS_CONTROL_SOCK:-/run/olms/control.sock}"
 OLMS_METER_SHM="${OLMS_METER_SHM:-/olms-meters}"
+OLMS_CONTROL_HUB_CONF="${OLMS_CONTROL_HUB_CONF:-/etc/olms/control-hub.conf}"
 OLMS_OSC_PORT="${OLMS_OSC_PORT:-3819}"
 
 export JACK_DEFAULT_SERVER="${JACK_DEFAULT_SERVER:-olms}"
@@ -102,6 +103,19 @@ resolve_olms_engine_bin() {
     fi
     if [[ -n "${OLMS_REPO_ROOT:-}" && -x "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-engine" ]]; then
         echo "${OLMS_REPO_ROOT}/src/olms-engine/build-release/olms-engine"
+        return 0
+    fi
+    return 1
+}
+
+
+resolve_olms_control_hub_bin() {
+    if [[ -x /usr/lib/olms/olms-control-hub ]]; then
+        echo "/usr/lib/olms/olms-control-hub"
+        return 0
+    fi
+    if [[ -n "${OLMS_REPO_ROOT:-}" && -x "${OLMS_REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub" ]]; then
+        echo "${OLMS_REPO_ROOT}/src/olms-control-hub/target/release/olms-control-hub"
         return 0
     fi
     return 1

@@ -18,6 +18,7 @@
 #define OLMS_ENGINE_CONTROL_PROTOCOL_HPP
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace olms::control {
@@ -99,6 +100,7 @@ enum class CtrlOpcode : uint16_t {
     DetachInsert    = 7,
     GetStateSummary = 8,
     Ping            = 9,
+    GetSceneChunk   = 10,
     ReplyOk         = 100,
     ReplyErr        = 101,
 };
@@ -157,6 +159,79 @@ struct ReplyErrPayload {
     uint32_t error_code; // olms::control::ErrorCode
 };
 
+// Paginated read-only scene snapshot (Phase B hydration, fits inside kCtrlMaxPayload=2048).
+enum class SceneChunkKind : uint32_t {
+    Channels    = 1, // 48 ChannelStateItem (20 B each)
+    Buses       = 2, // 45 BusStateItem: 16 aux, 16 grp, 8 mtx, main, master, media_a, media_b, tb
+    Global      = 3, // 1 GlobalSceneState (92 B)
+    MatrixGains = 4, // float matrix_gains[0..matrix_send_count] (raw CSR table)
+    ChAuxSends  = 5, // float ch_aux[ch * 16 + aux] (768 canonical ch->aux sends)
+};
+
+static constexpr uint32_t kSceneFlagChMute     = 1u << 0;
+static constexpr uint32_t kSceneFlagChSoloPfl  = 1u << 1;
+static constexpr uint32_t kSceneFlagChSoloAfl  = 1u << 2;
+static constexpr uint32_t kSceneFlagChPolarity = 1u << 3;
+static constexpr uint32_t kSceneFlagChVsc      = 1u << 4;
+
+static constexpr uint32_t kSceneFlagBusActive  = 1u << 0;
+static constexpr uint32_t kSceneFlagBusMute    = 1u << 1;
+static constexpr uint32_t kSceneFlagBusSoloPfl = 1u << 2;
+static constexpr uint32_t kSceneFlagBusSoloAfl = 1u << 3;
+static constexpr uint32_t kSceneFlagBusLimiter = 1u << 4;
+
+struct GetSceneChunkReq {
+    uint32_t kind;
+    uint32_t start_idx;
+    uint32_t count;
+};
+
+struct GetSceneChunkReplyHeader {
+    uint32_t kind;
+    uint32_t start_idx;
+    uint32_t count;
+    uint32_t total;
+    uint64_t scene_generation;
+};
+
+struct ChannelStateItem {
+    float fader_gain;
+    float trim_gain;
+    float pan;
+    uint16_t vca_mask;
+    uint16_t mg_mask;
+    uint8_t order;
+    uint8_t flags;
+    uint16_t reserved;
+};
+
+struct BusStateItem {
+    float fader_gain;
+    float trim_gain;
+    float pan;
+    uint16_t vca_mask;
+    uint16_t mg_mask;
+    uint8_t flags;
+    uint8_t reserved[3];
+};
+
+struct GlobalSceneState {
+    float monitor_level_gain;
+    uint8_t monitor_dim;
+    uint8_t monitor_mute;
+    uint8_t global_pan_law;
+    uint8_t reserved0;
+    uint16_t active_mute_groups;
+    uint16_t reserved1;
+    uint32_t ch_stereo_link;
+    uint32_t aux_stereo_link;
+    uint32_t ramp_samples;
+    uint32_t matrix_send_count;
+    float vca_gain[12];
+    uint8_t vca_mute[12];
+    uint32_t reserved2;
+};
+
 // Fixed-size POD mirror of MeterSnapshot for POSIX SHM SeqLock readers (Phase B).
 struct ShmMeterPayload {
     uint64_t block_counter;
@@ -191,6 +266,25 @@ struct ShmMeterBlock {
     alignas(64) std::atomic<uint64_t> seq; // even=stable, odd=writer active
     alignas(64) ShmMeterPayload payload;
 };
+
+// Compile-time ABI locks shared with Phase B Rust olms-control-hub.
+static_assert(sizeof(CtrlHeader) == 16, "CtrlHeader ABI mismatch");
+static_assert(sizeof(SetParamPayload) == 8, "SetParamPayload ABI mismatch");
+static_assert(sizeof(CommitScenePayload) == 4, "CommitScenePayload ABI mismatch");
+static_assert(sizeof(SetModePayload) == 4, "SetModePayload ABI mismatch");
+static_assert(sizeof(AttachInsertPayload) == 524, "AttachInsertPayload ABI mismatch");
+static_assert(sizeof(DetachInsertPayload) == 4, "DetachInsertPayload ABI mismatch");
+static_assert(sizeof(StateSummaryPayload) == 48, "StateSummaryPayload ABI mismatch");
+static_assert(sizeof(ReplyErrPayload) == 4, "ReplyErrPayload ABI mismatch");
+static_assert(sizeof(GetSceneChunkReq) == 12, "GetSceneChunkReq ABI mismatch");
+static_assert(sizeof(GetSceneChunkReplyHeader) == 24, "GetSceneChunkReplyHeader ABI mismatch");
+static_assert(sizeof(ChannelStateItem) == 20, "ChannelStateItem ABI mismatch");
+static_assert(sizeof(BusStateItem) == 20, "BusStateItem ABI mismatch");
+static_assert(sizeof(GlobalSceneState) == 92, "GlobalSceneState ABI mismatch");
+static_assert(sizeof(ShmMeterPayload) == 832, "ShmMeterPayload ABI mismatch");
+static_assert(sizeof(ShmMeterBlock) == 960, "ShmMeterBlock ABI mismatch");
+static_assert(offsetof(ShmMeterBlock, seq) == 64, "ShmMeterBlock::seq offset mismatch");
+static_assert(offsetof(ShmMeterBlock, payload) == 128, "ShmMeterBlock::payload offset mismatch");
 
 } // namespace olms::control
 

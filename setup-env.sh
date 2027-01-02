@@ -102,7 +102,7 @@ if [[ "${OLMS_CUR_HOME}" != "/var/lib/olms" || "${OLMS_CUR_SHELL}" != "/usr/bin/
 fi
 usermod -aG audio,realtime olms
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/olms.conf
-mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control /var/lib/olms/sponsor-pack
+mkdir -p /var/lib/olms/.config/ardour9 /var/lib/olms/.cache/open-stage-control /var/lib/olms/sponsor-pack /var/lib/olms/scenes
 if [[ -d /usr/share/olms/assets/founding-angels && -x /usr/share/olms/tools/olms-sponsor-pack.py ]]; then
     SP_BUILD_TMP="$(mktemp -d /tmp/olms-sponsor-seed.XXXXXX)"
     if python3 /usr/share/olms/tools/olms-sponsor-pack.py build --source /usr/share/olms/assets/founding-angels --out-dir "${SP_BUILD_TMP}/pack" >/dev/null 2>&1; then
