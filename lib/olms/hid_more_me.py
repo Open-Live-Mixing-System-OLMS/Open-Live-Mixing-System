@@ -458,6 +458,57 @@ class MoreMeCrossfade:
         return changed, levels, last_label
 
 
+class HidTapTempo:
+    """Opt-in USB HID footswitch/button Tap Tempo trigger (Core 0, EVIOCGRAB, 150 ms debounce)."""
+
+    def __init__(self, profile: dict):
+        if not isinstance(profile, dict):
+            raise ValueError("profile must be a dict")
+        pid = str(profile.get("id") or "").strip()
+        if not pid:
+            raise ValueError("profile missing id")
+        self.id = pid
+        self.name = str(profile.get("name") or pid)
+        self.protocol = "hid_tap_tempo"
+        self.enabled = profile.get("enabled") is True
+        self.device_by_path = str(profile.get("device_by_path") or "").strip()
+        if not self.device_by_path:
+            raise ValueError(f"profile {pid} missing device_by_path")
+        raw_codes = profile.get("key_codes") or []
+        self.key_codes: Set[int] = {int(c) for c in raw_codes if isinstance(c, int) or str(c).isdigit()}
+        self.debounce_ms = max(50, int(profile.get("debounce_ms", 150)))
+        self.osc_target = "tempo"
+        self.osc_host = "127.0.0.1"
+        self.osc_port = int(profile.get("tempo_osc_port", os.environ.get("OLMS_CONTROL_HUB_OSC_PORT", "8091")))
+        self.aux_id = 0
+        self.last_tap_ns = 0
+        self.taps_sent = 0
+        self.events_processed = 0
+        self._rx_buf = bytearray()
+
+    def feed_bytes(self, data: bytes, now_ns: Optional[int] = None) -> Tuple[bool, Optional[Dict[int, float]], str]:
+        if now_ns is None:
+            now_ns = time.monotonic_ns()
+        self._rx_buf.extend(data)
+        triggered = False
+        label = ""
+        debounce_ns = self.debounce_ms * 1_000_000
+        while len(self._rx_buf) >= INPUT_EVENT_SIZE:
+            raw = bytes(self._rx_buf[:INPUT_EVENT_SIZE])
+            del self._rx_buf[:INPUT_EVENT_SIZE]
+            _sec, _usec, ev_type, ev_code, ev_value = struct.unpack(INPUT_EVENT_FMT, raw)
+            self.events_processed += 1
+            if ev_type == EV_KEY and ev_value == 1:
+                if self.key_codes and ev_code not in self.key_codes:
+                    continue
+                if self.last_tap_ns == 0 or (now_ns - self.last_tap_ns) >= debounce_ns:
+                    self.last_tap_ns = now_ns
+                    self.taps_sent += 1
+                    triggered = True
+                    label = f"tap(key={ev_code})"
+        return triggered, None, label
+
+
 class HidMoreMeManager:
     """Hot-plug safe Core 0 manager for opt-in USB HID "More Me" profiles."""
 
@@ -511,7 +562,8 @@ class HidMoreMeManager:
                 continue
             if not isinstance(obj, dict):
                 continue
-            if obj.get("protocol") != "hid_more_me":
+            proto = obj.get("protocol")
+            if proto not in ("hid_more_me", "hid_tap_tempo"):
                 continue
             # Strictly opt-in: enabled must be explicitly true
             if obj.get("enabled") is not True:
@@ -521,7 +573,7 @@ class HidMoreMeManager:
                 print(f"[OLMS HID] Rejecting {f.name}: invalid device_by_path {raw_path}", flush=True)
                 continue
             try:
-                state = MoreMeCrossfade(obj)
+                state = HidTapTempo(obj) if proto == "hid_tap_tempo" else MoreMeCrossfade(obj)
             except Exception as exc:
                 print(f"[OLMS HID] Ignoring invalid HID profile {f.name}: {exc}", flush=True)
                 continue
@@ -538,11 +590,12 @@ class HidMoreMeManager:
                 if old_p != new_p:
                     self._disconnect(pid, "device_by_path changed")
                 else:
-                    # Preserve live balance/baseline on harmless reload
-                    loaded[pid].balance = self.devices[pid]["state"].balance
-                    loaded[pid].baseline = dict(self.devices[pid]["state"].baseline)
-                    loaded[pid].last_sent = dict(self.devices[pid]["state"].last_sent)
-                    loaded[pid].last_sent_ts = dict(self.devices[pid]["state"].last_sent_ts)
+                    old_st = self.devices[pid]["state"]
+                    if isinstance(old_st, MoreMeCrossfade) and isinstance(loaded[pid], MoreMeCrossfade):
+                        loaded[pid].balance = old_st.balance
+                        loaded[pid].baseline = dict(old_st.baseline)
+                        loaded[pid].last_sent = dict(old_st.last_sent)
+                        loaded[pid].last_sent_ts = dict(old_st.last_sent_ts)
                     self.devices[pid]["state"] = loaded[pid]
 
         self.profiles = loaded
@@ -709,7 +762,14 @@ class HidMoreMeManager:
                         self._disconnect(pid, "EOF")
                         return
                     changed, levels, label = state.feed_bytes(chunk)
-                    if changed and levels is not None:
+                    if changed and isinstance(state, HidTapTempo):
+                        try:
+                            pkt = osc_encode("/olms/tempo/tap")
+                            entry["sock"].sendto(pkt, (state.osc_host, state.osc_port))
+                        except OSError:
+                            pass
+                        self.last_event = f"{pid}: {label}"
+                    elif changed and levels is not None:
                         self._send_levels(entry, levels)
                         self.last_event = f"{pid}: {label}"
                     elif label:
@@ -771,22 +831,37 @@ class HidMoreMeManager:
             st: MoreMeCrossfade = entry["state"]
             if entry["usb_controller_warning"]:
                 warnings.append({"profile": pid, "warning": entry["usb_controller_warning"]})
-            dev_list.append({
-                "id": pid,
-                "name": st.name,
-                "aux_id": st.aux_id,
-                "device_by_path": st.device_by_path,
-                "grabbed": bool(entry["grabbed"]),
-                "osc_target": f"{st.osc_target}:{st.osc_host}:{st.osc_port}",
-                "balance": round(st.balance, 4),
-                "me_channels": st.me_channels,
-                "band_channels": st.band_channels,
-                "pci_controller": entry["pci_controller"],
-                "usb_controller_warning": entry["usb_controller_warning"],
-                "events_processed": st.events_processed,
-                "ignored_buttons": st.ignored_buttons,
-                "resets": st.resets,
-            })
+            if isinstance(st, HidTapTempo):
+                dev_list.append({
+                    "id": pid,
+                    "name": st.name,
+                    "protocol": "hid_tap_tempo",
+                    "device_by_path": st.device_by_path,
+                    "grabbed": bool(entry["grabbed"]),
+                    "osc_target": f"tempo:{st.osc_host}:{st.osc_port}",
+                    "pci_controller": entry["pci_controller"],
+                    "usb_controller_warning": entry["usb_controller_warning"],
+                    "events_processed": st.events_processed,
+                    "taps_sent": st.taps_sent,
+                })
+            else:
+                dev_list.append({
+                    "id": pid,
+                    "name": st.name,
+                    "protocol": "hid_more_me",
+                    "aux_id": st.aux_id,
+                    "device_by_path": st.device_by_path,
+                    "grabbed": bool(entry["grabbed"]),
+                    "osc_target": f"{st.osc_target}:{st.osc_host}:{st.osc_port}",
+                    "balance": round(st.balance, 4),
+                    "me_channels": st.me_channels,
+                    "band_channels": st.band_channels,
+                    "pci_controller": entry["pci_controller"],
+                    "usb_controller_warning": entry["usb_controller_warning"],
+                    "events_processed": st.events_processed,
+                    "ignored_buttons": st.ignored_buttons,
+                    "resets": st.resets,
+                })
         return {
             "enabled_profiles": sorted(self.profiles.keys()),
             "attached_count": len(dev_list),
@@ -886,7 +961,13 @@ def probe_hid(
                     for off in range(0, len(chunk) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
                         _s, _u, et, ec, ev = struct.unpack(INPUT_EVENT_FMT, chunk[off:off + INPUT_EVENT_SIZE])
                         if et == EV_REL and ec in (REL_WHEEL, REL_WHEEL_HI_RES) and ev != 0:
-                            detected = fds[fd]
+                            detected = dict(fds[fd])
+                            detected["kind"] = "wheel"
+                            break
+                        if et == EV_KEY and ev == 1:
+                            detected = dict(fds[fd])
+                            detected["kind"] = "key"
+                            detected["key_code"] = ec
                             break
                     if detected is not None:
                         break
@@ -898,7 +979,18 @@ def probe_hid(
                     pass
 
     snippet = None
-    if detected is not None:
+    if detected is not None and detected.get("kind") == "key":
+        snippet = {
+            "id": "hid-tap-tempo",
+            "name": f"Tap Tempo ({detected.get('name') or detected['device_by_path']})",
+            "protocol": "hid_tap_tempo",
+            "enabled": True,
+            "device_by_path": detected["device_by_path"],
+            "key_codes": [int(detected.get("key_code", 0))] if detected.get("key_code") else [],
+            "debounce_ms": 150,
+            "tempo_osc_port": 8091,
+        }
+    elif detected is not None:
         snippet = {
             "id": "hid-more-me-aux1",
             "name": f"More Me ({detected.get('name') or detected['device_by_path']})",

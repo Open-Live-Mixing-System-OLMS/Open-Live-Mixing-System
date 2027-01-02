@@ -35,10 +35,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
-use crate::auth::{AuthManager, Session};
+use crate::auth::{ActiveDesk, AuthError, AuthManager, Role, Session};
 use crate::diagnostics::{ClientErrorInput, DiagnosticsState};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
 use crate::nodes::NodesRegistry;
+use crate::slave_mirror::SlaveMirror;
 use crate::osc_bridge;
 use crate::protocol::{
     make_param_id, param_domain, param_field, param_strip, param_sub, EngineMode, ParamDomain,
@@ -46,6 +47,7 @@ use crate::protocol::{
 };
 use crate::scenes::{SceneDocument, SceneStore};
 use crate::shm_reader::{gr_to_cdb, linear_to_cdb};
+use crate::tempo::{TempoManager, TempoSource, TempoState};
 
 pub const METER_FRAME_MAGIC: &[u8; 4] = b"OMTR";
 pub const METER_FRAME_VERSION: u8 = 1;
@@ -86,6 +88,7 @@ pub fn encode_meter_frame(
     snap: &MeterFrameSnapshot,
     viewport: &Viewport,
     session: &Session,
+    aux_mon_mask: u16,
 ) -> Bytes {
     let mut entries = BytesMut::with_capacity(
         (viewport.channels.len() + viewport.buses.len() + 2) * 8,
@@ -107,7 +110,7 @@ pub fn encode_meter_frame(
 
     for &aux in &viewport.buses {
         let idx = aux as usize;
-        if idx >= 16 || !session.can_access_aux(aux) {
+        if idx >= 16 || !session.can_access_aux_with_mask(aux, aux_mon_mask) {
             continue;
         }
         entries.put_u8(ParamDomain::Aux as u8);
@@ -118,7 +121,7 @@ pub fn encode_meter_frame(
         count += 1;
     }
 
-    if viewport.include_master && session.is_master() {
+    if viewport.include_master && session.can_see_master() {
         entries.put_u8(ParamDomain::Master as u8);
         entries.put_u8(0); // Master L
         entries.put_i16_le(linear_to_cdb(snap.payload.master_l_peak));
@@ -152,6 +155,7 @@ pub enum HubEvent {
     SceneCommitted { generation: u64 },
     Watchdog { kind: String, detail: serde_json::Value },
     ClipAlert { channel: Option<u16>, active: bool },
+    TempoState(TempoState),
     StateReplaced,
 }
 
@@ -161,7 +165,9 @@ pub struct AppState {
     pub auth: AuthManager,
     pub scenes: SceneStore,
     pub nodes: NodesRegistry,
+    pub slave_mirror: SlaveMirror,
     pub diagnostics: DiagnosticsState,
+    pub tempo: TempoManager,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -202,6 +208,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/diagnostics/crash-state/ack", post(http_diag_crash_ack))
         .route("/api/v1/diagnostics/bug-report/preview", get(http_diag_bug_report_preview))
         .route("/api/v1/diagnostics/bug-report", post(http_diag_bug_report_export))
+        .route("/api/v1/tempo", get(http_tempo_get))
+        .route("/api/v1/tempo/tap", post(http_tempo_tap))
+        .route("/api/v1/tempo/bpm", post(http_tempo_bpm))
+        .route("/api/v1/tempo/source", post(http_tempo_source))
+        .route("/api/v1/fx/{slot}/tempo-sync", post(http_fx_tempo_sync))
         .route("/ws", get(ws_upgrade))
         .with_state(state)
 }
@@ -216,11 +227,20 @@ fn auth_http(
     headers: &HeaderMap,
     peer_ip: std::net::IpAddr,
 ) -> Result<Session, StatusCode> {
+    let dual_active = state
+        .ipc
+        .snapshot
+        .try_read()
+        .map(|g| g.is_dual_engineer())
+        .unwrap_or(false);
     if let Some(tok) = extract_bearer(headers) {
         return state
             .auth
-            .authenticate_token(tok)
-            .map_err(|_| StatusCode::UNAUTHORIZED);
+            .authenticate_token(tok, dual_active)
+            .map_err(|e| match e {
+                AuthError::RoleDormantInSingleMode | AuthError::AccountDisabled => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNAUTHORIZED,
+            });
     }
     if state.local_mode && AuthManager::is_loopback(peer_ip) {
         return Ok(Session::local_master());
@@ -376,6 +396,158 @@ async fn http_diag_bug_report_export(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct TempoBpmReq {
+    bpm: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct TempoSourceReq {
+    source: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FxTempoSyncReq {
+    enabled: bool,
+    subdivision: u8,
+    delay_ms: Option<f32>,
+    feedback: Option<f32>,
+}
+
+async fn http_tempo_get(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = auth_http(&state, &headers, addr.ip()) {
+        return (code, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    Json(state.tempo.state()).into_response()
+}
+
+async fn http_tempo_tap(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let dual = state.ipc.snapshot.read().await.is_dual_engineer();
+    let sess = match auth_http(&state, &headers, addr.ip()) {
+        Ok(s) => s,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))).into_response(),
+    };
+    if state.auth.authorize_tempo_control(&sess, dual).is_err() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    }
+    let (upd_bpm, ts) = state.tempo.record_tap(TempoManager::now_ms());
+    if let Some(bpm) = upd_bpm {
+        let pid = make_param_id(ParamDomain::Console, 0, 0, ParamField::GlobalBpm);
+        if state.ipc.apply_param_and_update_shadow(pid, bpm).await.is_ok() {
+            let _ = state.ipc.commit_scene(false).await;
+        }
+    }
+    let _ = state.events_tx.send(HubEvent::TempoState(ts.clone()));
+    Json(ts).into_response()
+}
+
+async fn http_tempo_bpm(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<TempoBpmReq>,
+) -> impl IntoResponse {
+    let dual = state.ipc.snapshot.read().await.is_dual_engineer();
+    let sess = match auth_http(&state, &headers, addr.ip()) {
+        Ok(s) => s,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))).into_response(),
+    };
+    if state.auth.authorize_tempo_control(&sess, dual).is_err() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    }
+    let (bpm, ts) = state.tempo.set_bpm(req.bpm);
+    let pid = make_param_id(ParamDomain::Console, 0, 0, ParamField::GlobalBpm);
+    if state.ipc.apply_param_and_update_shadow(pid, bpm).await.is_ok() {
+        let _ = state.ipc.commit_scene(false).await;
+    }
+    let _ = state.events_tx.send(HubEvent::TempoState(ts.clone()));
+    Json(ts).into_response()
+}
+
+async fn http_tempo_source(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<TempoSourceReq>,
+) -> impl IntoResponse {
+    let dual = state.ipc.snapshot.read().await.is_dual_engineer();
+    let sess = match auth_http(&state, &headers, addr.ip()) {
+        Ok(s) => s,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))).into_response(),
+    };
+    if state.auth.authorize_tempo_control(&sess, dual).is_err() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    }
+    let Some(src) = TempoSource::parse(&req.source) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_source" }))).into_response();
+    };
+    let ts = state.tempo.set_source(src);
+    let _ = state.events_tx.send(HubEvent::TempoState(ts.clone()));
+    Json(ts).into_response()
+}
+
+async fn http_fx_tempo_sync(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(slot): AxumPath<u8>,
+    Json(req): Json<FxTempoSyncReq>,
+) -> impl IntoResponse {
+    let (dual, fx_mon_mask) = {
+        let sg = state.ipc.snapshot.read().await;
+        (sg.is_dual_engineer(), sg.global.fx_mon_mask as u8)
+    };
+    let sess = match auth_http(&state, &headers, addr.ip()) {
+        Ok(s) => s,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))).into_response(),
+    };
+    if !(1..=8).contains(&slot) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_slot" }))).into_response();
+    }
+    let slot0 = slot - 1;
+    if state.auth.authorize_fx_tempo(&sess, slot0, fx_mon_mask, dual).is_err() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    }
+    let Some(ts) = state.tempo.set_fx_sync(slot0, req.enabled, req.subdivision, req.delay_ms, req.feedback) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_slot" }))).into_response();
+    };
+    let mut batch = vec![
+        SetParamPayload {
+            param_id: make_param_id(ParamDomain::Fx, slot0, 0, ParamField::FxTempoSync),
+            value: if req.enabled { 1.0 } else { 0.0 },
+        },
+        SetParamPayload {
+            param_id: make_param_id(ParamDomain::Fx, slot0, 0, ParamField::FxSubdivision),
+            value: req.subdivision.min(4) as f32,
+        },
+    ];
+    if let Some(ms) = req.delay_ms {
+        batch.push(SetParamPayload {
+            param_id: make_param_id(ParamDomain::Fx, slot0, 0, ParamField::FxDelayTimeMs),
+            value: ms.clamp(10.0, 2500.0),
+        });
+    }
+    if let Some(fb) = req.feedback {
+        batch.push(SetParamPayload {
+            param_id: make_param_id(ParamDomain::Fx, slot0, 0, ParamField::FxDelayFeedback),
+            value: fb.clamp(0.0, 0.95),
+        });
+    }
+    if state.ipc.batch_params(&batch).await.is_ok() {
+        let _ = state.ipc.commit_scene(false).await;
+    }
+    let _ = state.events_tx.send(HubEvent::TempoState(ts.clone()));
+    Json(ts).into_response()
+}
+
 async fn http_health(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
@@ -405,6 +577,9 @@ async fn http_status(
             "shm_seq": meter.as_ref().map(|m| m.seq).unwrap_or(0),
             "block_counter": meter.as_ref().map(|m| m.payload.block_counter).unwrap_or(0),
             "sandbox_fault_mask": meter.as_ref().map(|m| m.payload.sandbox_fault_mask).unwrap_or(snap.summary.sandbox_fault_mask),
+            "console_mode": if snap.is_dual_engineer() { "dual" } else { "single" },
+            "default_master_passcode": state.auth.is_default_master_passcode(),
+            "slave_mirror": state.slave_mirror.stats_json(),
             "uptime_s": state.start_time.elapsed().as_secs(),
         })),
     )
@@ -412,8 +587,12 @@ async fn http_status(
 
 #[derive(Deserialize)]
 struct LoginReq {
-    username: String,
-    password: String,
+    #[serde(default)]
+    passcode: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 async fn http_login(
@@ -421,20 +600,42 @@ async fn http_login(
     Json(req): Json<LoginReq>,
 ) -> impl IntoResponse {
     state.auth.reload_if_changed(false);
-    match state.auth.authenticate_password(&req.username, &req.password) {
+    let dual_active = state.ipc.snapshot.read().await.is_dual_engineer();
+    let res = if let Some(ref pc) = req.passcode {
+        state.auth.authenticate_passcode(pc, dual_active)
+    } else if let (Some(ref u), Some(ref p)) = (&req.username, &req.password) {
+        if !u.trim().is_empty() {
+            state.auth.authenticate_password(u, p, dual_active)
+        } else {
+            state.auth.authenticate_passcode(p, dual_active)
+        }
+    } else if let Some(ref p) = req.password {
+        state.auth.authenticate_passcode(p, dual_active)
+    } else {
+        Err(AuthError::InvalidCredentials)
+    };
+    match res {
         Ok(sess) => (
             StatusCode::OK,
             Json(json!({
                 "username": sess.username,
+                "label": sess.label,
                 "role": sess.role,
+                "active_desk": sess.active_desk,
                 "aux_sends": sess.aux_sends,
                 "visible_channels": sess.visible_channels,
                 "token": sess.token,
+                "console_mode": if dual_active { "dual" } else { "single" },
+                "default_master_passcode": state.auth.is_default_master_passcode(),
             })),
         ),
-        Err(_) => (
+        Err(e @ AuthError::RoleDormantInSingleMode) | Err(e @ AuthError::AccountDisabled) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": e.as_str() })),
+        ),
+        Err(e) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid_credentials" })),
+            Json(json!({ "error": e.as_str() })),
         ),
     }
 }
@@ -923,6 +1124,11 @@ async fn recall_scene_doc(state: &AppState, id: &str) -> Result<u64, String> {
         .await
         .map_err(|e| e.to_string())?;
     let _ = state.events_tx.send(HubEvent::SceneCommitted { generation: gen });
+    let snap_m = state.ipc.snapshot.read().await.clone();
+    state
+        .slave_mirror
+        .resync_all_online_stageboxes(&snap_m, &state.nodes)
+        .await;
     let _ = state.events_tx.send(HubEvent::StateReplaced);
     Ok(gen)
 }
@@ -932,8 +1138,18 @@ async fn recall_scene_doc(state: &AppState, id: &str) -> Result<u64, String> {
 enum ClientMsg {
     Auth {
         token: Option<String>,
+        passcode: Option<String>,
         username: Option<String>,
         password: Option<String>,
+    },
+    SwitchDesk {
+        desk: String,
+    },
+    CloneFohToMon {
+        #[serde(default)]
+        channel: u32,
+        #[serde(default)]
+        clone_all: bool,
     },
     Lock,
     SubscribeViewport {
@@ -1104,15 +1320,33 @@ fn build_state_sync_json(snap: &ConsoleSnapshot, session: &Session) -> serde_jso
             })
         })
         .collect();
+    let chs_scoped: Vec<serde_json::Value> = if session.role == Role::Monitor {
+        // Blind Monitor desk: shares read-only physical input trim/ADC readout only, never FOH fader/pan.
+        snap.channels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mc = snap.mon_channels.get(i).copied().unwrap_or_default();
+                json!({
+                    "idx": i,
+                    "trim_gain": c.trim_gain,
+                    "mon_fader_gain": mc.fader_gain,
+                    "mon_trim_gain": mc.trim_gain,
+                    "mon_flags": mc.flags,
+                })
+            })
+            .collect()
+    } else {
+        chs
+    };
     let sends: Vec<serde_json::Value> = if session.is_master() {
         Vec::new()
     } else {
         let mut out = Vec::new();
-        for &aux in &session.aux_sends {
-            if aux == 0 || aux > 16 {
+        for a in 0..16usize {
+            if !session.can_access_aux_with_mask(a as u8, snap.aux_mon_mask) {
                 continue;
             }
-            let a = (aux - 1) as usize;
             for ch in 0..48usize {
                 if !session.can_see_channel(ch as u8) {
                     continue;
@@ -1125,26 +1359,62 @@ fn build_state_sync_json(snap: &ConsoleSnapshot, session: &Session) -> serde_jso
     json!({
         "type": "state_sync",
         "role": session.role,
+        "label": session.label,
+        "active_desk": session.active_desk,
+        "console_mode": if snap.is_dual_engineer() { "dual" } else { "single" },
+        "aux_mon_mask": snap.aux_mon_mask,
         "engine_connected": true,
         "engine_mode": snap.summary.engine_mode,
         "active_tier_ch": snap.summary.active_tier_ch,
         "scene_generation": snap.summary.scene_generation,
-        "master_fader_gain": if session.is_master() { snap.summary.master_fader_gain } else { 0.0 },
-        "channels": chs,
+        "master_fader_gain": if session.can_see_master() { snap.summary.master_fader_gain } else { 0.0 },
+        "channels": chs_scoped,
         "aux_sends": sends,
     })
 }
 
-fn session_can_see_param(session: &Session, param_id: u32) -> bool {
+fn session_can_see_param(session: &Session, param_id: u32, aux_mon_mask: u16, dual_active: bool) -> bool {
     if session.is_master() {
         return true;
     }
-    match param_domain(param_id) {
-        Some(ParamDomain::Send) => {
-            session.can_see_channel(param_strip(param_id))
-                && session.can_access_aux(param_sub(param_id))
-        }
-        Some(ParamDomain::Aux) => session.can_access_aux(param_strip(param_id)),
+    if matches!(session.role, Role::Foh | Role::Monitor) && !dual_active {
+        return false;
+    }
+    match session.role {
+        Role::Foh => match param_domain(param_id) {
+            Some(ParamDomain::Channel)
+            | Some(ParamDomain::Group)
+            | Some(ParamDomain::Matrix)
+            | Some(ParamDomain::MainMix)
+            | Some(ParamDomain::Master)
+            | Some(ParamDomain::MediaA)
+            | Some(ParamDomain::MediaB)
+            | Some(ParamDomain::Talkback)
+            | Some(ParamDomain::Monitor)
+            | Some(ParamDomain::Vca)
+            | Some(ParamDomain::MuteGrp) => true,
+            Some(ParamDomain::Aux) => session.can_access_aux_with_mask(param_strip(param_id), aux_mon_mask),
+            Some(ParamDomain::Send) => session.can_access_aux_with_mask(param_sub(param_id), aux_mon_mask),
+            _ => false,
+        },
+        Role::Monitor => match param_domain(param_id) {
+            Some(ParamDomain::MonChannel)
+            | Some(ParamDomain::MonitorB)
+            | Some(ParamDomain::TalkbackB)
+            | Some(ParamDomain::MuteGrp) => true,
+            Some(ParamDomain::Channel) => param_field(param_id) == Some(ParamField::TrimGain),
+            Some(ParamDomain::Aux) => session.can_access_aux_with_mask(param_strip(param_id), aux_mon_mask),
+            Some(ParamDomain::Send) => session.can_access_aux_with_mask(param_sub(param_id), aux_mon_mask),
+            _ => false,
+        },
+        Role::Musician => match param_domain(param_id) {
+            Some(ParamDomain::Send) => {
+                session.can_see_channel(param_strip(param_id))
+                    && session.can_access_aux_with_mask(param_sub(param_id), aux_mon_mask)
+            }
+            Some(ParamDomain::Aux) => session.can_access_aux_with_mask(param_strip(param_id), aux_mon_mask),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1172,14 +1442,18 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
             json!({
                 "type": "auth_ok",
                 "username": s.username,
+                "label": s.label,
                 "role": s.role,
+                "active_desk": s.active_desk,
                 "aux_sends": s.aux_sends,
                 "visible_channels": s.visible_channels,
+                "default_master_passcode": state.auth.is_default_master_passcode(),
                 "auto_local": true,
             })
             .to_string(),
         );
         let _ = ctrl_tx.try_send(build_state_sync_json(&snap, s).to_string());
+        let _ = ctrl_tx.try_send(json!({ "type": "tempo_state", "tempo": state.tempo.state() }).to_string());
     }
 
     let viewport = Arc::new(RwLock::new(Viewport {
@@ -1222,6 +1496,7 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
     let meter_rx = state.meter_rx.clone();
     let vp_meter = viewport.clone();
     let sess_meter = session_shared.clone();
+    let ipc_meter = state.ipc.clone();
     let meter_task = tokio::spawn(async move {
         let mut last_seq = u64::MAX;
         loop {
@@ -1239,7 +1514,8 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
             }
             last_seq = snap.seq;
             let vp = vp_meter.read().await.clone();
-            let frame = encode_meter_frame(&snap, &vp, &sess);
+            let aux_mask = ipc_meter.snapshot.read().await.aux_mon_mask;
+            let frame = encode_meter_frame(&snap, &vp, &sess, aux_mask);
             if meter_slot_tx.send(Some(frame)).is_err() {
                 break;
             }
@@ -1258,7 +1534,11 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
             };
             match ev {
                 HubEvent::ParamUpdated { param_id, value } => {
-                    if session_can_see_param(&sess, param_id) {
+                    let (aux_mask, dual_active) = {
+                        let sg = ipc_ev.snapshot.read().await;
+                        (sg.aux_mon_mask, sg.is_dual_engineer())
+                    };
+                    if session_can_see_param(&sess, param_id, aux_mask, dual_active) {
                         let _ = ctrl_ev.try_send(
                             json!({ "type": "param_update", "param_id": param_id, "value": value })
                                 .to_string(),
@@ -1279,12 +1559,15 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                     }
                 }
                 HubEvent::ClipAlert { channel, active } => {
-                    if sess.is_master() {
+                    if sess.can_see_shared_adc_clip() {
                         let _ = ctrl_ev.try_send(
                             json!({ "type": "clip_alert", "channel": channel, "active": active })
                                 .to_string(),
                         );
                     }
+                }
+                HubEvent::TempoState(ts) => {
+                    let _ = ctrl_ev.try_send(json!({ "type": "tempo_state", "tempo": ts }).to_string());
                 }
                 HubEvent::StateReplaced => {
                     let snap = ipc_ev.snapshot.read().await.clone();
@@ -1303,14 +1586,23 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                     continue;
                 };
                 match cmd {
-                    ClientMsg::Auth { token, username, password } => {
+                    ClientMsg::Auth { token, passcode, username, password } => {
                         state.auth.reload_if_changed(false);
+                        let dual_active = state.ipc.snapshot.read().await.is_dual_engineer();
                         let res = if let Some(t) = token {
-                            state.auth.authenticate_token(&t)
-                        } else if let (Some(u), Some(p)) = (username, password) {
-                            state.auth.authenticate_password(&u, &p)
+                            state.auth.authenticate_token(&t, dual_active)
+                        } else if let Some(pc) = passcode {
+                            state.auth.authenticate_passcode(&pc, dual_active)
+                        } else if let (Some(u), Some(p)) = (username, password.as_deref()) {
+                            if !u.trim().is_empty() {
+                                state.auth.authenticate_password(&u, p, dual_active)
+                            } else {
+                                state.auth.authenticate_passcode(p, dual_active)
+                            }
+                        } else if let Some(p) = password.as_deref() {
+                            state.auth.authenticate_passcode(p, dual_active)
                         } else {
-                            Err(crate::auth::AuthError::InvalidCredentials)
+                            Err(AuthError::InvalidCredentials)
                         };
                         match res {
                             Ok(s) => {
@@ -1321,19 +1613,67 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                                     json!({
                                         "type": "auth_ok",
                                         "username": s.username,
+                                        "label": s.label,
                                         "role": s.role,
+                                        "active_desk": s.active_desk,
                                         "aux_sends": s.aux_sends,
                                         "visible_channels": s.visible_channels,
+                                        "console_mode": if dual_active { "dual" } else { "single" },
+                                        "default_master_passcode": state.auth.is_default_master_passcode(),
                                     })
                                     .to_string(),
                                 );
                                 let snap = state.ipc.snapshot.read().await.clone();
                                 let _ = ctrl_tx.try_send(build_state_sync_json(&snap, &s).to_string());
+                                let _ = ctrl_tx.try_send(json!({ "type": "tempo_state", "tempo": state.tempo.state() }).to_string());
                             }
                             Err(e) => {
                                 let _ = ctrl_tx.try_send(
                                     json!({ "type": "auth_err", "error": e.as_str() }).to_string(),
                                 );
+                            }
+                        }
+                    }
+                    ClientMsg::SwitchDesk { desk } => {
+                        let Some(ref mut s) = session else {
+                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthenticated" }).to_string());
+                            continue;
+                        };
+                        if !s.can_switch_desk() {
+                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthorized" }).to_string());
+                            continue;
+                        }
+                        let Some(new_desk) = ActiveDesk::parse(&desk) else {
+                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "invalid_desk" }).to_string());
+                            continue;
+                        };
+                        s.active_desk = new_desk;
+                        *session_shared.write().await = Some(s.clone());
+                        let _ = ctrl_tx.try_send(json!({ "type": "desk_switched", "active_desk": s.active_desk }).to_string());
+                        let snap = state.ipc.snapshot.read().await.clone();
+                        let _ = ctrl_tx.try_send(build_state_sync_json(&snap, s).to_string());
+                    }
+                    ClientMsg::CloneFohToMon { channel, clone_all } => {
+                        let Some(ref s) = session else {
+                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthenticated" }).to_string());
+                            continue;
+                        };
+                        if state.auth.authorize_master_only(s).is_err() {
+                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthorized" }).to_string());
+                            continue;
+                        }
+                        match state.ipc.clone_foh_to_mon(channel, clone_all).await {
+                            Ok(gen) => {
+                                let snap_m = state.ipc.snapshot.read().await.clone();
+                                if clone_all {
+                                    state.slave_mirror.resync_all_online_stageboxes(&snap_m, &state.nodes).await;
+                                } else {
+                                    state.slave_mirror.resync_channel(&snap_m, &state.nodes, channel as usize).await;
+                                }
+                                let _ = state.events_tx.send(HubEvent::SceneCommitted { generation: gen });
+                            }
+                            Err(e) => {
+                                let _ = ctrl_tx.try_send(json!({ "type": "error", "error": e.to_string() }).to_string());
                             }
                         }
                     }
@@ -1356,12 +1696,13 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                             .into_iter()
                             .filter(|&c| (c as usize) < 48 && s.can_see_channel(c))
                             .collect();
+                        let aux_mask = state.ipc.snapshot.read().await.aux_mon_mask;
                         vp.buses = buses
                             .into_iter()
-                            .filter(|&b| (b as usize) < 16 && s.can_access_aux(b))
+                            .filter(|&b| (b as usize) < 16 && s.can_access_aux_with_mask(b, aux_mask))
                             .collect();
                         if let Some(im) = include_master {
-                            vp.include_master = im && s.is_master();
+                            vp.include_master = im && s.can_see_master();
                         }
                         if let Some(h) = hz {
                             vp.hz = h.clamp(10, 60);
@@ -1372,11 +1713,11 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                             let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthenticated" }).to_string());
                             continue;
                         };
-                        let (mode, aux_mask) = {
+                        let (mode, aux_mask, dual_active) = {
                             let sg = state.ipc.snapshot.read().await;
-                            (sg.mode(), sg.aux_mon_mask)
+                            (sg.mode(), sg.aux_mon_mask, sg.is_dual_engineer())
                         };
-                        if let Err(e) = state.auth.authorize_param_with_aux_mask(s, param_id, mode, aux_mask) {
+                        if let Err(e) = state.auth.authorize_param_with_context(s, param_id, mode, aux_mask, dual_active) {
                             let _ = ctrl_tx.try_send(json!({ "type": "error", "error": e.as_str() }).to_string());
                             continue;
                         }
@@ -1391,6 +1732,8 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                                     && param_field(param_id) == Some(ParamField::SendGain));
                             let _ = state.ipc.commit_scene(apply_mx).await;
                         }
+                        let snap_m = state.ipc.snapshot.read().await.clone();
+                        state.slave_mirror.mirror_param_change(&snap_m, &state.nodes, param_id).await;
                         let _ = state.events_tx.send(HubEvent::ParamUpdated { param_id, value });
                     }
                     ClientMsg::BatchParams { params, apply_matrix } => {
@@ -1398,21 +1741,21 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                             let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthenticated" }).to_string());
                             continue;
                         };
-                        let (mode, aux_mask) = {
+                        let (mode, aux_mask, dual_active) = {
                             let sg = state.ipc.snapshot.read().await;
-                            (sg.mode(), sg.aux_mon_mask)
+                            (sg.mode(), sg.aux_mon_mask, sg.is_dual_engineer())
                         };
                         let mut valid = Vec::with_capacity(params.len());
-                        let mut denied = false;
+                        let mut denied_err: Option<&'static str> = None;
                         for pair in params {
-                            if state.auth.authorize_param_with_aux_mask(s, pair.param_id, mode, aux_mask).is_err() {
-                                denied = true;
+                            if let Err(e) = state.auth.authorize_param_with_context(s, pair.param_id, mode, aux_mask, dual_active) {
+                                denied_err = Some(e.as_str());
                                 break;
                             }
                             valid.push(SetParamPayload { param_id: pair.param_id, value: pair.value });
                         }
-                        if denied {
-                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": "unauthorized" }).to_string());
+                        if let Some(err_s) = denied_err {
+                            let _ = ctrl_tx.try_send(json!({ "type": "error", "error": err_s }).to_string());
                             continue;
                         }
                         if state.ipc.batch_params(&valid).await.is_ok() {
@@ -1420,6 +1763,10 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
                                 state.ipc.update_shadow_param(p.param_id, p.value).await;
                             }
                             if let Ok(gen) = state.ipc.commit_scene(apply_matrix.unwrap_or(true)).await {
+                                let snap_m = state.ipc.snapshot.read().await.clone();
+                                for p in &valid {
+                                    state.slave_mirror.mirror_param_change(&snap_m, &state.nodes, p.param_id).await;
+                                }
                                 let _ = state.events_tx.send(HubEvent::SceneCommitted { generation: gen });
                             }
                         }
@@ -1521,7 +1868,9 @@ mod tests {
         };
         let mus = Session {
             username: "m1".to_string(),
+            label: "M1".to_string(),
             role: Role::Musician,
+            active_desk: ActiveDesk::Master,
             aux_sends: vec![1],
             visible_channels: vec![1, 2],
             token: "t".to_string(),
@@ -1532,7 +1881,7 @@ mod tests {
             include_master: true,
             hz: 60,
         };
-        let frame = encode_meter_frame(&snap, &vp, &mus);
+        let frame = encode_meter_frame(&snap, &vp, &mus, 0xFFFF);
         assert_eq!(&frame[0..4], b"OMTR");
         assert_eq!(frame[4], 1);
         assert_eq!(frame[5], 1); // global clip flag
@@ -1551,8 +1900,8 @@ mod tests {
         let auth = AuthManager::from_json_str(
             r#"{
                 "users": {
-                    "admin": { "password": "pw", "role": "master", "token": "t_master" },
-                    "m1": { "password": "pw", "role": "musician", "aux_sends": [1], "visible_channels": [1, 2], "token": "t_mus" }
+                    "admin": { "label": "Master", "passcode": "0000", "role": "master", "enabled": true, "token": "t_master" },
+                    "m1": { "label": "M1", "passcode": "3000", "role": "musician", "enabled": true, "aux_sends": [1], "visible_channels": [1, 2], "token": "t_mus" }
                 }
             }"#,
         )
@@ -1578,6 +1927,8 @@ mod tests {
             auth,
             scenes,
             nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            slave_mirror: SlaveMirror::bind_default().await,
+            tempo: TempoManager::new(false),
             diagnostics: DiagnosticsState::from_env(),
             local_mode: false,
             default_meter_hz: 60,
@@ -1675,7 +2026,9 @@ mod tests {
             auth,
             scenes: SceneStore::new(&base.join("scenes")),
             nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            slave_mirror: SlaveMirror::bind_default().await,
             diagnostics: diag,
+            tempo: TempoManager::new(false),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -1755,6 +2108,95 @@ Connection: close
         assert!(body_ack.contains(r#""acknowledged":true"#));
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tempo_and_fx_sync_endpoints_enforce_rbac() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let base = std::path::PathBuf::from(format!("/tmp/olms_hub_tempo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let auth = AuthManager::from_json_str(
+            r#"{
+                "users": {
+                    "admin": { "passcode": "0000", "role": "master", "enabled": true, "token": "t_master" },
+                    "mus": { "passcode": "3000", "role": "musician", "enabled": true, "aux_sends": [1], "token": "t_mus" }
+                },
+                "roles": {}
+            }"#,
+        ).unwrap();
+        let (_mtx, mrx) = watch::channel(None);
+        let (etx, _) = broadcast::channel(16);
+        let state = AppState {
+            ipc: EngineIpcClient::new(format!("/tmp/olms_no_sock_tempo_{}.sock", std::process::id())),
+            auth,
+            scenes: SceneStore::new(&base.join("scenes")),
+            nodes: NodesRegistry::from_json_str("{}").unwrap(),
+            slave_mirror: SlaveMirror::bind_default().await,
+            diagnostics: DiagnosticsState {
+                client_errors: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+                crash_state_path: base.join("crash-state.json"),
+                status_json_path: base.join("status.json"),
+                bug_report_bin: std::path::PathBuf::from("/bin/false"),
+                crash_recorder_bin: base.join("no-recorder.sh"),
+            },
+            tempo: TempoManager::new(false),
+            local_mode: false,
+            default_meter_hz: 30,
+            meter_rx: mrx,
+            events_tx: etx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            start_time: Instant::now(),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        async fn req(port: u16, method: &str, path: &str, tok: &str, body: &str) -> (u16, String) {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            let code = resp.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+            let body_out = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (code, body_out)
+        }
+
+        let (c1, b1) = req(port, "GET", "/api/v1/tempo", "t_mus", "").await;
+        assert_eq!(c1, 200);
+        assert!(b1.contains("120.0"));
+
+        let (c2, _) = req(port, "POST", "/api/v1/tempo/bpm", "t_mus", r#"{"bpm":140.0}"#).await;
+        assert_eq!(c2, 403);
+
+        let (c3, b3) = req(port, "POST", "/api/v1/tempo/bpm", "t_master", r#"{"bpm":142.5}"#).await;
+        assert_eq!(c3, 200);
+        assert!(b3.contains("142.5"));
+
+        let (c4, b4) = req(port, "POST", "/api/v1/tempo/source", "t_master", r#"{"source":"midi_clock"}"#).await;
+        assert_eq!(c4, 200);
+        assert!(b4.contains("midi_clock"));
+
+        let (c5, b5) = req(port, "POST", "/api/v1/fx/4/tempo-sync", "t_master", r#"{"enabled":true,"subdivision":1,"feedback":0.45}"#).await;
+        assert_eq!(c5, 200);
+        assert!(b5.contains(r#""enabled":true"#));
+
+        let (c6, _) = req(port, "POST", "/api/v1/fx/4/tempo-sync", "t_mus", r#"{"enabled":false,"subdivision":0}"#).await;
+        assert_eq!(c6, 403);
+
+        let (c7, _) = req(port, "POST", "/api/v1/tempo/tap", "t_master", "{}").await;
+        assert_eq!(c7, 200);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -14,7 +14,7 @@
 //
 // Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 
-//! `/etc/olms/auth.json` RBAC enforcement matching `architecture/contracts/osc-lua-api.md`.
+//! `/etc/olms/auth.json` RBAC & single-field passcode login matching `osc-lua-api.md` §3.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -29,6 +29,12 @@ use crate::protocol::{
     param_domain, param_field, param_strip, param_sub, EngineMode, ParamDomain, ParamField,
 };
 
+pub const DEFAULT_MASTER_PASSCODE: &str = "0000";
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -40,10 +46,36 @@ pub enum Role {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActiveDesk {
+    Master,
+    Foh,
+    Monitor,
+}
+
+impl ActiveDesk {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "master" | "supervisor" => Some(Self::Master),
+            "foh" => Some(Self::Foh),
+            "monitor" | "mon" => Some(Self::Monitor),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthUserRecord {
     #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub passcode: Option<String>,
+    /// Transitional compatibility alias for legacy `password` field.
+    #[serde(default)]
     pub password: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub role: Role,
     #[serde(default)]
     pub aux_sends: Vec<u8>,
@@ -54,6 +86,24 @@ pub struct AuthUserRecord {
     /// Preserves forward-compatible X-OLMS / ADR-014 extension fields untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl AuthUserRecord {
+    pub fn effective_passcode(&self) -> &str {
+        if let Some(ref pc) = self.passcode {
+            return pc.as_str();
+        }
+        self.password.as_str()
+    }
+
+    pub fn display_label(&self, fallback_username: &str) -> String {
+        let trimmed = self.label.trim();
+        if trimmed.is_empty() {
+            fallback_username.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,7 +119,9 @@ pub struct AuthFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct Session {
     pub username: String,
+    pub label: String,
     pub role: Role,
+    pub active_desk: ActiveDesk,
     pub aux_sends: Vec<u8>,
     pub visible_channels: Vec<u8>,
     pub token: String,
@@ -79,10 +131,29 @@ impl Session {
     pub fn local_master() -> Self {
         Self {
             username: "local-master".to_string(),
+            label: "Master (Local)".to_string(),
             role: Role::Master,
+            active_desk: ActiveDesk::Master,
             aux_sends: (1..=16).collect(),
             visible_channels: Vec::new(),
             token: "local-loopback".to_string(),
+        }
+    }
+
+    fn from_record(username: &str, rec: &AuthUserRecord) -> Self {
+        let active_desk = match rec.role {
+            Role::Foh => ActiveDesk::Foh,
+            Role::Monitor => ActiveDesk::Monitor,
+            _ => ActiveDesk::Master,
+        };
+        Self {
+            username: username.to_string(),
+            label: rec.display_label(username),
+            role: rec.role.clone(),
+            active_desk,
+            aux_sends: rec.aux_sends.clone(),
+            visible_channels: rec.visible_channels.clone(),
+            token: rec.token.clone(),
         }
     }
 
@@ -90,18 +161,46 @@ impl Session {
         self.role == Role::Master
     }
 
-    pub fn can_see_channel(&self, ch_zero_based: u8) -> bool {
-        if self.is_master() || self.visible_channels.is_empty() {
-            return true;
-        }
-        self.visible_channels.contains(&(ch_zero_based.saturating_add(1)))
+    pub fn can_switch_desk(&self) -> bool {
+        self.is_master()
     }
 
-    pub fn can_access_aux(&self, aux_zero_based: u8) -> bool {
-        if self.is_master() {
+    pub fn can_see_master(&self) -> bool {
+        matches!(self.role, Role::Master | Role::Foh)
+    }
+
+    /// ADR-014 shared physical input stage readout (ADC Clip/Preamp) for engineering desks only.
+    pub fn can_see_shared_adc_clip(&self) -> bool {
+        matches!(self.role, Role::Master | Role::Foh | Role::Monitor)
+    }
+
+    pub fn can_see_channel(&self, ch_zero_based: u8) -> bool {
+        if matches!(self.role, Role::Master | Role::Foh | Role::Monitor) {
             return true;
         }
-        self.aux_sends.contains(&(aux_zero_based.saturating_add(1)))
+        if self.visible_channels.is_empty() {
+            return true;
+        }
+        self.visible_channels
+            .contains(&(ch_zero_based.saturating_add(1)))
+    }
+
+    #[allow(dead_code)]
+    pub fn can_access_aux(&self, aux_zero_based: u8) -> bool {
+        self.can_access_aux_with_mask(aux_zero_based, 0xFFFF)
+    }
+
+    pub fn can_access_aux_with_mask(&self, aux_zero_based: u8, aux_mon_mask: u16) -> bool {
+        if aux_zero_based >= 16 {
+            return false;
+        }
+        match self.role {
+            Role::Master => true,
+            Role::Foh => (aux_mon_mask & (1u16 << aux_zero_based)) == 0,
+            Role::Monitor => (aux_mon_mask & (1u16 << aux_zero_based)) != 0,
+            Role::Musician => self.aux_sends.contains(&(aux_zero_based.saturating_add(1))),
+            Role::Unknown => false,
+        }
     }
 }
 
@@ -111,6 +210,9 @@ pub enum AuthError {
     Unauthorized,
     LockedInShowMode,
     InvalidParam,
+    RoleDormantInSingleMode,
+    AccountDisabled,
+    DuplicatePasscode,
 }
 
 impl AuthError {
@@ -120,6 +222,9 @@ impl AuthError {
             Self::Unauthorized => "unauthorized",
             Self::LockedInShowMode => "locked_in_show_mode",
             Self::InvalidParam => "invalid_param",
+            Self::RoleDormantInSingleMode => "role_dormant_in_single_mode",
+            Self::AccountDisabled => "account_disabled",
+            Self::DuplicatePasscode => "duplicate_passcode",
         }
     }
 }
@@ -187,67 +292,147 @@ impl AuthManager {
         match ip {
             IpAddr::V4(v4) => v4.is_loopback(),
             IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().map(|m| m.is_loopback()).unwrap_or(false)
+                v6.is_loopback()
+                    || v6
+                        .to_ipv4_mapped()
+                        .map(|m| m.is_loopback())
+                        .unwrap_or(false)
             }
         }
     }
 
-    pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session, AuthError> {
+    /// Returns true if any enabled `master` account still uses the initial default passcode `"0000"`.
+    pub fn is_default_master_passcode(&self) -> bool {
         let guard = self.inner.read().unwrap();
-        let rec = guard.data.users.get(username).ok_or(AuthError::InvalidCredentials)?;
-        if !ct_eq(rec.password.as_bytes(), password.as_bytes()) {
-            return Err(AuthError::InvalidCredentials);
-        }
-        if rec.role == Role::Unknown {
-            return Err(AuthError::Unauthorized);
-        }
-        Ok(Session {
-            username: username.to_string(),
-            role: rec.role.clone(),
-            aux_sends: rec.aux_sends.clone(),
-            visible_channels: rec.visible_channels.clone(),
-            token: rec.token.clone(),
+        guard.data.users.values().any(|rec| {
+            rec.enabled
+                && rec.role == Role::Master
+                && rec.effective_passcode() == DEFAULT_MASTER_PASSCODE
         })
     }
 
-    pub fn authenticate_token(&self, token: &str) -> Result<Session, AuthError> {
+    fn validate_session_for_mode(
+        rec: &AuthUserRecord,
+        username: &str,
+        dual_engineer_active: bool,
+    ) -> Result<Session, AuthError> {
+        if !rec.enabled {
+            return Err(AuthError::AccountDisabled);
+        }
+        match rec.role {
+            Role::Unknown => return Err(AuthError::Unauthorized),
+            Role::Foh | Role::Monitor if !dual_engineer_active => {
+                return Err(AuthError::RoleDormantInSingleMode);
+            }
+            Role::Musician if rec.aux_sends.is_empty() => {
+                return Err(AuthError::Unauthorized);
+            }
+            _ => {}
+        }
+        Ok(Session::from_record(username, rec))
+    }
+
+    /// Primary single-field Passcode / PIN login (osc-lua-api.md §3).
+    pub fn authenticate_passcode(
+        &self,
+        passcode: &str,
+        dual_engineer_active: bool,
+    ) -> Result<Session, AuthError> {
+        if passcode.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let guard = self.inner.read().unwrap();
+        let mut matched: Option<(&str, &AuthUserRecord)> = None;
+        let mut match_count: usize = 0;
+
+        // Constant-time scan over every enabled account so timing leaks neither user nor match position.
+        for (username, rec) in &guard.data.users {
+            if !rec.enabled {
+                continue;
+            }
+            let eff = rec.effective_passcode();
+            if !eff.is_empty() && ct_eq(eff.as_bytes(), passcode.as_bytes()) {
+                match_count += 1;
+                matched = Some((username.as_str(), rec));
+            }
+        }
+        if match_count > 1 {
+            return Err(AuthError::DuplicatePasscode);
+        }
+        let Some((username, rec)) = matched else {
+            return Err(AuthError::InvalidCredentials);
+        };
+        Self::validate_session_for_mode(rec, username, dual_engineer_active)
+    }
+
+    /// Transitional legacy username+password compatibility wrapper.
+    pub fn authenticate_password(
+        &self,
+        username: &str,
+        password: &str,
+        dual_engineer_active: bool,
+    ) -> Result<Session, AuthError> {
+        let guard = self.inner.read().unwrap();
+        let rec = guard
+            .data
+            .users
+            .get(username)
+            .ok_or(AuthError::InvalidCredentials)?;
+        if !rec.enabled {
+            return Err(AuthError::AccountDisabled);
+        }
+        let eff = rec.effective_passcode();
+        if eff.is_empty() || !ct_eq(eff.as_bytes(), password.as_bytes()) {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Self::validate_session_for_mode(rec, username, dual_engineer_active)
+    }
+
+    pub fn authenticate_token(
+        &self,
+        token: &str,
+        dual_engineer_active: bool,
+    ) -> Result<Session, AuthError> {
         if token.is_empty() {
             return Err(AuthError::InvalidCredentials);
         }
         let guard = self.inner.read().unwrap();
         for (username, rec) in &guard.data.users {
             if !rec.token.is_empty() && ct_eq(rec.token.as_bytes(), token.as_bytes()) {
-                if rec.role == Role::Unknown {
-                    return Err(AuthError::Unauthorized);
-                }
-                return Ok(Session {
-                    username: username.clone(),
-                    role: rec.role.clone(),
-                    aux_sends: rec.aux_sends.clone(),
-                    visible_channels: rec.visible_channels.clone(),
-                    token: rec.token.clone(),
-                });
+                return Self::validate_session_for_mode(rec, username, dual_engineer_active);
             }
         }
         Err(AuthError::InvalidCredentials)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn authorize_param(
         &self,
         session: &Session,
         param_id: u32,
         mode: EngineMode,
     ) -> Result<(), AuthError> {
-        self.authorize_param_with_aux_mask(session, param_id, mode, 0xFFFF)
+        self.authorize_param_with_context(session, param_id, mode, 0xFFFF, true)
     }
 
+    #[cfg(test)]
     pub fn authorize_param_with_aux_mask(
         &self,
         session: &Session,
         param_id: u32,
         mode: EngineMode,
         aux_mon_mask: u16,
+    ) -> Result<(), AuthError> {
+        self.authorize_param_with_context(session, param_id, mode, aux_mon_mask, true)
+    }
+
+    pub fn authorize_param_with_context(
+        &self,
+        session: &Session,
+        param_id: u32,
+        mode: EngineMode,
+        aux_mon_mask: u16,
+        dual_engineer_active: bool,
     ) -> Result<(), AuthError> {
         let dom = param_domain(param_id).ok_or(AuthError::InvalidParam)?;
         let field = param_field(param_id).ok_or(AuthError::InvalidParam)?;
@@ -261,14 +446,18 @@ impl AuthManager {
             return Ok(());
         }
 
-        // ADR-014 Dual-Engineer blind desk isolation with per-Aux FOH/MON ownership
-        // (aux_mon_mask bit a: 1=MON, 0=FOH; Master retains Supervisor takeover).
+        // ADR-014: foh and monitor roles are strictly dormant/rejected in Single Engineer mode.
+        if matches!(session.role, Role::Foh | Role::Monitor) && !dual_engineer_active {
+            return Err(AuthError::RoleDormantInSingleMode);
+        }
+
         if session.role == Role::Foh {
             return match dom {
                 ParamDomain::Channel => match field {
-                    ParamField::MonSplit | ParamField::MonMuteLinked | ParamField::AuxTapPoint => {
-                        Err(AuthError::Unauthorized)
-                    }
+                    ParamField::MonSplit
+                    | ParamField::MonMuteLinked
+                    | ParamField::AuxTapPoint
+                    | ParamField::SlaveTapPoint => Err(AuthError::Unauthorized),
                     _ => Ok(()),
                 },
                 ParamDomain::Aux => {
@@ -279,7 +468,10 @@ impl AuthManager {
                     }
                 }
                 ParamDomain::Send => {
-                    if field == ParamField::SendGain && sub < 16 && (aux_mon_mask & (1u16 << sub)) == 0 {
+                    if field == ParamField::SendGain
+                        && sub < 16
+                        && (aux_mon_mask & (1u16 << sub)) == 0
+                    {
                         Ok(())
                     } else {
                         Err(AuthError::Unauthorized)
@@ -301,16 +493,17 @@ impl AuthManager {
                         Ok(())
                     }
                 }
+                ParamDomain::Fx => Ok(()),
                 ParamDomain::Console => {
-                    if field == ParamField::IntercomFohToMon {
+                    if field == ParamField::IntercomFohToMon || field == ParamField::GlobalBpm {
                         Ok(())
                     } else {
                         Err(AuthError::Unauthorized)
                     }
                 }
-                ParamDomain::MonChannel
-                | ParamDomain::MonitorB
-                | ParamDomain::TalkbackB => Err(AuthError::Unauthorized),
+                ParamDomain::MonChannel | ParamDomain::MonitorB | ParamDomain::TalkbackB => {
+                    Err(AuthError::Unauthorized)
+                }
             };
         }
 
@@ -324,7 +517,10 @@ impl AuthManager {
                     }
                 }
                 ParamDomain::Send => {
-                    if field == ParamField::SendGain && sub < 16 && (aux_mon_mask & (1u16 << sub)) != 0 {
+                    if field == ParamField::SendGain
+                        && sub < 16
+                        && (aux_mon_mask & (1u16 << sub)) != 0
+                    {
                         Ok(())
                     } else {
                         Err(AuthError::Unauthorized)
@@ -334,6 +530,7 @@ impl AuthManager {
                 | ParamDomain::MonitorB
                 | ParamDomain::TalkbackB
                 | ParamDomain::MuteGrp => Ok(()),
+                ParamDomain::Fx => Ok(()),
                 ParamDomain::Console => match field {
                     ParamField::IntercomMonToFoh | ParamField::FxAuxSend => Ok(()),
                     _ => Err(AuthError::Unauthorized),
@@ -360,13 +557,15 @@ impl AuthManager {
                 if field != ParamField::SendGain {
                     return Err(AuthError::Unauthorized);
                 }
-                if !session.can_access_aux(sub) || !session.can_see_channel(strip) {
+                if !session.can_access_aux_with_mask(sub, 0xFFFF)
+                    || !session.can_see_channel(strip)
+                {
                     return Err(AuthError::Unauthorized);
                 }
                 Ok(())
             }
             ParamDomain::Aux => {
-                if !session.can_access_aux(strip) {
+                if !session.can_access_aux_with_mask(strip, 0xFFFF) {
                     return Err(AuthError::Unauthorized);
                 }
                 match field {
@@ -374,6 +573,40 @@ impl AuthManager {
                     _ => Err(AuthError::Unauthorized),
                 }
             }
+            _ => Err(AuthError::Unauthorized),
+        }
+    }
+
+    pub fn authorize_tempo_control(&self, session: &Session, dual_engineer_active: bool) -> Result<(), AuthError> {
+        if session.is_master() {
+            return Ok(());
+        }
+        if session.role == Role::Foh && dual_engineer_active {
+            return Ok(());
+        }
+        Err(AuthError::Unauthorized)
+    }
+
+    pub fn authorize_fx_tempo(
+        &self,
+        session: &Session,
+        slot: u8,
+        fx_mon_mask: u8,
+        dual_engineer_active: bool,
+    ) -> Result<(), AuthError> {
+        if slot >= 8 {
+            return Err(AuthError::InvalidParam);
+        }
+        if session.is_master() {
+            return Ok(());
+        }
+        if !dual_engineer_active {
+            return Err(AuthError::RoleDormantInSingleMode);
+        }
+        let is_mon = (fx_mon_mask & (1u8 << slot)) != 0;
+        match session.role {
+            Role::Foh if !is_mon => Ok(()),
+            Role::Monitor if is_mon => Ok(()),
             _ => Err(AuthError::Unauthorized),
         }
     }
@@ -387,7 +620,11 @@ impl AuthManager {
     }
 
     #[allow(dead_code)]
-    pub fn authorize_structural(&self, session: &Session, mode: EngineMode) -> Result<(), AuthError> {
+    pub fn authorize_structural(
+        &self,
+        session: &Session,
+        mode: EngineMode,
+    ) -> Result<(), AuthError> {
         if !session.is_master() {
             return Err(AuthError::Unauthorized);
         }
@@ -415,34 +652,132 @@ mod tests {
     use super::*;
     use crate::protocol::make_param_id;
 
-    const SAMPLE_AUTH: &str = r#"{
+    const CANONICAL_AUTH: &str = r#"{
         "users": {
             "admin": {
-                "password": "secret",
+                "label": "Master",
+                "passcode": "0000",
                 "role": "master",
+                "enabled": true,
                 "token": "tok_master",
                 "future_ext": {"mode": "dual"}
             },
+            "foh": {
+                "label": "FOH",
+                "passcode": "1000",
+                "role": "foh",
+                "enabled": true,
+                "token": "tok_foh"
+            },
+            "monitor": {
+                "label": "Monitor",
+                "passcode": "2000",
+                "role": "monitor",
+                "enabled": true,
+                "token": "tok_mon"
+            },
+            "user_1": {
+                "label": "Aux 1 (Example)",
+                "passcode": "",
+                "role": "musician",
+                "enabled": false,
+                "aux_sends": [1, 2],
+                "visible_channels": [1, 2, 5],
+                "token": "tok_mus_disabled"
+            },
             "mus1": {
+                "label": "Drums",
                 "password": "pw1",
                 "role": "musician",
+                "enabled": true,
                 "aux_sends": [1, 2],
                 "visible_channels": [1, 2, 5],
                 "token": "tok_mus1"
             }
         },
         "roles": {
-            "master": ["full_ui_access"],
+            "master": ["full_ui_access", "supervisor_switch_desk"],
+            "foh": ["foh_desk_only", "shared_adc_readout"],
+            "monitor": ["monitor_desk_only", "shared_adc_readout"],
             "musician": ["monitor_mix_only"]
         }
     }"#;
 
     #[test]
+    fn single_field_passcode_defaults_and_single_mode_gate() {
+        let mgr = AuthManager::from_json_str(CANONICAL_AUTH).unwrap();
+        assert!(mgr.is_default_master_passcode());
+
+        let master = mgr.authenticate_passcode("0000", false).unwrap();
+        assert_eq!(master.label, "Master");
+        assert!(master.can_switch_desk());
+        assert!(master.can_see_shared_adc_clip());
+
+        assert_eq!(
+            mgr.authenticate_passcode("1000", false).unwrap_err(),
+            AuthError::RoleDormantInSingleMode
+        );
+        assert_eq!(
+            mgr.authenticate_passcode("2000", false).unwrap_err(),
+            AuthError::RoleDormantInSingleMode
+        );
+
+        let foh = mgr.authenticate_passcode("1000", true).unwrap();
+        let mon = mgr.authenticate_passcode("2000", true).unwrap();
+        assert_eq!(foh.label, "FOH");
+        assert_eq!(mon.label, "Monitor");
+        assert!(!foh.can_switch_desk());
+        assert!(foh.can_see_shared_adc_clip());
+        assert!(mon.can_see_shared_adc_clip());
+        assert!(foh.can_see_master());
+        assert!(!mon.can_see_master());
+
+        let ch_fader = make_param_id(ParamDomain::Channel, 0, 0, ParamField::FaderGain);
+        let mon_fader = make_param_id(ParamDomain::MonChannel, 0, 0, ParamField::FaderGain);
+        assert_eq!(
+            mgr.authorize_param_with_context(&foh, ch_fader, EngineMode::Show, 0xFFFF, false),
+            Err(AuthError::RoleDormantInSingleMode)
+        );
+        assert_eq!(
+            mgr.authorize_param_with_context(&mon, mon_fader, EngineMode::Show, 0xFFFF, false),
+            Err(AuthError::RoleDormantInSingleMode)
+        );
+
+        let mus = mgr.authenticate_passcode("pw1", false).unwrap();
+        assert_eq!(mus.label, "Drums");
+        assert!(!mus.can_see_shared_adc_clip());
+        assert_eq!(
+            mgr.authenticate_token("tok_mus_disabled", true).unwrap_err(),
+            AuthError::AccountDisabled
+        );
+        assert_eq!(
+            mgr.authenticate_passcode("", true).unwrap_err(),
+            AuthError::InvalidCredentials
+        );
+    }
+
+    #[test]
+    fn duplicate_active_passcode_rejected() {
+        let dup_json = r#"{
+            "users": {
+                "a": { "label": "Master", "passcode": "1234", "role": "master", "token": "ta" },
+                "b": { "label": "FOH", "passcode": "1234", "role": "foh", "token": "tb" }
+            }
+        }"#;
+        let mgr = AuthManager::from_json_str(dup_json).unwrap();
+        assert!(!mgr.is_default_master_passcode());
+        assert_eq!(
+            mgr.authenticate_passcode("1234", true).unwrap_err(),
+            AuthError::DuplicatePasscode
+        );
+    }
+
+    #[test]
     fn rbac_master_and_musician_enforced() {
-        let mgr = AuthManager::from_json_str(SAMPLE_AUTH).unwrap();
-        let master = mgr.authenticate_password("admin", "secret").unwrap();
-        let mus = mgr.authenticate_token("tok_mus1").unwrap();
-        assert!(mgr.authenticate_password("admin", "wrong").is_err());
+        let mgr = AuthManager::from_json_str(CANONICAL_AUTH).unwrap();
+        let master = mgr.authenticate_password("admin", "0000", false).unwrap();
+        let mus = mgr.authenticate_token("tok_mus1", false).unwrap();
+        assert!(mgr.authenticate_password("admin", "wrong", false).is_err());
 
         let ch_fader = make_param_id(ParamDomain::Channel, 0, 0, ParamField::FaderGain);
         let pan_law = make_param_id(ParamDomain::Master, 0, 0, ParamField::PanLaw);
@@ -471,24 +806,17 @@ mod tests {
 
     #[test]
     fn preserves_unknown_extension_fields() {
-        let parsed: AuthFile = serde_json::from_str(SAMPLE_AUTH).unwrap();
+        let parsed: AuthFile = serde_json::from_str(CANONICAL_AUTH).unwrap();
         let admin = parsed.users.get("admin").unwrap();
         assert!(admin.extra.contains_key("future_ext"));
     }
+
     #[test]
     fn rbac_dual_engineer_blind_isolation() {
-        let json = r#"{
-            "users": {
-                "admin": { "password": "pw", "role": "master", "token": "t_master" },
-                "foh1": { "password": "pw", "role": "foh", "token": "t_foh" },
-                "mon1": { "password": "pw", "role": "monitor", "token": "t_mon" }
-            },
-            "roles": { "master": [], "foh": [], "monitor": [] }
-        }"#;
-        let mgr = AuthManager::from_json_str(json).unwrap();
-        let master = mgr.authenticate_token("t_master").unwrap();
-        let foh = mgr.authenticate_token("t_foh").unwrap();
-        let mon = mgr.authenticate_token("t_mon").unwrap();
+        let mgr = AuthManager::from_json_str(CANONICAL_AUTH).unwrap();
+        let master = mgr.authenticate_token("tok_master", true).unwrap();
+        let foh = mgr.authenticate_token("tok_foh", true).unwrap();
+        let mon = mgr.authenticate_token("tok_mon", true).unwrap();
 
         let ch_fader = make_param_id(ParamDomain::Channel, 0, 0, ParamField::FaderGain);
         let mon_fader = make_param_id(ParamDomain::MonChannel, 0, 0, ParamField::FaderGain);
@@ -504,7 +832,6 @@ mod tests {
         let ic_m2f = make_param_id(ParamDomain::Console, 0, 0, ParamField::IntercomMonToFoh);
         let cmode = make_param_id(ParamDomain::Console, 0, 0, ParamField::ConsoleMode);
 
-        // FOH desk allowed vs denied
         assert!(mgr.authorize_param(&foh, ch_fader, EngineMode::Show).is_ok());
         assert!(mgr.authorize_param(&foh, master_f, EngineMode::Show).is_ok());
         assert!(mgr.authorize_param(&foh, tb_a, EngineMode::Show).is_ok());
@@ -519,7 +846,6 @@ mod tests {
         assert!(mgr.authorize_param(&foh, ic_m2f, EngineMode::Show).is_err());
         assert!(mgr.authorize_param(&foh, cmode, EngineMode::Config).is_err());
 
-        // MON desk allowed vs denied
         assert!(mgr.authorize_param(&mon, mon_fader, EngineMode::Show).is_ok());
         assert!(mgr.authorize_param(&mon, aux_fader, EngineMode::Show).is_ok());
         assert!(mgr.authorize_param(&mon, send_g, EngineMode::Show).is_ok());
@@ -534,7 +860,6 @@ mod tests {
         assert!(mgr.authorize_param(&mon, ic_f2m, EngineMode::Show).is_err());
         assert!(mgr.authorize_param(&mon, cmode, EngineMode::Config).is_err());
 
-        // Master Supervisor takeover
         assert!(mgr.authorize_param(&master, mon_fader, EngineMode::Show).is_ok());
         assert!(mgr.authorize_param(&master, ch_fader, EngineMode::Show).is_ok());
         assert!(mgr.authorize_param(&master, cmode, EngineMode::Config).is_ok());
@@ -542,20 +867,11 @@ mod tests {
 
     #[test]
     fn rbac_per_aux_foh_mon_ownership() {
-        let json = r#"{
-            "users": {
-                "admin": { "password": "pw", "role": "master", "token": "t_master" },
-                "foh1": { "password": "pw", "role": "foh", "token": "t_foh" },
-                "mon1": { "password": "pw", "role": "monitor", "token": "t_mon" }
-            },
-            "roles": { "master": [], "foh": [], "monitor": [] }
-        }"#;
-        let mgr = AuthManager::from_json_str(json).unwrap();
-        let master = mgr.authenticate_token("t_master").unwrap();
-        let foh = mgr.authenticate_token("t_foh").unwrap();
-        let mon = mgr.authenticate_token("t_mon").unwrap();
+        let mgr = AuthManager::from_json_str(CANONICAL_AUTH).unwrap();
+        let master = mgr.authenticate_token("tok_master", true).unwrap();
+        let foh = mgr.authenticate_token("tok_foh", true).unwrap();
+        let mon = mgr.authenticate_token("tok_mon", true).unwrap();
 
-        // 0x0FFF: Aux 1..12 (idx 0..11) -> MON, Aux 13..16 (idx 12..15) -> FOH
         let mask: u16 = 0x0FFF;
         let aux1_fader = make_param_id(ParamDomain::Aux, 0, 0, ParamField::FaderGain);
         let aux13_fader = make_param_id(ParamDomain::Aux, 12, 0, ParamField::FaderGain);
@@ -563,24 +879,70 @@ mod tests {
         let send_aux13 = make_param_id(ParamDomain::Send, 0, 12, ParamField::SendGain);
         let assign_aux13 = make_param_id(ParamDomain::Console, 12, 0, ParamField::AuxAssignMon);
 
-        // FOH owns Aux 13..16 only
         assert!(mgr.authorize_param_with_aux_mask(&foh, aux13_fader, EngineMode::Show, mask).is_ok());
         assert!(mgr.authorize_param_with_aux_mask(&foh, send_aux13, EngineMode::Show, mask).is_ok());
         assert!(mgr.authorize_param_with_aux_mask(&foh, aux1_fader, EngineMode::Show, mask).is_err());
         assert!(mgr.authorize_param_with_aux_mask(&foh, send_aux1, EngineMode::Show, mask).is_err());
         assert!(mgr.authorize_param_with_aux_mask(&foh, assign_aux13, EngineMode::Config, mask).is_err());
 
-        // MON owns Aux 1..12 only
         assert!(mgr.authorize_param_with_aux_mask(&mon, aux1_fader, EngineMode::Show, mask).is_ok());
         assert!(mgr.authorize_param_with_aux_mask(&mon, send_aux1, EngineMode::Show, mask).is_ok());
         assert!(mgr.authorize_param_with_aux_mask(&mon, aux13_fader, EngineMode::Show, mask).is_err());
         assert!(mgr.authorize_param_with_aux_mask(&mon, send_aux13, EngineMode::Show, mask).is_err());
         assert!(mgr.authorize_param_with_aux_mask(&mon, assign_aux13, EngineMode::Config, mask).is_err());
 
-        // Master Supervisor accesses all Auxes & ownership mask
         assert!(mgr.authorize_param_with_aux_mask(&master, aux1_fader, EngineMode::Show, mask).is_ok());
         assert!(mgr.authorize_param_with_aux_mask(&master, aux13_fader, EngineMode::Show, mask).is_ok());
         assert!(mgr.authorize_param_with_aux_mask(&master, assign_aux13, EngineMode::Config, mask).is_ok());
     }
 
+    #[test]
+    fn rbac_sidechain_tempo_and_fx() {
+        let json = r#"{
+            "users": {
+                "admin": { "passcode": "0000", "role": "master", "enabled": true, "token": "t_m" },
+                "foh": { "passcode": "1000", "role": "foh", "enabled": true, "token": "t_f" },
+                "mon": { "passcode": "2000", "role": "monitor", "enabled": true, "token": "t_n" },
+                "mus": { "passcode": "3000", "role": "musician", "enabled": true, "aux_sends": [1], "token": "t_u" }
+            },
+            "roles": {}
+        }"#;
+        let mgr = AuthManager::from_json_str(json).unwrap();
+        let m = mgr.authenticate_token("t_m", true).unwrap();
+        let f = mgr.authenticate_token("t_f", true).unwrap();
+        let n = mgr.authenticate_token("t_n", true).unwrap();
+        let u = mgr.authenticate_token("t_u", true).unwrap();
+
+        let ch_sc = make_param_id(ParamDomain::Channel, 0, 0, ParamField::GateScFilterMode);
+        let mon_sc = make_param_id(ParamDomain::MonChannel, 0, 0, ParamField::CompScSource);
+        let bpm = make_param_id(ParamDomain::Console, 0, 0, ParamField::GlobalBpm);
+
+        assert!(mgr.authorize_param(&m, ch_sc, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&f, ch_sc, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&n, ch_sc, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&u, ch_sc, EngineMode::Show).is_err());
+
+        assert!(mgr.authorize_param(&m, mon_sc, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&n, mon_sc, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&f, mon_sc, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&u, mon_sc, EngineMode::Show).is_err());
+
+        assert!(mgr.authorize_param(&m, bpm, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&f, bpm, EngineMode::Show).is_ok());
+        assert!(mgr.authorize_param(&n, bpm, EngineMode::Show).is_err());
+        assert!(mgr.authorize_param(&u, bpm, EngineMode::Show).is_err());
+
+        assert!(mgr.authorize_tempo_control(&m, false).is_ok());
+        assert!(mgr.authorize_tempo_control(&f, true).is_ok());
+        assert!(mgr.authorize_tempo_control(&n, true).is_err());
+        assert!(mgr.authorize_tempo_control(&u, true).is_err());
+
+        // fx_mon_mask bit 3 (slot index 3) assigned to MON
+        assert!(mgr.authorize_fx_tempo(&m, 3, 1 << 3, true).is_ok());
+        assert!(mgr.authorize_fx_tempo(&n, 3, 1 << 3, true).is_ok());
+        assert!(mgr.authorize_fx_tempo(&f, 3, 1 << 3, true).is_err());
+        assert!(mgr.authorize_fx_tempo(&f, 2, 1 << 3, true).is_ok());
+        assert!(mgr.authorize_fx_tempo(&n, 2, 1 << 3, true).is_err());
+        assert!(mgr.authorize_fx_tempo(&u, 3, 1 << 3, true).is_err());
+    }
 }

@@ -102,6 +102,32 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     std::memset(mon_in_, 0, sizeof(mon_in_));
     std::memset(mon_post_, 0, sizeof(mon_post_));
     std::memset(silence_buf_, 0, sizeof(silence_buf_));
+    std::memset(sc_pre_ch_, 0, sizeof(sc_pre_ch_));
+    std::memset(sc_pre_media_, 0, sizeof(sc_pre_media_));
+    std::memset(sc_prev_ch_, 0, sizeof(sc_prev_ch_));
+    std::memset(sc_prev_aux_, 0, sizeof(sc_prev_aux_));
+    std::memset(sc_prev_grp_, 0, sizeof(sc_prev_grp_));
+    std::memset(sc_prev_fx_, 0, sizeof(sc_prev_fx_));
+    std::memset(sc_prev_media_, 0, sizeof(sc_prev_media_));
+    std::memset(ch_sc_listen_, 0, sizeof(ch_sc_listen_));
+    std::memset(ch_mon_sc_listen_, 0, sizeof(ch_mon_sc_listen_));
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        prev_foh_gate_sc_[c] = control::GateSidechainConfig{};
+        prev_foh_comp_sc_[c] = control::CompSidechainConfig{};
+    }
+    prev_fx_delay_cfg_ = control::FxTempoConfig{};
+    prev_global_bpm_ = 120.0f;
+    sc_pre_ch_mask_ = 0;
+    sc_pre_media_mask_ = 0;
+    sc_post_ch_mask_ = 0;
+    sc_post_aux_mask_ = 0;
+    sc_post_grp_mask_ = 0;
+    sc_post_fx_mask_ = 0;
+    sc_post_media_mask_ = 0;
+    pre_vsc_mixed_mask_ = 0;
+    sc_any_post_active_ = false;
+    sc_any_listen_active_ = false;
+    sc_any_xfading_ = false;
     std::memset(vsc_cur_, 0, sizeof(vsc_cur_));
     std::memset(vsc_tgt_, 0, sizeof(vsc_tgt_));
     std::memset(vsc_step_, 0, sizeof(vsc_step_));
@@ -216,6 +242,11 @@ bool MixerEngine::init(const EngineConfig& cfg) noexcept {
     matrix_.export_target_gains(initial.matrix_gains, n_sends);
     initial.resolve_effective_gains();
     scene_staging_.init(initial);
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        slave_tap_rt_[c] = initial.ch[c].slave_tap;
+        prev_foh_dsp_[c] = initial.ch[c].dsp;
+        prev_mon_cfg_[c] = initial.ch[c].mon;
+    }
 
     ch_stereo_link_rt_ = 0;
     aux_stereo_link_rt_ = 0;
@@ -282,6 +313,7 @@ void MixerEngine::clone_foh_to_mon(uint32_t ch) noexcept {
     sc.ch[ch].mon.polarity_invert = sc.ch[ch].polarity_invert;
     sc.ch[ch].mon.order = sc.ch[ch].order;
     sc.ch[ch].mon.hpf_lpf = sc.ch[ch].hpf_lpf;
+    sc.ch[ch].mon.dsp = sc.ch[ch].dsp;
     pending_mon_clone_mask_.fetch_or(1ULL << ch, std::memory_order_release);
 }
 
@@ -292,6 +324,7 @@ void MixerEngine::clone_all_foh_to_mon() noexcept {
         sc.ch[c].mon.polarity_invert = sc.ch[c].polarity_invert;
         sc.ch[c].mon.order = sc.ch[c].order;
         sc.ch[c].mon.hpf_lpf = sc.ch[c].hpf_lpf;
+        sc.ch[c].mon.dsp = sc.ch[c].dsp;
     }
     pending_mon_clone_mask_.fetch_or((1ULL << kNumChannels) - 1ULL, std::memory_order_release);
 }
@@ -776,14 +809,53 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
             cc.pan, cc.solo_pfl, cc.solo_afl,
             cc.order, cc.hpf_lpf, sc.global_pan_law, ramp);
 
+        if (__builtin_expect(!(cc.gate_sc == prev_foh_gate_sc_[c]), 0)) {
+            strips_[c].set_gate_sidechain(cc.gate_sc, ramp);
+            prev_foh_gate_sc_[c] = cc.gate_sc;
+        }
+        if (__builtin_expect(!(cc.comp_sc == prev_foh_comp_sc_[c]), 0)) {
+            strips_[c].set_comp_sidechain(cc.comp_sc, ramp);
+            prev_foh_comp_sc_[c] = cc.comp_sc;
+        }
+
+        if (__builtin_expect(!(cc.dsp == prev_foh_dsp_[c]), 0)) {
+            if (!(cc.dsp.gate == prev_foh_dsp_[c].gate)) {
+                const auto& g = cc.dsp.gate;
+                strips_[c].set_gate(g.open_db, g.close_db, g.reduction_db,
+                                    g.attack_ms, g.hold_ms, g.release_ms);
+            }
+            if (!(cc.dsp.comp == prev_foh_dsp_[c].comp)) {
+                const auto& k = cc.dsp.comp;
+                strips_[c].set_comp(k.thresh_db, k.knee_db, k.ratio,
+                                    k.attack_ms, k.release_ms, k.hold_ms);
+            }
+            for (uint32_t b = 0; b < 8; ++b) {
+                if (!(cc.dsp.eq[b] == prev_foh_dsp_[c].eq[b])) {
+                    const auto& e = cc.dsp.eq[b];
+                    strips_[c].set_eq_band(
+                        b,
+                        {static_cast<dsp::SvfMode>(e.mode), e.slope, e.freq, e.gain_db, e.q, e.enabled},
+                        ramp);
+                }
+            }
+            prev_foh_dsp_[c] = cc.dsp;
+        }
+
         const uint64_t bit = 1ULL << c;
         const bool was_split = (mon_split_mask_rt_ & bit) != 0ULL;
         const bool now_split = cc.mon_split_enabled;
         aux_tap_rt_[c] = cc.aux_tap;
+        slave_tap_rt_[c] = cc.slave_tap;
 
         if (now_split && !was_split) {
             // Atomic zero-click Clone FOH -> MON with 5-10 ms crossfade
             mon_strips_[c].clone_dsp_from(strips_[c], 0);
+            if (!(cc.mon.gate_sc == control::GateSidechainConfig{})) {
+                mon_strips_[c].set_gate_sidechain(cc.mon.gate_sc, 0);
+            }
+            if (!(cc.mon.comp_sc == control::CompSidechainConfig{})) {
+                mon_strips_[c].set_comp_sidechain(cc.mon.comp_sc, 0);
+            }
             mon_strips_[c].set_gain(sc.eff_ch_mon_gain[c], 0);
             mon_strips_[c].set_mute(sc.eff_ch_mon_gain[c] == 0.0f, 0);
             mon_strips_[c].set_solo(cc.mon.solo_pfl, false);
@@ -808,12 +880,40 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
                 (cc.mon.trim_gain != prev_mon_cfg_[c].trim_gain) ||
                 (cc.mon.polarity_invert != prev_mon_cfg_[c].polarity_invert) ||
                 (cc.mon.order != prev_mon_cfg_[c].order) ||
-                !(cc.mon.hpf_lpf == prev_mon_cfg_[c].hpf_lpf);
+                !(cc.mon.hpf_lpf == prev_mon_cfg_[c].hpf_lpf) ||
+                !(cc.mon.dsp == prev_mon_cfg_[c].dsp) ||
+                !(cc.mon.gate_sc == prev_mon_cfg_[c].gate_sc) ||
+                !(cc.mon.comp_sc == prev_mon_cfg_[c].comp_sc);
             if (!explicit_clone && dsp_changed) {
                 mon_strips_[c].apply_targets(
                     cc.mon.trim_gain, cc.mon.polarity_invert, sc.eff_ch_mon_gain[c],
                     0.0f, cc.mon.solo_pfl, false,
                     cc.mon.order, cc.mon.hpf_lpf, sc.global_pan_law, ramp);
+                if (!(cc.mon.dsp.gate == prev_mon_cfg_[c].dsp.gate)) {
+                    const auto& g = cc.mon.dsp.gate;
+                    mon_strips_[c].set_gate(g.open_db, g.close_db, g.reduction_db,
+                                            g.attack_ms, g.hold_ms, g.release_ms);
+                }
+                if (!(cc.mon.dsp.comp == prev_mon_cfg_[c].dsp.comp)) {
+                    const auto& k = cc.mon.dsp.comp;
+                    mon_strips_[c].set_comp(k.thresh_db, k.knee_db, k.ratio,
+                                            k.attack_ms, k.release_ms, k.hold_ms);
+                }
+                for (uint32_t b = 0; b < 8; ++b) {
+                    if (!(cc.mon.dsp.eq[b] == prev_mon_cfg_[c].dsp.eq[b])) {
+                        const auto& e = cc.mon.dsp.eq[b];
+                        mon_strips_[c].set_eq_band(
+                            b,
+                            {static_cast<dsp::SvfMode>(e.mode), e.slope, e.freq, e.gain_db, e.q, e.enabled},
+                            ramp);
+                    }
+                }
+                if (!(cc.mon.gate_sc == prev_mon_cfg_[c].gate_sc)) {
+                    mon_strips_[c].set_gate_sidechain(cc.mon.gate_sc, ramp);
+                }
+                if (!(cc.mon.comp_sc == prev_mon_cfg_[c].comp_sc)) {
+                    mon_strips_[c].set_comp_sidechain(cc.mon.comp_sc, ramp);
+                }
                 prev_mon_cfg_[c] = cc.mon;
             } else {
                 // Keep cloned EQ/HPF/trim/polarity/order untouched; update MON gain & solo.
@@ -883,8 +983,187 @@ void MixerEngine::apply_scene_rt(const control::ConsoleScene& sc) noexcept {
     monitor_b_strip_.apply_targets(
         1.0f, sc.eff_monitor_b_gain, 0.0f, false, false, false, ramp);
 
+    recompute_sc_masks();
+    apply_fx_tempo_rt(sc);
+
     if (sc.apply_matrix && sc.matrix_send_count > 0) {
         matrix_.apply_target_gains(sc.matrix_gains, sc.matrix_send_count, ramp);
+    }
+}
+
+void MixerEngine::recompute_sc_masks() noexcept {
+    uint64_t pre_ch = 0, post_ch = 0;
+    uint8_t pre_med = 0, post_med = 0, post_fx = 0;
+    uint16_t post_aux = 0, post_grp = 0;
+    bool any_listen = false;
+    bool any_xfade = false;
+
+    auto mark_src = [&](uint8_t src, control::ScTapMode tap) noexcept {
+        if (src == control::kScSrcInternal) return;
+        if (src >= control::kScSrcChBase && src < control::kScSrcChBase + kNumChannels) {
+            const uint32_t idx = src - control::kScSrcChBase;
+            if (tap == control::ScTapMode::PreDsp) pre_ch |= (1ULL << idx);
+            else post_ch |= (1ULL << idx);
+        } else if (src >= control::kScSrcGrpBase && src < control::kScSrcGrpBase + kNumGroups) {
+            post_grp |= static_cast<uint16_t>(1u << (src - control::kScSrcGrpBase));
+        } else if (src >= control::kScSrcAuxBase && src < control::kScSrcAuxBase + kNumAux) {
+            post_aux |= static_cast<uint16_t>(1u << (src - control::kScSrcAuxBase));
+        } else if (src >= control::kScSrcFxBase && src < control::kScSrcFxBase + kNumFx) {
+            post_fx |= static_cast<uint8_t>(1u << (src - control::kScSrcFxBase));
+        } else if (src == control::kScSrcMediaA) {
+            if (tap == control::ScTapMode::PreDsp) pre_med |= 0x1u;
+            else post_med |= 0x1u;
+        } else if (src == control::kScSrcMediaB) {
+            if (tap == control::ScTapMode::PreDsp) pre_med |= 0x2u;
+            else post_med |= 0x2u;
+        }
+    };
+
+    auto scan_strip = [&](const dsp::ChannelStrip& st) noexcept {
+        const auto& gs = st.gate_sidechain();
+        const auto& cs = st.comp_sidechain();
+        mark_src(gs.source, gs.tap);
+        mark_src(cs.source, cs.tap);
+        if (st.gate_sc_xfading()) {
+            any_xfade = true;
+            mark_src(st.gate_sc_prev_source(), st.gate_sc_prev_tap());
+        }
+        if (st.comp_sc_xfading()) {
+            any_xfade = true;
+            mark_src(st.comp_sc_prev_source(), st.comp_sc_prev_tap());
+        }
+        if (st.sc_listen_active()) {
+            any_listen = true;
+        }
+    };
+
+    for (uint32_t c = 0; c < kNumChannels; ++c) {
+        scan_strip(strips_[c]);
+        if (__builtin_expect((mon_active_mask_rt_ & (1ULL << c)) != 0ULL, 0)) {
+            scan_strip(mon_strips_[c]);
+        }
+    }
+
+    sc_pre_ch_mask_ = pre_ch;
+    sc_pre_media_mask_ = pre_med;
+    sc_post_ch_mask_ = post_ch;
+    sc_post_aux_mask_ = post_aux;
+    sc_post_grp_mask_ = post_grp;
+    sc_post_fx_mask_ = post_fx;
+    sc_post_media_mask_ = post_med;
+    sc_any_post_active_ = (post_ch != 0ULL || post_aux != 0u || post_grp != 0u ||
+                           post_fx != 0u || post_med != 0u);
+    sc_any_listen_active_ = any_listen;
+    sc_any_xfading_ = any_xfade;
+}
+
+const float* MixerEngine::resolve_sc_ptr(uint8_t source, control::ScTapMode tap) const noexcept {
+    if (source == control::kScSrcInternal) return nullptr;
+    if (source >= control::kScSrcChBase && source < control::kScSrcChBase + kNumChannels) {
+        const uint32_t idx = source - control::kScSrcChBase;
+        return (tap == control::ScTapMode::PreDsp) ? sc_pre_ch_[idx] : sc_prev_ch_[idx];
+    }
+    if (source >= control::kScSrcGrpBase && source < control::kScSrcGrpBase + kNumGroups) {
+        return sc_prev_grp_[source - control::kScSrcGrpBase];
+    }
+    if (source >= control::kScSrcAuxBase && source < control::kScSrcAuxBase + kNumAux) {
+        return sc_prev_aux_[source - control::kScSrcAuxBase];
+    }
+    if (source >= control::kScSrcFxBase && source < control::kScSrcFxBase + kNumFx) {
+        return sc_prev_fx_[source - control::kScSrcFxBase];
+    }
+    if (source == control::kScSrcMediaA) {
+        return (tap == control::ScTapMode::PreDsp) ? sc_pre_media_[0] : sc_prev_media_[0];
+    }
+    if (source == control::kScSrcMediaB) {
+        return (tap == control::ScTapMode::PreDsp) ? sc_pre_media_[1] : sc_prev_media_[1];
+    }
+    return nullptr;
+}
+
+void MixerEngine::prepare_sc_pre_taps(const backend::ProcessBuffers& bufs, uint32_t nframes) noexcept {
+    const bool has_vsc = vsc_player_.is_playing();
+    uint64_t m = sc_pre_ch_mask_;
+    while (m != 0ULL) {
+        const uint32_t c = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        const float* live = bufs.ch_in[c] ? bufs.ch_in[c] : silence_buf_;
+        const float* src = live;
+        if (has_vsc || vsc_cur_[c] > 0.0f || vsc_rem_[c] > 0) {
+            mix_vsc_input(c, live, ch_mix_in_[c], nframes);
+            pre_vsc_mixed_mask_ |= (1ULL << c);
+            src = ch_mix_in_[c];
+        }
+        const float tg = strips_[c].current_trim() * strips_[c].polarity();
+        for (uint32_t i = 0; i < nframes; ++i) {
+            sc_pre_ch_[c][i] = src[i] * tg;
+        }
+    }
+    if (sc_pre_media_mask_ & 0x1u) {
+        const float* l = bufs.media_a_in[0] ? bufs.media_a_in[0] : silence_buf_;
+        const float* r = bufs.media_a_in[1] ? bufs.media_a_in[1] : silence_buf_;
+        for (uint32_t i = 0; i < nframes; ++i) sc_pre_media_[0][i] = 0.5f * (l[i] + r[i]);
+    }
+    if (sc_pre_media_mask_ & 0x2u) {
+        const float* l = bufs.media_b_in[0] ? bufs.media_b_in[0] : silence_buf_;
+        const float* r = bufs.media_b_in[1] ? bufs.media_b_in[1] : silence_buf_;
+        for (uint32_t i = 0; i < nframes; ++i) sc_pre_media_[1][i] = 0.5f * (l[i] + r[i]);
+    }
+}
+
+void MixerEngine::capture_sc_post_taps(uint32_t nframes) noexcept {
+    uint64_t cm = sc_post_ch_mask_;
+    while (cm != 0ULL) {
+        const uint32_t c = static_cast<uint32_t>(__builtin_ctzll(cm));
+        cm &= (cm - 1ULL);
+        std::memcpy(sc_prev_ch_[c], ch_post_[c], sizeof(float) * nframes);
+    }
+    uint32_t am = sc_post_aux_mask_;
+    while (am != 0u) {
+        const uint32_t a = static_cast<uint32_t>(__builtin_ctz(am));
+        am &= (am - 1u);
+        std::memcpy(sc_prev_aux_[a], aux_post_[a], sizeof(float) * nframes);
+    }
+    uint32_t gm = sc_post_grp_mask_;
+    while (gm != 0u) {
+        const uint32_t g = static_cast<uint32_t>(__builtin_ctz(gm));
+        gm &= (gm - 1u);
+        for (uint32_t i = 0; i < nframes; ++i) {
+            sc_prev_grp_[g][i] = 0.5f * (grp_post_[g * 2][i] + grp_post_[g * 2 + 1][i]);
+        }
+    }
+    uint32_t fm = sc_post_fx_mask_;
+    while (fm != 0u) {
+        const uint32_t f = static_cast<uint32_t>(__builtin_ctz(fm));
+        fm &= (fm - 1u);
+        for (uint32_t i = 0; i < nframes; ++i) {
+            sc_prev_fx_[f][i] = 0.5f * (fx_out_[f * 2][i] + fx_out_[f * 2 + 1][i]);
+        }
+    }
+    if (sc_post_media_mask_ & 0x1u) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            sc_prev_media_[0][i] = 0.5f * (media_a_post_[0][i] + media_a_post_[1][i]);
+        }
+    }
+    if (sc_post_media_mask_ & 0x2u) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            sc_prev_media_[1][i] = 0.5f * (media_b_post_[0][i] + media_b_post_[1][i]);
+        }
+    }
+}
+
+void MixerEngine::apply_fx_tempo_rt(const control::ConsoleScene& sc) noexcept {
+    // Slot 3 is the Stereo Ping-Pong Delay.
+    const auto& cfg = sc.fx_tempo[3];
+    const float bpm = std::clamp(sc.global_bpm, 30.0f, 300.0f);
+    if (!(cfg == prev_fx_delay_cfg_) || (cfg.tempo_sync && bpm != prev_global_bpm_)) {
+        float ms = cfg.delay_ms;
+        if (cfg.tempo_sync) {
+            ms = (60000.0f / bpm) * control::fx_subdiv_multiplier(cfg.subdiv);
+        }
+        fx_rack_.set_delay_params(ms, ms, cfg.feedback, false);
+        prev_fx_delay_cfg_ = cfg;
+        prev_global_bpm_ = bpm;
     }
 }
 
@@ -965,11 +1244,15 @@ void MixerEngine::run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint3
 
         const float* in_l = live_l;
         const float* in_r = live_r;
-        if (has_vsc || vsc_cur_[l] > 0.0f || vsc_rem_[l] > 0) {
+        if (__builtin_expect((pre_vsc_mixed_mask_ & (1ULL << l)) != 0ULL, 0)) {
+            in_l = ch_mix_in_[l];
+        } else if (has_vsc || vsc_cur_[l] > 0.0f || vsc_rem_[l] > 0) {
             mix_vsc_input(l, live_l, ch_mix_in_[l], nframes);
             in_l = ch_mix_in_[l];
         }
-        if (has_vsc || vsc_cur_[r] > 0.0f || vsc_rem_[r] > 0) {
+        if (__builtin_expect((pre_vsc_mixed_mask_ & (1ULL << r)) != 0ULL, 0)) {
+            in_r = ch_mix_in_[r];
+        } else if (has_vsc || vsc_cur_[r] > 0.0f || vsc_rem_[r] > 0) {
             mix_vsc_input(r, live_r, ch_mix_in_[r], nframes);
             in_r = ch_mix_in_[r];
         }
@@ -979,14 +1262,56 @@ void MixerEngine::run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint3
         float* tap_l = __builtin_expect(pre_ins_l, 0) ? ch_pre_ins_[l] : nullptr;
         float* tap_r = __builtin_expect(pre_ins_r, 0) ? ch_pre_ins_[r] : nullptr;
 
+        float* stap_l = (cur_bufs_ && l < cur_bufs_->slave_tap_count) ? cur_bufs_->slave_tap_out[l] : nullptr;
+        float* stap_r = (cur_bufs_ && r < cur_bufs_->slave_tap_count) ? cur_bufs_->slave_tap_out[r] : nullptr;
+        const bool post_fx_l = (slave_tap_rt_[l] == control::SlaveTapPoint::PostInstrumentFx);
+        const bool post_fx_r = (slave_tap_rt_[r] == control::SlaveTapPoint::PostInstrumentFx);
+
+        auto build_sc = [&](const dsp::ChannelStrip& st, float* listen_buf) noexcept -> dsp::ChannelStrip::SidechainInputs {
+            dsp::ChannelStrip::SidechainInputs si{};
+            const auto& gs = st.gate_sidechain();
+            const auto& cs = st.comp_sidechain();
+            si.gate_cur = resolve_sc_ptr(gs.source, gs.tap);
+            if (st.gate_sc_xfading()) {
+                si.gate_prev = resolve_sc_ptr(st.gate_sc_prev_source(), st.gate_sc_prev_tap());
+            }
+            si.comp_cur = resolve_sc_ptr(cs.source, cs.tap);
+            if (st.comp_sc_xfading()) {
+                si.comp_prev = resolve_sc_ptr(st.comp_sc_prev_source(), st.comp_sc_prev_tap());
+            }
+            if (st.sc_listen_active()) {
+                si.out_listen = listen_buf;
+            }
+            return si;
+        };
+
+        const bool sc_l = __builtin_expect(strips_[l].gate_sc_any_active() || strips_[l].comp_sc_any_active(), 0);
+        const bool sc_r = __builtin_expect(strips_[r].gate_sc_any_active() || strips_[r].comp_sc_any_active(), 0);
+
         if ((link_mask & (1u << p)) != 0) {
+            dsp::ChannelStrip::SidechainInputs si_l{};
+            const dsp::ChannelStrip::SidechainInputs* p_si = nullptr;
+            if (sc_l) {
+                si_l = build_sc(strips_[l], ch_sc_listen_[l]);
+                p_si = &si_l;
+            }
             dsp::ChannelStrip::process_stereo_linked(
                 strips_[l], strips_[r], in_l, in_r,
                 ch_pre_[l], ch_pre_[r], ch_post_[l], ch_post_[r], nframes,
-                tap_l, tap_r);
+                tap_l, tap_r, stap_l, stap_r, post_fx_l, post_fx_r, p_si);
         } else {
-            strips_[l].process_pre_post(in_l, ch_pre_[l], ch_post_[l], nframes, tap_l);
-            strips_[r].process_pre_post(in_r, ch_pre_[r], ch_post_[r], nframes, tap_r);
+            if (sc_l) {
+                const auto si = build_sc(strips_[l], ch_sc_listen_[l]);
+                strips_[l].process_pre_post(in_l, ch_pre_[l], ch_post_[l], nframes, tap_l, stap_l, post_fx_l, &si);
+            } else {
+                strips_[l].process_pre_post(in_l, ch_pre_[l], ch_post_[l], nframes, tap_l, stap_l, post_fx_l);
+            }
+            if (sc_r) {
+                const auto si = build_sc(strips_[r], ch_sc_listen_[r]);
+                strips_[r].process_pre_post(in_r, ch_pre_[r], ch_post_[r], nframes, tap_r, stap_r, post_fx_r, &si);
+            } else {
+                strips_[r].process_pre_post(in_r, ch_pre_[r], ch_post_[r], nframes, tap_r, stap_r, post_fx_r);
+            }
         }
 
         // Default zero-cost Aux/FX-MON pointers (FOH branch or PreInsert tap)
@@ -1004,13 +1329,36 @@ void MixerEngine::run_stage1_range(uint32_t pair_begin, uint32_t pair_end, uint3
             continue;
         }
 
+        const bool msc_l = mon_l && (mon_strips_[l].gate_sc_any_active() || mon_strips_[l].comp_sc_any_active());
+        const bool msc_r = mon_r && (mon_strips_[r].gate_sc_any_active() || mon_strips_[r].comp_sc_any_active());
         if (mon_l && mon_r && (link_mask & (1u << p)) != 0) {
+            dsp::ChannelStrip::SidechainInputs si_m{};
+            const dsp::ChannelStrip::SidechainInputs* p_sim = nullptr;
+            if (msc_l) {
+                si_m = build_sc(mon_strips_[l], ch_mon_sc_listen_[l]);
+                p_sim = &si_m;
+            }
             dsp::ChannelStrip::process_stereo_linked(
                 mon_strips_[l], mon_strips_[r], in_l, in_r,
-                ch_mon_pre_[l], ch_mon_pre_[r], ch_mon_post_[l], ch_mon_post_[r], nframes);
+                ch_mon_pre_[l], ch_mon_pre_[r], ch_mon_post_[l], ch_mon_post_[r], nframes,
+                nullptr, nullptr, nullptr, nullptr, false, false, p_sim);
         } else {
-            if (mon_l) mon_strips_[l].process_pre_post(in_l, ch_mon_pre_[l], ch_mon_post_[l], nframes);
-            if (mon_r) mon_strips_[r].process_pre_post(in_r, ch_mon_pre_[r], ch_mon_post_[r], nframes);
+            if (mon_l) {
+                if (msc_l) {
+                    const auto si = build_sc(mon_strips_[l], ch_mon_sc_listen_[l]);
+                    mon_strips_[l].process_pre_post(in_l, ch_mon_pre_[l], ch_mon_post_[l], nframes, nullptr, nullptr, false, &si);
+                } else {
+                    mon_strips_[l].process_pre_post(in_l, ch_mon_pre_[l], ch_mon_post_[l], nframes);
+                }
+            }
+            if (mon_r) {
+                if (msc_r) {
+                    const auto si = build_sc(mon_strips_[r], ch_mon_sc_listen_[r]);
+                    mon_strips_[r].process_pre_post(in_r, ch_mon_pre_[r], ch_mon_post_[r], nframes, nullptr, nullptr, false, &si);
+                } else {
+                    mon_strips_[r].process_pre_post(in_r, ch_mon_pre_[r], ch_mon_post_[r], nframes);
+                }
+            }
         }
 
         if (mon_l) {
@@ -1168,6 +1516,12 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
     }
 
     const bool use_worker = cfg_.dual_core && worker_.is_running();
+
+    // 0c. Prepare Pre-DSP sidechain taps single-threaded before Stage 1 fork-join (0 extra latency)
+    pre_vsc_mixed_mask_ = 0ULL;
+    if (__builtin_expect(sc_pre_ch_mask_ != 0ULL || sc_pre_media_mask_ != 0u, 0)) {
+        prepare_sc_pre_taps(bufs, nframes);
+    }
 
     // Stage 1: 48 independent/stereo-linked strips + Media A/B + TalkBack
     if (use_worker) {
@@ -1347,6 +1701,27 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
             }
         }
     }
+    // Block 3 Momentary Key Listen (Monitor/Solo bus only — never Main/Aux/RF64)
+    if (__builtin_expect(sc_any_listen_active_, 0)) {
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            if (strips_[c].sc_listen_active()) {
+                any_solo = true;
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    mon_in_[0][i] += ch_sc_listen_[c][i];
+                    mon_in_[1][i] += ch_sc_listen_[c][i];
+                }
+            }
+            if (!monitor_b_active_rt_ &&
+                ((mon_active_mask_rt_ & (1ULL << c)) != 0ULL) &&
+                mon_strips_[c].sc_listen_active()) {
+                any_solo = true;
+                for (uint32_t i = 0; i < nframes; ++i) {
+                    mon_in_[0][i] += ch_mon_sc_listen_[c][i];
+                    mon_in_[1][i] += ch_mon_sc_listen_[c][i];
+                }
+            }
+        }
+    }
     if (!any_solo) {
         std::memcpy(mon_in_[0], main_post_[0], sizeof(float) * nframes);
         std::memcpy(mon_in_[1], main_post_[1], sizeof(float) * nframes);
@@ -1378,6 +1753,16 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
                 for (uint32_t i = 0; i < nframes; ++i) {
                     mon_b_in_[0][i] += aux_post_[a][i];
                     mon_b_in_[1][i] += aux_post_[a][i];
+                }
+            }
+        }
+        if (__builtin_expect(sc_any_listen_active_, 0)) {
+            for (uint32_t c = 0; c < kNumChannels; ++c) {
+                if (((mon_active_mask_rt_ & (1ULL << c)) != 0ULL) && mon_strips_[c].sc_listen_active()) {
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        mon_b_in_[0][i] += ch_mon_sc_listen_[c][i];
+                        mon_b_in_[1][i] += ch_mon_sc_listen_[c][i];
+                    }
                 }
             }
         }
@@ -1434,6 +1819,14 @@ void MixerEngine::process_block(const backend::ProcessBuffers& bufs, uint32_t nf
         if (bufs.matrix_out[m * 2 + 1]) {
             for (uint32_t i = 0; i < nframes; ++i) bufs.matrix_out[m * 2 + 1][i] = mtx_post_[m * 2 + 1][i] * safety_buf_[i];
         }
+    }
+
+    //   4b) Capture previous-block Post-DSP / Bus sidechain taps (0 main audio latency)
+    if (__builtin_expect(sc_any_post_active_, 0)) {
+        capture_sc_post_taps(nframes);
+    }
+    if (__builtin_expect(sc_any_xfading_, 0)) {
+        recompute_sc_masks();
     }
 
     //   5) Wait-free enqueue of raw LIVE inputs to Core 0 RF64 recorder

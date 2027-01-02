@@ -372,3 +372,9 @@ target_include_directories(test_adr014_foh_mon_split PRIVATE "${CMAKE_CURRENT_SO
 target_compile_options(test_adr014_foh_mon_split PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
 target_link_libraries(test_adr014_foh_mon_split PRIVATE olms_engine_core)
 
+# Block 3: Gate/Comp Sidechain, Key Listen, Ducking & Tempo-Synced Delay tests
+add_executable(test_sidechain_and_tempo tests/test_sidechain_and_tempo.cpp)
+target_include_directories(test_sidechain_and_tempo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_sidechain_and_tempo PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+target_link_libraries(test_sidechain_and_tempo PRIVATE olms_engine_core)
+

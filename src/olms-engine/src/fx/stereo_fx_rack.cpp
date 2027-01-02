@@ -82,8 +82,14 @@ struct StereoFxRack::Impl {
     struct StereoDelaySlot {
         signalsmith::delay::Delay<float> delay_l;
         signalsmith::delay::Delay<float> delay_r;
+        float sample_rate{48000.0f};
+        float max_delay_samples{120000.0f};
         float delay_samples_l{12000.0f};
         float delay_samples_r{18000.0f};
+        float prev_delay_samples_l{12000.0f};
+        float prev_delay_samples_r{18000.0f};
+        uint32_t xfade_rem{0};
+        uint32_t xfade_len{1200}; // ~25 ms @ 48 kHz
         float feedback{0.35f};
         float damp_l{0.0f};
         float damp_r{0.0f};
@@ -200,12 +206,19 @@ bool StereoFxRack::init(double sample_rate) noexcept {
         p.strev.mute();
     }
 
-    // Slot 6: Signalsmith Stereo Ping-Pong Delay (up to 1.0 s pre-allocated)
-    const int max_delay = static_cast<int>(sample_rate) + 64;
+    // Slot 3: Signalsmith Stereo Ping-Pong Delay (up to 2.5 s pre-allocated off-RT)
+    const int max_delay = static_cast<int>(sample_rate * 2.5) + 64;
     impl_->delay.delay_l.resize(max_delay, 0.0f);
     impl_->delay.delay_r.resize(max_delay, 0.0f);
+    impl_->delay.sample_rate = static_cast<float>(sample_rate);
+    impl_->delay.max_delay_samples = static_cast<float>(sample_rate * 2.45);
     impl_->delay.delay_samples_l = static_cast<float>(sample_rate * 0.250);
     impl_->delay.delay_samples_r = static_cast<float>(sample_rate * 0.375);
+    impl_->delay.prev_delay_samples_l = impl_->delay.delay_samples_l;
+    impl_->delay.prev_delay_samples_r = impl_->delay.delay_samples_r;
+    impl_->delay.xfade_len = static_cast<uint32_t>(sample_rate * 0.025);
+    if (impl_->delay.xfade_len < 64) impl_->delay.xfade_len = 64;
+    impl_->delay.xfade_rem = 0;
     impl_->delay.feedback = 0.35f;
     impl_->delay.damp_l = 0.0f;
     impl_->delay.damp_r = 0.0f;
@@ -293,17 +306,49 @@ void StereoFxRack::process_slot(uint32_t slot_idx,
     }
 
     if (slot_idx == 3) {
-        const float c = impl_->delay.damp_coeff;
-        const float fb = impl_->delay.feedback;
-        for (uint32_t i = 0; i < nframes; ++i) {
-            const float dl = impl_->delay.delay_l.read(impl_->delay.delay_samples_l);
-            const float dr = impl_->delay.delay_r.read(impl_->delay.delay_samples_r);
-            impl_->delay.damp_l += c * (dl - impl_->delay.damp_l);
-            impl_->delay.damp_r += c * (dr - impl_->delay.damp_r);
-            impl_->delay.delay_l.write(in_l[i] + impl_->delay.damp_r * fb);
-            impl_->delay.delay_r.write(in_r[i] + impl_->delay.damp_l * fb);
-            out_l[i] = dl;
-            out_r[i] = dr;
+        auto& d = impl_->delay;
+        const float c = d.damp_coeff;
+        const float fb = d.feedback;
+        if (__builtin_expect(d.xfade_rem == 0, 1)) {
+            for (uint32_t i = 0; i < nframes; ++i) {
+                const float dl = d.delay_l.read(d.delay_samples_l);
+                const float dr = d.delay_r.read(d.delay_samples_r);
+                d.damp_l += c * (dl - d.damp_l);
+                d.damp_r += c * (dr - d.damp_r);
+                d.delay_l.write(in_l[i] + d.damp_r * fb);
+                d.delay_r.write(in_r[i] + d.damp_l * fb);
+                out_l[i] = dl;
+                out_r[i] = dr;
+            }
+        } else {
+            const float inv_len = 1.0f / static_cast<float>(d.xfade_len);
+            for (uint32_t i = 0; i < nframes; ++i) {
+                float dl = 0.0f;
+                float dr = 0.0f;
+                if (d.xfade_rem > 0) {
+                    const float t = 1.0f - static_cast<float>(d.xfade_rem) * inv_len;
+                    const float old_l = d.delay_l.read(d.prev_delay_samples_l);
+                    const float old_r = d.delay_r.read(d.prev_delay_samples_r);
+                    const float new_l = d.delay_l.read(d.delay_samples_l);
+                    const float new_r = d.delay_r.read(d.delay_samples_r);
+                    dl = (1.0f - t) * old_l + t * new_l;
+                    dr = (1.0f - t) * old_r + t * new_r;
+                    --d.xfade_rem;
+                    if (d.xfade_rem == 0) {
+                        d.prev_delay_samples_l = d.delay_samples_l;
+                        d.prev_delay_samples_r = d.delay_samples_r;
+                    }
+                } else {
+                    dl = d.delay_l.read(d.delay_samples_l);
+                    dr = d.delay_r.read(d.delay_samples_r);
+                }
+                d.damp_l += c * (dl - d.damp_l);
+                d.damp_r += c * (dr - d.damp_r);
+                d.delay_l.write(in_l[i] + d.damp_r * fb);
+                d.delay_r.write(in_r[i] + d.damp_l * fb);
+                out_l[i] = dl;
+                out_r[i] = dr;
+            }
         }
         return;
     }
@@ -328,6 +373,57 @@ void StereoFxRack::process_slot(uint32_t slot_idx,
         }
     }
     impl_->chorus.phase = ph;
+}
+
+void StereoFxRack::set_delay_params(float delay_ms_l,
+                                    float delay_ms_r,
+                                    float feedback,
+                                    bool immediate) noexcept {
+    if (!impl_) return;
+    auto& d = impl_->delay;
+    if (delay_ms_l < 10.0f) delay_ms_l = 10.0f;
+    if (delay_ms_l > 2450.0f) delay_ms_l = 2450.0f;
+    if (delay_ms_r < 10.0f) delay_ms_r = 10.0f;
+    if (delay_ms_r > 2450.0f) delay_ms_r = 2450.0f;
+    if (feedback < 0.0f) feedback = 0.0f;
+    if (feedback > 0.95f) feedback = 0.95f;
+    d.feedback = feedback;
+
+    float new_l = delay_ms_l * 0.001f * d.sample_rate;
+    float new_r = delay_ms_r * 0.001f * d.sample_rate;
+    if (new_l > d.max_delay_samples) new_l = d.max_delay_samples;
+    if (new_r > d.max_delay_samples) new_r = d.max_delay_samples;
+
+    if (immediate) {
+        d.delay_samples_l = new_l;
+        d.delay_samples_r = new_r;
+        d.prev_delay_samples_l = new_l;
+        d.prev_delay_samples_r = new_r;
+        d.xfade_rem = 0;
+        return;
+    }
+    if (std::fabs(new_l - d.delay_samples_l) > 1.0f ||
+        std::fabs(new_r - d.delay_samples_r) > 1.0f) {
+        d.prev_delay_samples_l = d.delay_samples_l;
+        d.prev_delay_samples_r = d.delay_samples_r;
+        d.delay_samples_l = new_l;
+        d.delay_samples_r = new_r;
+        d.xfade_rem = d.xfade_len;
+    }
+}
+
+float StereoFxRack::delay_ms_l() const noexcept {
+    if (!impl_ || impl_->delay.sample_rate <= 0.0f) return 0.0f;
+    return impl_->delay.delay_samples_l * 1000.0f / impl_->delay.sample_rate;
+}
+
+float StereoFxRack::delay_ms_r() const noexcept {
+    if (!impl_ || impl_->delay.sample_rate <= 0.0f) return 0.0f;
+    return impl_->delay.delay_samples_r * 1000.0f / impl_->delay.sample_rate;
+}
+
+float StereoFxRack::delay_feedback() const noexcept {
+    return impl_ ? impl_->delay.feedback : 0.0f;
 }
 
 } // namespace olms::fx

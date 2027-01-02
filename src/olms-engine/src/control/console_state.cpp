@@ -57,7 +57,25 @@ void ConsoleScene::init_defaults() noexcept {
         ch[c].fader_gain = 1.0f;
         ch[c].pan = 0.0f;
         ch[c].order = StripOrder::GEC;
+        const StripDspConfig def_dsp{
+            GateConfig{},
+            CompConfig{},
+            {
+                {3, 1, true,    90.0f,  0.0f, 0.707f}, // LowShelf
+                {5, 1, true,   180.0f,  0.5f, 1.0f},   // Bell
+                {5, 1, true,   280.0f, -1.5f, 1.2f},   // Bell
+                {5, 1, true,   800.0f,  0.0f, 1.0f},   // Bell
+                {5, 1, true,  2500.0f,  1.2f, 1.1f},   // Bell
+                {5, 1, true,  5000.0f,  0.8f, 1.0f},   // Bell
+                {4, 1, true, 10000.0f,  1.0f, 0.707f}, // HighShelf
+                {5, 1, true, 14000.0f,  0.0f, 1.0f},   // Bell
+            },
+        };
         ch[c].hpf_lpf = HpfLpfConfig{};
+        ch[c].slave_tap = SlaveTapPoint::PreDsp;
+        ch[c].dsp = def_dsp;
+        ch[c].gate_sc = GateSidechainConfig{};
+        ch[c].comp_sc = CompSidechainConfig{};
         ch[c].mon_split_enabled = false;
         ch[c].mon_mute_linked = true;
         ch[c].aux_tap = AuxTapPoint::PostInsert;
@@ -65,6 +83,9 @@ void ConsoleScene::init_defaults() noexcept {
         ch[c].mon.fader_gain = 1.0f;
         ch[c].mon.order = StripOrder::GEC;
         ch[c].mon.hpf_lpf = HpfLpfConfig{};
+        ch[c].mon.dsp = def_dsp;
+        ch[c].mon.gate_sc = GateSidechainConfig{};
+        ch[c].mon.comp_sc = CompSidechainConfig{};
         ch[c].mon.polarity_invert = false;
         ch[c].mon.mute = false;
         ch[c].mon.solo_pfl = false;
@@ -142,6 +163,11 @@ void ConsoleScene::init_defaults() noexcept {
     aux_stereo_link = 0;
     ramp_samples = kDefaultSceneRampSamples;
 
+    global_bpm = 120.0f;
+    for (uint32_t f = 0; f < kNumFx; ++f) {
+        fx_tempo[f] = FxTempoConfig{};
+    }
+
     resolve_effective_gains();
 }
 
@@ -161,10 +187,16 @@ void ConsoleScene::resolve_effective_gains() noexcept {
             ch[r].vsc_playback = ch[l].vsc_playback;
             ch[r].order = ch[l].order;
             ch[r].hpf_lpf = ch[l].hpf_lpf;
+            ch[r].slave_tap = ch[l].slave_tap;
+            ch[r].dsp = ch[l].dsp;
             ch[r].mon_split_enabled = ch[l].mon_split_enabled;
             ch[r].mon_mute_linked = ch[l].mon_mute_linked;
             ch[r].aux_tap = ch[l].aux_tap;
             ch[r].mon = ch[l].mon;
+            ch[r].gate_sc = ch[l].gate_sc;
+            ch[r].gate_sc.listen = false;
+            ch[r].comp_sc = ch[l].comp_sc;
+            ch[r].comp_sc.listen = false;
             // Mirror stereo pan around center
             const float mag = std::fabs(ch[l].pan);
             ch[l].pan = (mag > 0.0f) ? -mag : -1.0f;

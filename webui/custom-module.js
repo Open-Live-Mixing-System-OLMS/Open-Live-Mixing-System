@@ -107,6 +107,7 @@ let activeTier = 8;
 let tierSpec = Object.assign({}, TIERS[8]);
 let sessionName = "";
 let bufferCfg = "64:3";
+let consoleMode = "single"; // ADR-014: "single" | "dual"
 
 // Route maps
 let nameToSsid = {};
@@ -206,6 +207,7 @@ function getAuthContext() {
         maxInputs: tierSpec.inputs || 48,
         maxAux: tierSpec.aux || 16,
         opState: (engineStatus && engineStatus.op_state) || "show",
+        consoleMode: consoleMode,
     };
 }
 
@@ -214,7 +216,9 @@ function pushAuthStateToClient(clientId, session, extra) {
     emitClient(clientId, "/olms/auth/state", JSON.stringify(pub));
     emitClient(clientId, "/olms/auth/authenticated", pub.authenticated ? 1 : 0);
     emitClient(clientId, "/olms/auth/role", pub.role);
-    emitClient(clientId, "/olms/auth/user", pub.username || (pub.authenticated ? "ok" : "locked"));
+    emitClient(clientId, "/olms/auth/user", pub.label || pub.username || (pub.authenticated ? "ok" : "locked"));
+    emitClient(clientId, "/olms/auth/label", pub.label || pub.username || "");
+    emitClient(clientId, "/olms/auth/default_passcode_warn", pub.defaultMasterWarning ? 1 : 0);
     emitClient(clientId, "/olms/auth/active_aux", pub.activeAux || 0);
     emitClient(clientId, "/olms/auth/aux_sends", JSON.stringify(pub.aux_sends));
     emitClient(clientId, "/olms/auth/visible_channels", JSON.stringify(pub.visible_channels));
@@ -1420,11 +1424,13 @@ module.exports = {
         const v0 = getArgVal(args, 0, 0);
         const mode = (engineStatus && engineStatus.mode) || "idle";
 
-        // Auth endpoints
+        // Auth endpoints (single-field passcode primary; 2-arg transitional alias)
         if (address === "/olms/auth/login") {
-            const uname = String(getArgVal(args, 0, ""));
-            const pw = String(getArgVal(args, 1, ""));
-            const res = authMgr.login(clientId, uname, pw);
+            const arg0 = String(getArgVal(args, 0, ""));
+            const arg1 = getArgVal(args, 1, null);
+            const res = (arg1 !== null && String(arg1).length > 0)
+                ? authMgr.login(clientId, arg0, String(arg1), { consoleMode })
+                : authMgr.login(clientId, arg0, { consoleMode });
             if (res.ok) {
                 emitClient(clientId, "/olms/auth/error", "");
                 pushAuthStateToClient(clientId, res.session);
@@ -1438,7 +1444,7 @@ module.exports = {
         }
         if (address === "/olms/auth/restore") {
             const tok = String(getArgVal(args, 0, ""));
-            const res = authMgr.restoreByToken(clientId, tok, mode);
+            const res = authMgr.restoreByToken(clientId, tok, mode, { consoleMode });
             if (res.ok || res.fallbackLocalMaster) {
                 emitClient(clientId, "/olms/auth/error", "");
                 pushAuthStateToClient(clientId, res.session);
@@ -1460,6 +1466,15 @@ module.exports = {
         if (address === "/olms/auth/whoami") {
             const s = authMgr.getSession(clientId) || authMgr.handleClientOpen(clientId, "", mode);
             pushAuthStateToClient(clientId, s);
+            return null;
+        }
+
+        if (address === "/olms/console/mode") {
+            consoleMode = Number(v0) >= 0.5 ? "dual" : "single";
+            if (engineConnected) {
+                sendArdour("/olms/console/mode", iArg(consoleMode === "dual" ? 1 : 0));
+            }
+            emitAll("/olms/console/mode_state", consoleMode);
             return null;
         }
 

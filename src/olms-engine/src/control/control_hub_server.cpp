@@ -304,7 +304,102 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
     auto& sc = engine_.stage_scene();
     const ParamDomain dom = param_domain(param_id);
     const uint8_t idx = param_strip(param_id);
+    const uint8_t sub = param_sub(param_id);
     const ParamField field = param_field(param_id);
+
+    auto apply_sc_field = [&](GateSidechainConfig& gsc, CompSidechainConfig& csc) -> bool {
+        switch (field) {
+            case ParamField::GateScFilterMode:
+                gsc.filter_mode = static_cast<ScFilterMode>(std::clamp<int>(static_cast<int>(value), 0, 3));
+                return true;
+            case ParamField::GateScFilterFreq:
+                gsc.freq_hz = std::clamp(value, 20.0f, 20000.0f);
+                return true;
+            case ParamField::GateScFilterQ:
+                gsc.q = std::clamp(value, 0.3f, 10.0f);
+                return true;
+            case ParamField::GateScListen:
+                gsc.listen = (value >= 0.5f);
+                return true;
+            case ParamField::GateScDuck:
+                gsc.duck = (value >= 0.5f);
+                return true;
+            case ParamField::GateScSource: {
+                const int raw = static_cast<int>(value + (value >= 0.0f ? 0.5f : -0.5f));
+                if (raw < 0 || raw > 255 || !is_valid_sc_source(static_cast<uint8_t>(raw))) return false;
+                gsc.source = static_cast<uint8_t>(raw);
+                return true;
+            }
+            case ParamField::GateScTap:
+                gsc.tap = (value >= 0.5f) ? ScTapMode::PostDsp : ScTapMode::PreDsp;
+                return true;
+            case ParamField::CompScFilterMode:
+                csc.filter_mode = static_cast<ScFilterMode>(std::clamp<int>(static_cast<int>(value), 0, 3));
+                return true;
+            case ParamField::CompScFilterFreq:
+                csc.freq_hz = std::clamp(value, 20.0f, 20000.0f);
+                return true;
+            case ParamField::CompScFilterQ:
+                csc.q = std::clamp(value, 0.3f, 10.0f);
+                return true;
+            case ParamField::CompScListen:
+                csc.listen = (value >= 0.5f);
+                return true;
+            case ParamField::CompScRangeDb:
+                csc.range_db = std::clamp(value, -60.0f, 0.0f);
+                return true;
+            case ParamField::CompScSource: {
+                const int raw = static_cast<int>(value + (value >= 0.0f ? 0.5f : -0.5f));
+                if (raw < 0 || raw > 255 || !is_valid_sc_source(static_cast<uint8_t>(raw))) return false;
+                csc.source = static_cast<uint8_t>(raw);
+                return true;
+            }
+            case ParamField::CompScTap:
+                csc.tap = (value >= 0.5f) ? ScTapMode::PostDsp : ScTapMode::PreDsp;
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    auto apply_dsp_field = [&](HpfLpfConfig& hp, StripDspConfig& dsp) -> bool {
+        switch (field) {
+            case ParamField::HpfEnabled:      hp.hpf_enabled = (value >= 0.5f); return true;
+            case ParamField::HpfFreq:         hp.hpf_freq = std::clamp(value, 20.0f, 2000.0f); return true;
+            case ParamField::HpfSlope:        hp.hpf_slope = (value >= 1.5f) ? 2 : 1; return true;
+            case ParamField::LpfEnabled:      hp.lpf_enabled = (value >= 0.5f); return true;
+            case ParamField::LpfFreq:         hp.lpf_freq = std::clamp(value, 1000.0f, 22000.0f); return true;
+            case ParamField::LpfSlope:        hp.lpf_slope = (value >= 1.5f) ? 2 : 1; return true;
+            case ParamField::GateOpenDb:      dsp.gate.open_db = std::clamp(value, -90.0f, 0.0f); return true;
+            case ParamField::GateCloseDb:     dsp.gate.close_db = std::clamp(value, -96.0f, 0.0f); return true;
+            case ParamField::GateReductionDb: dsp.gate.reduction_db = std::clamp(value, -90.0f, 0.0f); return true;
+            case ParamField::GateAttackMs:    dsp.gate.attack_ms = std::clamp(value, 0.05f, 200.0f); return true;
+            case ParamField::GateHoldMs:      dsp.gate.hold_ms = std::clamp(value, 0.0f, 2000.0f); return true;
+            case ParamField::GateReleaseMs:   dsp.gate.release_ms = std::clamp(value, 1.0f, 5000.0f); return true;
+            case ParamField::EqBandEnabled:
+                if (sub >= 8) return false;
+                dsp.eq[sub].enabled = (value >= 0.5f); return true;
+            case ParamField::EqBandType:
+                if (sub >= 8) return false;
+                dsp.eq[sub].mode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(value), 0, 7)); return true;
+            case ParamField::EqBandFreq:
+                if (sub >= 8) return false;
+                dsp.eq[sub].freq = std::clamp(value, 20.0f, 22000.0f); return true;
+            case ParamField::EqBandGainDb:
+                if (sub >= 8) return false;
+                dsp.eq[sub].gain_db = std::clamp(value, -24.0f, 24.0f); return true;
+            case ParamField::EqBandQ:
+                if (sub >= 8) return false;
+                dsp.eq[sub].q = std::clamp(value, 0.1f, 20.0f); return true;
+            case ParamField::CompThreshDb:    dsp.comp.thresh_db = std::clamp(value, -60.0f, 0.0f); return true;
+            case ParamField::CompKneeDb:      dsp.comp.knee_db = std::clamp(value, 0.0f, 24.0f); return true;
+            case ParamField::CompRatio:       dsp.comp.ratio = std::clamp(value, 1.0f, 20.0f); return true;
+            case ParamField::CompAttackMs:    dsp.comp.attack_ms = std::clamp(value, 0.05f, 200.0f); return true;
+            case ParamField::CompReleaseMs:   dsp.comp.release_ms = std::clamp(value, 1.0f, 5000.0f); return true;
+            case ParamField::CompHoldMs:      dsp.comp.hold_ms = std::clamp(value, 0.0f, 2000.0f); return true;
+            default: return false;
+        }
+    };
 
     auto apply_bus = [&](BusConfig& b) -> bool {
         switch (field) {
@@ -348,7 +443,12 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
                 case ParamField::AuxTapPoint:
                     sc.ch[idx].aux_tap = static_cast<AuxTapPoint>(std::clamp<int>(static_cast<int>(value), 0, 2));
                     return true;
-                default: return false;
+                case ParamField::SlaveTapPoint:
+                    sc.ch[idx].slave_tap = (value >= 0.5f) ? SlaveTapPoint::PostInstrumentFx : SlaveTapPoint::PreDsp;
+                    return true;
+                default:
+                    if (apply_sc_field(sc.ch[idx].gate_sc, sc.ch[idx].comp_sc)) return true;
+                    return apply_dsp_field(sc.ch[idx].hpf_lpf, sc.ch[idx].dsp);
             }
         case ParamDomain::MonChannel:
             if (idx >= kNumChannels) return false;
@@ -373,7 +473,9 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
                 case ParamField::AuxTapPoint:
                     sc.ch[idx].aux_tap = static_cast<AuxTapPoint>(std::clamp<int>(static_cast<int>(value), 0, 2));
                     return true;
-                default: return false;
+                default:
+                    if (apply_sc_field(sc.ch[idx].mon.gate_sc, sc.ch[idx].mon.comp_sc)) return true;
+                    return apply_dsp_field(sc.ch[idx].mon.hpf_lpf, sc.ch[idx].mon.dsp);
             }
         case ParamDomain::Aux:      return (idx < kNumAux) ? apply_bus(sc.aux[idx]) : false;
         case ParamDomain::Group:    return (idx < kNumGroups) ? apply_bus(sc.grp[idx]) : false;
@@ -475,6 +577,9 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
                 case ParamField::IntercomMonToFoh:
                     sc.intercom_mon_to_foh = (value >= 0.5f);
                     return true;
+                case ParamField::GlobalBpm:
+                    sc.global_bpm = std::clamp(value, 30.0f, 300.0f);
+                    return true;
                 case ParamField::FxAuxSend: {
                     const uint8_t sub = param_sub(param_id);
                     if (idx >= kNumFx || sub >= kNumAux) return false;
@@ -500,6 +605,24 @@ bool ControlHubServer::apply_param(uint32_t param_id, float value) noexcept {
             if (field == ParamField::FaderGain) { sc.vca[idx].gain = value; return true; }
             if (field == ParamField::Mute) { sc.vca[idx].mute = (value >= 0.5f); return true; }
             return false;
+        case ParamDomain::Fx:
+            if (idx >= kNumFx) return false;
+            switch (field) {
+                case ParamField::FxTempoSync:
+                    sc.fx_tempo[idx].tempo_sync = (value >= 0.5f);
+                    return true;
+                case ParamField::FxSubdivision:
+                    sc.fx_tempo[idx].subdiv = static_cast<FxSubdivision>(std::clamp<int>(static_cast<int>(value), 0, 4));
+                    return true;
+                case ParamField::FxDelayTimeMs:
+                    sc.fx_tempo[idx].delay_ms = std::clamp(value, 10.0f, 2500.0f);
+                    return true;
+                case ParamField::FxDelayFeedback:
+                    sc.fx_tempo[idx].feedback = std::clamp(value, 0.0f, 0.95f);
+                    return true;
+                default:
+                    return false;
+            }
         case ParamDomain::MuteGrp:
             if (idx >= kNumMuteGroups) return false;
             if (value >= 0.5f) sc.active_mute_groups |= static_cast<uint16_t>(1u << idx);

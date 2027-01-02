@@ -23,3 +23,6 @@ OLMS_CONTROL_HUB_METER_HZ=60
 OLMS_CONTROL_HUB_SCENES_DIR="/var/lib/olms/scenes"
 OLMS_CONTROL_HUB_STATUS_FILE="/run/olms/control-hub.json"
 OLMS_CONTROL_HUB_NODES_FILE="/run/olms/nodes.json"
+
+# Optional opt-in: allow LAN UDP /olms/tempo/{tap,bpm,source} on OSC port (default 0 = loopback only)
+OLMS_CONTROL_HUB_ALLOW_LAN_TEMPO_OSC=0

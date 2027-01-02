@@ -227,6 +227,31 @@ int main(int, char** argv) {
             sc.global_pan_law = static_cast<olms::control::PanLaw>((b / 100) % 3);
             engine.commit_scene(false);
         }
+        if (b == 150) {
+            auto& sc = engine.stage_scene();
+            sc.ch[0].gate_sc.filter_mode = olms::control::ScFilterMode::Bpf;
+            sc.ch[0].gate_sc.freq_hz = 1200.0f;
+            sc.ch[0].gate_sc.q = 2.0f;
+            sc.ch[0].gate_sc.duck = true;
+            sc.ch[0].gate_sc.listen = true;
+            sc.ch[0].gate_sc.source = olms::control::kScSrcChBase + 29;
+            sc.ch[0].gate_sc.tap = olms::control::ScTapMode::PreDsp;
+            sc.ch[1].comp_sc.filter_mode = olms::control::ScFilterMode::Hpf;
+            sc.ch[1].comp_sc.freq_hz = 250.0f;
+            sc.ch[1].comp_sc.range_db = -9.0f;
+            sc.ch[1].comp_sc.source = olms::control::kScSrcChBase + 2;
+            sc.ch[1].comp_sc.tap = olms::control::ScTapMode::PostDsp;
+            sc.global_bpm = 128.0f;
+            sc.fx_tempo[3].tempo_sync = true;
+            sc.fx_tempo[3].subdiv = olms::control::FxSubdivision::DottedEighth;
+            engine.commit_scene(false);
+        }
+        if (b == 250) {
+            auto& sc = engine.stage_scene();
+            sc.ch[0].gate_sc.source = olms::control::kScSrcChBase + 30;
+            sc.global_bpm = 152.0f;
+            engine.commit_scene(false);
+        }
         if (b == 300) {
             auto& sc = engine.stage_scene();
             sc.active_mute_groups = 0x0001u;

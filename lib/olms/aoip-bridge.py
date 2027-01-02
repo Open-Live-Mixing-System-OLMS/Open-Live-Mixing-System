@@ -105,6 +105,7 @@ def load_shell_conf(path: Path) -> Dict[str, str]:
         "OLMS_NET_ZITA_CHANNELS_UP": "8",
         "OLMS_NET_ZITA_CHANNELS_DOWN": "2",
         "OLMS_NET_SLAVE_LOCAL_CHANNELS": "",
+        "OLMS_NET_SLAVE_POST_INST_FX_CHANNELS": "",
         "OLMS_NET_SLAVE_RETURN_AUX": "1",
         "OLMS_NET_INSERT_SLOTS": "4",
         "OLMS_NET_TELEMETRY_PORT": "8095",
@@ -494,6 +495,8 @@ class AoipBridgeDaemon:
         self.telem_port = int(cfg.get("OLMS_NET_TELEMETRY_PORT", "8095") or "8095")
         self.osc_port = default_osc_port(self.role, cfg)
         self.local_channels = parse_channel_range(cfg.get("OLMS_NET_SLAVE_LOCAL_CHANNELS", ""))
+        self.post_inst_fx_channels = set(parse_channel_range(cfg.get("OLMS_NET_SLAVE_POST_INST_FX_CHANNELS", "")))
+        self.slave_tap_applied: Set[int] = set()
         try:
             self.return_aux = int(cfg.get("OLMS_NET_SLAVE_RETURN_AUX", "1") or "1")
         except ValueError:
@@ -786,7 +789,18 @@ class AoipBridgeDaemon:
         self.procs["zita_rx_master"].ensure_running()
 
         for i in range(1, self.ch_up + 1):
-            jack_ensure_connected(f"system:capture_{i}", f"olms-tx-master:in_{i}", ports, conns)
+            ch_port = f"olms-engine:ch_{i:02d}"
+            tap_port = f"olms-engine:ch_{i:02d}_tap"
+            if ch_port in ports:
+                jack_ensure_connected(f"system:capture_{i}", ch_port, ports, conns)
+            # Single clean Pre-DSP (or per-channel Post-Instrument-FX) tap to Master
+            if tap_port in ports:
+                jack_ensure_connected(tap_port, f"olms-tx-master:in_{i}", ports, conns)
+                if i in self.post_inst_fx_channels and i not in self.slave_tap_applied:
+                    send_osc("/olms/ch/slave_tap", "ii", i, 1)
+                    self.slave_tap_applied.add(i)
+            else:
+                jack_ensure_connected(f"system:capture_{i}", f"olms-tx-master:in_{i}", ports, conns)
         # Return Band Mix to olms-engine media/aux or local monitor outputs (never looped back to tx)
         for j in range(1, self.ch_down + 1):
             if f"olms-engine:media_b_in_{'L' if j == 1 else 'R'}" in ports:

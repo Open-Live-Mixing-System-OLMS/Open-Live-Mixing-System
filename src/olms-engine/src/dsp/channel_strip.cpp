@@ -44,6 +44,16 @@ inline float clamp_pan(float p) noexcept {
     return p;
 }
 
+inline SvfMode sc_mode_to_svf(control::ScFilterMode mode) noexcept {
+    switch (mode) {
+        case control::ScFilterMode::Hpf: return SvfMode::HighPass;
+        case control::ScFilterMode::Lpf: return SvfMode::LowPass;
+        case control::ScFilterMode::Bpf: return SvfMode::BandPass;
+        case control::ScFilterMode::Off:
+        default: return SvfMode::Bypass;
+    }
+}
+
 } // namespace
 
 void ChannelStrip::update_pan_gains() noexcept {
@@ -126,6 +136,20 @@ bool ChannelStrip::init(double sample_rate) noexcept {
     comp_.set_release(comp_params_.release_ms);
     comp_.set_hold(comp_params_.hold_ms);
     comp_.update_settings();
+
+    // 5. Sidechain detector filters (dormant bypassed by default, 0 extra CPU)
+    gate_sc_svf_.init(sample_rate);
+    comp_sc_svf_.init(sample_rate);
+    gate_sc_ = control::GateSidechainConfig{};
+    comp_sc_ = control::CompSidechainConfig{};
+    gate_sc_prev_src_ = control::kScSrcInternal;
+    comp_sc_prev_src_ = control::kScSrcInternal;
+    gate_sc_prev_tap_ = control::ScTapMode::PreDsp;
+    comp_sc_prev_tap_ = control::ScTapMode::PreDsp;
+    gate_sc_xfade_ = {1.0f, 1.0f, 0.0f, 0};
+    comp_sc_xfade_ = {1.0f, 1.0f, 0.0f, 0};
+    listen_ramp_ = {0.0f, 0.0f, 0.0f, 0};
+    comp_min_gr_ = 0.0f;
 
     for (uint32_t i = 0; i < kNumInserts; ++i) {
         ins_ch_[i].clear();
@@ -221,6 +245,126 @@ void ChannelStrip::set_comp(float thresh_db, float knee_db, float ratio,
     comp_.update_settings();
 }
 
+void ChannelStrip::set_gate_sidechain(const control::GateSidechainConfig& cfg,
+                                      uint32_t smooth_samples) noexcept {
+    control::GateSidechainConfig c = cfg;
+    if (!control::is_valid_sc_source(c.source)) c.source = control::kScSrcInternal;
+    c.freq_hz = std::clamp(c.freq_hz, 20.0f, 20000.0f);
+    c.q = std::clamp(c.q, 0.3f, 10.0f);
+    if (c == gate_sc_) return;
+
+    if (c.source != gate_sc_.source || c.tap != gate_sc_.tap) {
+        gate_sc_prev_src_ = gate_sc_.source;
+        gate_sc_prev_tap_ = gate_sc_.tap;
+        if (smooth_samples > 0) {
+            gate_sc_xfade_.cur = 0.0f;
+            gate_sc_xfade_.tgt = 0.0f;
+            gate_sc_xfade_.step = 0.0f;
+            gate_sc_xfade_.rem = 0;
+            gate_sc_xfade_.set(1.0f, smooth_samples);
+        } else {
+            gate_sc_xfade_ = {1.0f, 1.0f, 0.0f, 0};
+            gate_sc_prev_src_ = c.source;
+            gate_sc_prev_tap_ = c.tap;
+        }
+    }
+    if (c.filter_mode != gate_sc_.filter_mode ||
+        c.freq_hz != gate_sc_.freq_hz ||
+        c.q != gate_sc_.q) {
+        gate_sc_svf_.set_params(sc_mode_to_svf(c.filter_mode),
+                                static_cast<double>(c.freq_hz),
+                                static_cast<double>(c.q),
+                                0.0,
+                                smooth_samples);
+    }
+    gate_sc_ = c;
+    const float lt = (gate_sc_.listen || comp_sc_.listen) ? 1.0f : 0.0f;
+    listen_ramp_.set(lt, smooth_samples);
+}
+
+void ChannelStrip::set_comp_sidechain(const control::CompSidechainConfig& cfg,
+                                      uint32_t smooth_samples) noexcept {
+    control::CompSidechainConfig c = cfg;
+    if (!control::is_valid_sc_source(c.source)) c.source = control::kScSrcInternal;
+    c.freq_hz = std::clamp(c.freq_hz, 20.0f, 20000.0f);
+    c.q = std::clamp(c.q, 0.3f, 10.0f);
+    c.range_db = std::clamp(c.range_db, -60.0f, 0.0f);
+    if (c == comp_sc_) return;
+
+    if (c.source != comp_sc_.source || c.tap != comp_sc_.tap) {
+        comp_sc_prev_src_ = comp_sc_.source;
+        comp_sc_prev_tap_ = comp_sc_.tap;
+        if (smooth_samples > 0) {
+            comp_sc_xfade_.cur = 0.0f;
+            comp_sc_xfade_.tgt = 0.0f;
+            comp_sc_xfade_.step = 0.0f;
+            comp_sc_xfade_.rem = 0;
+            comp_sc_xfade_.set(1.0f, smooth_samples);
+        } else {
+            comp_sc_xfade_ = {1.0f, 1.0f, 0.0f, 0};
+            comp_sc_prev_src_ = c.source;
+            comp_sc_prev_tap_ = c.tap;
+        }
+    }
+    if (c.filter_mode != comp_sc_.filter_mode ||
+        c.freq_hz != comp_sc_.freq_hz ||
+        c.q != comp_sc_.q) {
+        comp_sc_svf_.set_params(sc_mode_to_svf(c.filter_mode),
+                                static_cast<double>(c.freq_hz),
+                                static_cast<double>(c.q),
+                                0.0,
+                                smooth_samples);
+    }
+    comp_min_gr_ = (c.range_db <= -59.5f) ? 0.0f : lsp::dspu::db_to_gain(c.range_db);
+    comp_sc_ = c;
+    const float lt = (gate_sc_.listen || comp_sc_.listen) ? 1.0f : 0.0f;
+    listen_ramp_.set(lt, smooth_samples);
+}
+
+void ChannelStrip::build_sc_detector(float* dst,
+                                     const float* self_sig,
+                                     const float* ext_cur,
+                                     const float* ext_prev,
+                                     RampState& xfade,
+                                     uint32_t nframes) noexcept {
+    const float* cur_ptr = ext_cur ? ext_cur : self_sig;
+    if (__builtin_expect(xfade.rem == 0, 1)) {
+        std::memcpy(dst, cur_ptr, sizeof(float) * nframes);
+        return;
+    }
+    const float* prev_ptr = ext_prev ? ext_prev : self_sig;
+    for (uint32_t i = 0; i < nframes; ++i) {
+        const float m = xfade.next();
+        dst[i] = (1.0f - m) * prev_ptr[i] + m * cur_ptr[i];
+    }
+}
+
+void ChannelStrip::capture_key_listen(float* dst_listen,
+                                      const float* sig,
+                                      bool& listen_written,
+                                      uint32_t nframes) noexcept {
+    if (!dst_listen) return;
+    if (!listen_written) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            dst_listen[i] = sig[i] * listen_ramp_.next();
+        }
+        listen_written = true;
+    } else {
+        const float g = listen_ramp_.cur;
+        for (uint32_t i = 0; i < nframes; ++i) {
+            dst_listen[i] += sig[i] * g;
+        }
+    }
+}
+
+void ChannelStrip::advance_listen_ramp_if_unused(bool listen_written, uint32_t nframes) noexcept {
+    if (!listen_written && listen_ramp_.rem > 0) {
+        for (uint32_t i = 0; i < nframes; ++i) {
+            (void)listen_ramp_.next();
+        }
+    }
+}
+
 void ChannelStrip::clone_dsp_from(const ChannelStrip& src, uint32_t smooth_samples) noexcept {
     trim_ramp_.set(src.trim_ramp_.tgt, smooth_samples);
     if (smooth_samples == 0) {
@@ -237,6 +381,12 @@ void ChannelStrip::clone_dsp_from(const ChannelStrip& src, uint32_t smooth_sampl
     set_comp(src.comp_params_.thresh_db, src.comp_params_.knee_db,
              src.comp_params_.ratio, src.comp_params_.attack_ms,
              src.comp_params_.release_ms, src.comp_params_.hold_ms);
+    auto gsc = src.gate_sc_;
+    gsc.listen = false;
+    set_gate_sidechain(gsc, smooth_samples);
+    auto csc = src.comp_sc_;
+    csc.listen = false;
+    set_comp_sidechain(csc, smooth_samples);
     if (smooth_samples == 0) {
         active_order_ = src.active_order_;
         target_order_ = src.active_order_;
@@ -389,7 +539,10 @@ void ChannelStrip::process_pre_post(const float* in,
                                     float* out_pre,
                                     float* out_post,
                                     uint32_t nframes,
-                                    float* out_pre_insert) noexcept {
+                                    float* out_pre_insert,
+                                    float* out_slave_tap,
+                                    bool slave_tap_post_inst_fx,
+                                    const SidechainInputs* sc_in) noexcept {
     if (nframes == 0 || nframes > kMaxBlock) {
         return;
     }
@@ -410,6 +563,10 @@ void ChannelStrip::process_pre_post(const float* in,
         std::memcpy(scratch_a_, in, sizeof(float) * nframes);
         ins_ch_[0].invoke(scratch_a_, nframes);
         src_in = scratch_a_;
+    }
+    if (__builtin_expect(out_slave_tap != nullptr, 0)) {
+        const float* tap_src = slave_tap_post_inst_fx ? src_in : in;
+        std::memcpy(out_slave_tap, tap_src, sizeof(float) * nframes);
     }
 
     // 2. Input trim + polarity invert (smoothed)
@@ -436,39 +593,115 @@ void ChannelStrip::process_pre_post(const float* in,
     ins_ch_[1].invoke(scratch_a_, nframes);
 
     // 5. Dynamic 3-slot loop over 6 permutations of {Gate, EQ, Comp}
+    bool listen_written = false;
+    float* dst_listen = sc_in ? sc_in->out_listen : nullptr;
     const uint8_t* ord = kOrderTable[static_cast<uint8_t>(active_order_)];
     for (uint32_t s = 0; s < 3; ++s) {
         switch (ord[s]) {
-            case 0: { // Gate
-                gate_.process(gr_buf_, env_buf_, scratch_a_, nframes);
-                float min_gate_gr = 1.0f;
-                for (uint32_t i = 0; i < nframes; ++i) {
-                    const float gr = gr_buf_[i];
-                    scratch_a_[i] *= gr;
-                    if (gr < min_gate_gr) min_gate_gr = gr;
+            case 0: { // Gate (zero-cost self-detect fast path when SC inactive)
+                const bool sc_fast =
+                    (gate_sc_.source == control::kScSrcInternal) &&
+                    (gate_sc_xfade_.rem == 0) &&
+                    gate_sc_svf_.is_bypassed() &&
+                    !gate_sc_.listen &&
+                    !gate_sc_.duck;
+                if (__builtin_expect(sc_fast, 1)) {
+                    gate_.process(gr_buf_, env_buf_, scratch_a_, nframes);
+                    float min_gate_gr = 1.0f;
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float gr = gr_buf_[i];
+                        scratch_a_[i] *= gr;
+                        if (gr < min_gate_gr) min_gate_gr = gr;
+                    }
+                    gate_gr_ = min_gate_gr;
+                } else {
+                    const float* ext_c = (sc_in && gate_sc_.source != control::kScSrcInternal) ? sc_in->gate_cur : nullptr;
+                    const float* ext_p = sc_in ? sc_in->gate_prev : nullptr;
+                    build_sc_detector(sc_buf_, scratch_a_, ext_c, ext_p, gate_sc_xfade_, nframes);
+                    if (!gate_sc_svf_.is_bypassed()) {
+                        gate_sc_svf_.process_float(sc_buf_, nframes);
+                    }
+                    if (gate_sc_.listen && dst_listen) {
+                        capture_key_listen(dst_listen, sc_buf_, listen_written, nframes);
+                    }
+                    gate_.process(gr_buf_, env_buf_, sc_buf_, nframes);
+                    float min_gate_gr = 1.0f;
+                    if (!gate_sc_.duck) {
+                        for (uint32_t i = 0; i < nframes; ++i) {
+                            const float gr = gr_buf_[i];
+                            scratch_a_[i] *= gr;
+                            if (gr < min_gate_gr) min_gate_gr = gr;
+                        }
+                    } else {
+                        const float r = gate_.reduction();
+                        for (uint32_t i = 0; i < nframes; ++i) {
+                            const float gr = gr_buf_[i];
+                            float gr_eff = 1.0f;
+                            if (r > 1e-6f) {
+                                const float denom = (gr > r) ? gr : r;
+                                gr_eff = std::clamp(r / denom, r, 1.0f);
+                            } else {
+                                gr_eff = std::clamp(1.0f - gr, 0.0f, 1.0f);
+                            }
+                            scratch_a_[i] *= gr_eff;
+                            if (gr_eff < min_gate_gr) min_gate_gr = gr_eff;
+                        }
+                    }
+                    gate_gr_ = min_gate_gr;
                 }
-                gate_gr_ = min_gate_gr;
                 break;
             }
             case 1: { // 8-band Cytomic TPT SVF float64 EQ
                 eq_.process_in_place(scratch_a_, nframes);
                 break;
             }
-            case 2: { // Compressor
-                comp_.process(gr_buf_, env_buf_, scratch_a_, nframes);
-                float min_comp_gr = 1.0f;
-                for (uint32_t i = 0; i < nframes; ++i) {
-                    const float gr = gr_buf_[i];
-                    scratch_a_[i] *= gr;
-                    if (gr < min_comp_gr) min_comp_gr = gr;
+            case 2: { // Compressor (zero-cost self-detect fast path when SC inactive)
+                const bool sc_fast =
+                    (comp_sc_.source == control::kScSrcInternal) &&
+                    (comp_sc_xfade_.rem == 0) &&
+                    comp_sc_svf_.is_bypassed() &&
+                    !comp_sc_.listen &&
+                    (comp_min_gr_ <= 0.0f);
+                if (__builtin_expect(sc_fast, 1)) {
+                    comp_.process(gr_buf_, env_buf_, scratch_a_, nframes);
+                    float min_comp_gr = 1.0f;
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float gr = gr_buf_[i];
+                        scratch_a_[i] *= gr;
+                        if (gr < min_comp_gr) min_comp_gr = gr;
+                    }
+                    comp_gr_ = min_comp_gr;
+                } else {
+                    const float* ext_c = (sc_in && comp_sc_.source != control::kScSrcInternal) ? sc_in->comp_cur : nullptr;
+                    const float* ext_p = sc_in ? sc_in->comp_prev : nullptr;
+                    build_sc_detector(sc_buf_, scratch_a_, ext_c, ext_p, comp_sc_xfade_, nframes);
+                    if (!comp_sc_svf_.is_bypassed()) {
+                        comp_sc_svf_.process_float(sc_buf_, nframes);
+                    }
+                    if (comp_sc_.listen && dst_listen) {
+                        capture_key_listen(dst_listen, sc_buf_, listen_written, nframes);
+                    }
+                    comp_.process(gr_buf_, env_buf_, sc_buf_, nframes);
+                    const float min_cap = comp_min_gr_;
+                    float min_comp_gr = 1.0f;
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        float gr = gr_buf_[i];
+                        if (min_cap > 0.0f && gr < min_cap) gr = min_cap;
+                        scratch_a_[i] *= gr;
+                        if (gr < min_comp_gr) min_comp_gr = gr;
+                    }
+                    comp_gr_ = min_comp_gr;
                 }
-                comp_gr_ = min_comp_gr;
                 break;
             }
         }
         if (s == 0) { capture_pre_ins(2, scratch_a_); ins_ch_[2].invoke(scratch_a_, nframes); } // INS-CH-03
         if (s == 1) { capture_pre_ins(3, scratch_a_); ins_ch_[3].invoke(scratch_a_, nframes); } // INS-CH-04
     }
+    if (__builtin_expect(!listen_written && dst_listen != nullptr && listen_ramp_.cur > 0.0f, 0)) {
+        std::memset(dst_listen, 0, sizeof(float) * nframes);
+    }
+    advance_listen_ramp_if_unused(listen_written, nframes);
 
     // 6. Click-free 5 ms live SHOW MODE order-swap envelope (zero cost when Idle)
     apply_order_swap_env(scratch_a_, nullptr, nframes);
@@ -548,7 +781,12 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
                                          float* post_r,
                                          uint32_t nframes,
                                          float* pre_ins_l,
-                                         float* pre_ins_r) noexcept {
+                                         float* pre_ins_r,
+                                         float* slave_tap_l,
+                                         float* slave_tap_r,
+                                         bool slave_tap_post_inst_fx_l,
+                                         bool slave_tap_post_inst_fx_r,
+                                         const SidechainInputs* sc_in) noexcept {
     if (nframes == 0 || nframes > kMaxBlock) {
         return;
     }
@@ -579,6 +817,12 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
         right.ins_ch_[0].invoke(right.scratch_a_, nframes);
         src_r = right.scratch_a_;
     }
+    if (__builtin_expect(slave_tap_l != nullptr, 0)) {
+        std::memcpy(slave_tap_l, slave_tap_post_inst_fx_l ? src_l : in_l, sizeof(float) * nframes);
+    }
+    if (__builtin_expect(slave_tap_r != nullptr, 0)) {
+        std::memcpy(slave_tap_r, slave_tap_post_inst_fx_r ? src_r : in_r, sizeof(float) * nframes);
+    }
 
     // 2. Trim + polarity on L and R
     const float pol_l = left.polarity_;
@@ -601,22 +845,80 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
     right.ins_ch_[1].invoke(right.scratch_a_, nframes);
 
     // 5. Dynamic 3-slot loop (lockstep using left active_order_)
+    bool listen_written = false;
+    float* dst_listen = sc_in ? sc_in->out_listen : nullptr;
     const uint8_t* ord = kOrderTable[static_cast<uint8_t>(left.active_order_)];
     for (uint32_t s = 0; s < 3; ++s) {
         switch (ord[s]) {
             case 0: { // Stereo-linked Gate
-                for (uint32_t i = 0; i < nframes; ++i) {
-                    const float al = std::fabs(left.scratch_a_[i]);
-                    const float ar = std::fabs(right.scratch_a_[i]);
-                    left.sc_buf_[i] = (al > ar) ? al : ar;
+                const bool use_ext = (left.gate_sc_.source != control::kScSrcInternal) ||
+                                     (left.gate_sc_xfade_.rem > 0);
+                const bool sc_fast = !use_ext &&
+                                     left.gate_sc_svf_.is_bypassed() &&
+                                     !left.gate_sc_.listen &&
+                                     !left.gate_sc_.duck;
+                if (__builtin_expect(sc_fast, 1)) {
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float al = std::fabs(left.scratch_a_[i]);
+                        const float ar = std::fabs(right.scratch_a_[i]);
+                        left.sc_buf_[i] = (al > ar) ? al : ar;
+                    }
+                } else if (use_ext) {
+                    const float* ext_c = (sc_in && left.gate_sc_.source != control::kScSrcInternal) ? sc_in->gate_cur : nullptr;
+                    const float* ext_p = sc_in ? sc_in->gate_prev : nullptr;
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        right.env_buf_[i] = 0.5f * (left.scratch_a_[i] + right.scratch_a_[i]);
+                    }
+                    left.build_sc_detector(left.sc_buf_, right.env_buf_, ext_c, ext_p, left.gate_sc_xfade_, nframes);
+                    if (!left.gate_sc_svf_.is_bypassed()) {
+                        left.gate_sc_svf_.process_float(left.sc_buf_, nframes);
+                    }
+                    if (left.gate_sc_.listen && dst_listen) {
+                        left.capture_key_listen(dst_listen, left.sc_buf_, listen_written, nframes);
+                    }
+                } else {
+                    std::memcpy(left.sc_buf_, left.scratch_a_, sizeof(float) * nframes);
+                    std::memcpy(right.sc_buf_, right.scratch_a_, sizeof(float) * nframes);
+                    if (!left.gate_sc_svf_.is_bypassed()) {
+                        left.gate_sc_svf_.process_float(left.sc_buf_, nframes);
+                        right.gate_sc_svf_.process_float(right.sc_buf_, nframes);
+                    }
+                    if (left.gate_sc_.listen && dst_listen) {
+                        for (uint32_t i = 0; i < nframes; ++i) {
+                            right.env_buf_[i] = 0.5f * (left.sc_buf_[i] + right.sc_buf_[i]);
+                        }
+                        left.capture_key_listen(dst_listen, right.env_buf_, listen_written, nframes);
+                    }
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float al = std::fabs(left.sc_buf_[i]);
+                        const float ar = std::fabs(right.sc_buf_[i]);
+                        left.sc_buf_[i] = (al > ar) ? al : ar;
+                    }
                 }
                 left.gate_.process(left.gr_buf_, left.env_buf_, left.sc_buf_, nframes);
                 float min_gate_gr = 1.0f;
-                for (uint32_t i = 0; i < nframes; ++i) {
-                    const float gr = left.gr_buf_[i];
-                    left.scratch_a_[i] *= gr;
-                    right.scratch_a_[i] *= gr;
-                    if (gr < min_gate_gr) min_gate_gr = gr;
+                if (!left.gate_sc_.duck) {
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float gr = left.gr_buf_[i];
+                        left.scratch_a_[i] *= gr;
+                        right.scratch_a_[i] *= gr;
+                        if (gr < min_gate_gr) min_gate_gr = gr;
+                    }
+                } else {
+                    const float r = left.gate_.reduction();
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float gr = left.gr_buf_[i];
+                        float gr_eff = 1.0f;
+                        if (r > 1e-6f) {
+                            const float denom = (gr > r) ? gr : r;
+                            gr_eff = std::clamp(r / denom, r, 1.0f);
+                        } else {
+                            gr_eff = std::clamp(1.0f - gr, 0.0f, 1.0f);
+                        }
+                        left.scratch_a_[i] *= gr_eff;
+                        right.scratch_a_[i] *= gr_eff;
+                        if (gr_eff < min_gate_gr) min_gate_gr = gr_eff;
+                    }
                 }
                 left.gate_gr_ = min_gate_gr;
                 right.gate_gr_ = min_gate_gr;
@@ -628,15 +930,56 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
                 break;
             }
             case 2: { // Stereo-linked Compressor
-                for (uint32_t i = 0; i < nframes; ++i) {
-                    const float al = std::fabs(left.scratch_a_[i]);
-                    const float ar = std::fabs(right.scratch_a_[i]);
-                    left.sc_buf_[i] = (al > ar) ? al : ar;
+                const bool use_ext = (left.comp_sc_.source != control::kScSrcInternal) ||
+                                     (left.comp_sc_xfade_.rem > 0);
+                const bool sc_fast = !use_ext &&
+                                     left.comp_sc_svf_.is_bypassed() &&
+                                     !left.comp_sc_.listen &&
+                                     (left.comp_min_gr_ <= 0.0f);
+                if (__builtin_expect(sc_fast, 1)) {
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float al = std::fabs(left.scratch_a_[i]);
+                        const float ar = std::fabs(right.scratch_a_[i]);
+                        left.sc_buf_[i] = (al > ar) ? al : ar;
+                    }
+                } else if (use_ext) {
+                    const float* ext_c = (sc_in && left.comp_sc_.source != control::kScSrcInternal) ? sc_in->comp_cur : nullptr;
+                    const float* ext_p = sc_in ? sc_in->comp_prev : nullptr;
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        right.env_buf_[i] = 0.5f * (left.scratch_a_[i] + right.scratch_a_[i]);
+                    }
+                    left.build_sc_detector(left.sc_buf_, right.env_buf_, ext_c, ext_p, left.comp_sc_xfade_, nframes);
+                    if (!left.comp_sc_svf_.is_bypassed()) {
+                        left.comp_sc_svf_.process_float(left.sc_buf_, nframes);
+                    }
+                    if (left.comp_sc_.listen && dst_listen) {
+                        left.capture_key_listen(dst_listen, left.sc_buf_, listen_written, nframes);
+                    }
+                } else {
+                    std::memcpy(left.sc_buf_, left.scratch_a_, sizeof(float) * nframes);
+                    std::memcpy(right.sc_buf_, right.scratch_a_, sizeof(float) * nframes);
+                    if (!left.comp_sc_svf_.is_bypassed()) {
+                        left.comp_sc_svf_.process_float(left.sc_buf_, nframes);
+                        right.comp_sc_svf_.process_float(right.sc_buf_, nframes);
+                    }
+                    if (left.comp_sc_.listen && dst_listen) {
+                        for (uint32_t i = 0; i < nframes; ++i) {
+                            right.env_buf_[i] = 0.5f * (left.sc_buf_[i] + right.sc_buf_[i]);
+                        }
+                        left.capture_key_listen(dst_listen, right.env_buf_, listen_written, nframes);
+                    }
+                    for (uint32_t i = 0; i < nframes; ++i) {
+                        const float al = std::fabs(left.sc_buf_[i]);
+                        const float ar = std::fabs(right.sc_buf_[i]);
+                        left.sc_buf_[i] = (al > ar) ? al : ar;
+                    }
                 }
                 left.comp_.process(left.gr_buf_, left.env_buf_, left.sc_buf_, nframes);
+                const float min_cap = left.comp_min_gr_;
                 float min_comp_gr = 1.0f;
                 for (uint32_t i = 0; i < nframes; ++i) {
-                    const float gr = left.gr_buf_[i];
+                    float gr = left.gr_buf_[i];
+                    if (min_cap > 0.0f && gr < min_cap) gr = min_cap;
                     left.scratch_a_[i] *= gr;
                     right.scratch_a_[i] *= gr;
                     if (gr < min_comp_gr) min_comp_gr = gr;
@@ -659,6 +1002,10 @@ void ChannelStrip::process_stereo_linked(ChannelStrip& left,
             right.ins_ch_[3].invoke(right.scratch_a_, nframes);
         }
     }
+    if (__builtin_expect(!listen_written && dst_listen != nullptr && left.listen_ramp_.cur > 0.0f, 0)) {
+        std::memset(dst_listen, 0, sizeof(float) * nframes);
+    }
+    left.advance_listen_ramp_if_unused(listen_written, nframes);
 
     // 6. Lockstep order-swap anti-click envelope
     left.apply_order_swap_env(left.scratch_a_, right.scratch_a_, nframes);

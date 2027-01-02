@@ -39,7 +39,8 @@ public:
                 int cb_core = 2,
                 int io_core = 0,
                 bool auto_connect = false,
-                uint32_t net_insert_slots = 0) noexcept;
+                uint32_t net_insert_slots = 0,
+                uint32_t slave_tap_count = 0) noexcept;
     ~JackBackend() override;
 
     bool run(graph::MixerEngine& engine,
@@ -60,6 +61,7 @@ private:
     int io_core_target_{0};
     bool auto_connect_{false};
     uint32_t net_insert_slots_{0};
+    uint32_t slave_tap_count_{0};
 
     jack_client_t* client_{nullptr};
     graph::MixerEngine* engine_{nullptr};
@@ -77,6 +79,7 @@ private:
     jack_port_t* monitor_b_out_[2]{};
     jack_port_t* aux_out_[16]{};
     jack_port_t* matrix_out_[16]{};
+    jack_port_t* slave_tap_out_[48]{};
     jack_port_t* net_ins_send_[ProcessBuffers::kMaxNetInserts][2]{};
     jack_port_t* net_ins_ret_pri_[ProcessBuffers::kMaxNetInserts][2]{};
     jack_port_t* net_ins_ret_stb_[ProcessBuffers::kMaxNetInserts][2]{};

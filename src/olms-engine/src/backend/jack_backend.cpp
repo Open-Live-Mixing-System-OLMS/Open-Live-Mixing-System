@@ -46,7 +46,8 @@ JackBackend::JackBackend(std::string server_name,
                          int cb_core,
                          int io_core,
                          bool auto_connect,
-                         uint32_t net_insert_slots) noexcept
+                         uint32_t net_insert_slots,
+                         uint32_t slave_tap_count) noexcept
     : server_name_(std::move(server_name)),
       duration_sec_(duration_sec),
       scene_churn_(scene_churn),
@@ -55,7 +56,8 @@ JackBackend::JackBackend(std::string server_name,
       auto_connect_(auto_connect),
       net_insert_slots_(net_insert_slots <= ProcessBuffers::kMaxNetInserts
                             ? net_insert_slots
-                            : ProcessBuffers::kMaxNetInserts) {}
+                            : ProcessBuffers::kMaxNetInserts),
+      slave_tap_count_(slave_tap_count <= 48u ? slave_tap_count : 48u) {}
 
 JackBackend::~JackBackend() {
     if (client_) {
@@ -159,6 +161,10 @@ int JackBackend::process_cb(jack_nframes_t nframes, void* arg) noexcept {
         bufs.net_ins_ret_pri[s][1] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_pri_[s][1], nframes));
         bufs.net_ins_ret_stb[s][0] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_stb_[s][0], nframes));
         bufs.net_ins_ret_stb[s][1] = static_cast<const float*>(jack_port_get_buffer(self->net_ins_ret_stb_[s][1], nframes));
+    }
+    bufs.slave_tap_count = self->slave_tap_count_;
+    for (uint32_t ch = 0; ch < self->slave_tap_count_; ++ch) {
+        bufs.slave_tap_out[ch] = static_cast<float*>(jack_port_get_buffer(self->slave_tap_out_[ch], nframes));
     }
 
     const uint64_t t0 = rt::monotonic_ns();
@@ -288,6 +294,13 @@ bool JackBackend::run(graph::MixerEngine& engine,
             !net_ins_ret_stb_[s][0] || !net_ins_ret_stb_[s][1]) {
             return false;
         }
+    }
+
+    for (uint32_t ch = 0; ch < slave_tap_count_; ++ch) {
+        char name[20];
+        std::snprintf(name, sizeof(name), "ch_%02u_tap", ch + 1);
+        slave_tap_out_[ch] = reg(name, JackPortIsOutput);
+        if (!slave_tap_out_[ch]) return false;
     }
 
     jack_set_process_callback(client_, &JackBackend::process_cb, this);

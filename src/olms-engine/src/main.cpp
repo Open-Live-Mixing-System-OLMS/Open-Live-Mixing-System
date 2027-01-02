@@ -121,6 +121,7 @@ void print_usage(const char* argv0) {
                  "  --attach-clap <c:i:path>         Attach in-process CLAP plugin (CONFIG mode)\n"
                  "  --attach-sandbox-clap <c:i:m:p>  Attach sandboxed CLAP (m=0 sync, m=1 +1blk)\n"
                  "  --net-inserts <0..8>             Register P3-01 DSP Farm network insert pairs\n"
+                 "  --slave-taps <0..48>             Register Pre-DSP upstream tap ports (ch_XX_tap)\n"
                  "  --no-mlock                       Skip mlockall (for unprivileged CI)\n",
                  argv0);
 }
@@ -143,6 +144,7 @@ int main(int argc, char** argv) {
     bool auto_connect = false;
     bool start_muted = false;
     uint32_t net_inserts = 0;
+    uint32_t slave_taps = 0;
     int cb_core = 2;
     int worker_core = 3;
     int worker_prio = 70;
@@ -244,6 +246,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
             net_inserts = static_cast<uint32_t>(ni);
+        } else if (std::strcmp(a, "--slave-taps") == 0 && i + 1 < argc) {
+            const int st = std::atoi(argv[++i]);
+            if (st < 0 || st > 48) {
+                std::fprintf(stderr, "ERROR: invalid --slave-taps %d (expected 0..48)\n", st);
+                return 2;
+            }
+            slave_taps = static_cast<uint32_t>(st);
         } else if (std::strcmp(a, "--no-mlock") == 0) {
             mlock_enabled = false;
         } else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
@@ -355,7 +364,7 @@ int main(int argc, char** argv) {
     olms::backend::BackendStats stats{};
     bool ok = false;
     if (use_jack) {
-        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn, cb_core, io_core, auto_connect, net_inserts);
+        olms::backend::JackBackend jack(server_name, duration_sec, scene_churn, cb_core, io_core, auto_connect, net_inserts, slave_taps);
         ok = jack.run(engine, g_stop, stats);
     } else {
         olms::backend::DummyBackend dummy(cfg.sample_rate, cfg.max_block, num_blocks);

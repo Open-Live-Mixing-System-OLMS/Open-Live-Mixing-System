@@ -25,7 +25,10 @@ use tokio::net::UdpSocket;
 use crate::auth::{AuthManager, Session};
 use crate::ipc_client::EngineIpcClient;
 use crate::nodes::NodesRegistry;
+use crate::slave_mirror::SlaveMirror;
 use crate::protocol::{make_param_id, EngineMode, ParamDomain, ParamField};
+use crate::server::HubEvent;
+use crate::tempo::{TempoManager, TempoSource};
 
 /// Parsed high-level OSC control action.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +36,10 @@ pub enum OscAction {
     SetParam { param_id: u32, value: f32, commit_matrix: bool },
     RecallScene { id: String },
     ProxyNode { node_id: String, target_addr: String, args: Vec<OscType> },
+    TempoTap,
+    TempoBpm(f32),
+    TempoSource(String),
+    ExternalClockBpm { source: TempoSource, bpm: f32 },
 }
 
 fn osc_as_f32(arg: &OscType) -> Option<f32> {
@@ -161,6 +168,84 @@ pub fn parse_osc_message(msg: &OscMessage) -> Option<OscAction> {
             }
             None
         }
+        "/olms/tempo/tap" => Some(OscAction::TempoTap),
+        "/olms/tempo/bpm" if !msg.args.is_empty() => {
+            Some(OscAction::TempoBpm(osc_as_f32(&msg.args[0])?.clamp(30.0, 300.0)))
+        }
+        "/olms/tempo/source" if !msg.args.is_empty() => {
+            if let OscType::String(s) = &msg.args[0] {
+                return Some(OscAction::TempoSource(s.clone()));
+            }
+            None
+        }
+        "/olms/tempo/midi_clock_bpm" if !msg.args.is_empty() => Some(OscAction::ExternalClockBpm {
+            source: TempoSource::MidiClock,
+            bpm: osc_as_f32(&msg.args[0])?.clamp(30.0, 300.0),
+        }),
+        "/olms/tempo/link_bpm" if !msg.args.is_empty() => Some(OscAction::ExternalClockBpm {
+            source: TempoSource::Link,
+            bpm: osc_as_f32(&msg.args[0])?.clamp(30.0, 300.0),
+        }),
+        addr if addr.starts_with("/strip/gate/sc/") && msg.args.len() >= 2 => {
+            let ch = osc_as_i32(&msg.args[0])?;
+            if !(1..=48).contains(&ch) {
+                return None;
+            }
+            let (field, val) = match &addr[15..] {
+                "mode" => (ParamField::GateScFilterMode, osc_as_f32(&msg.args[1])?.clamp(0.0, 3.0)),
+                "freq" => (ParamField::GateScFilterFreq, osc_as_f32(&msg.args[1])?.clamp(20.0, 20000.0)),
+                "q" => (ParamField::GateScFilterQ, osc_as_f32(&msg.args[1])?.clamp(0.3, 10.0)),
+                "listen" => (ParamField::GateScListen, if osc_as_i32(&msg.args[1])? != 0 { 1.0 } else { 0.0 }),
+                "duck" => (ParamField::GateScDuck, if osc_as_i32(&msg.args[1])? != 0 { 1.0 } else { 0.0 }),
+                "source" => (ParamField::GateScSource, osc_as_f32(&msg.args[1])?.clamp(0.0, 255.0)),
+                "tap" => (ParamField::GateScTap, if osc_as_i32(&msg.args[1])? != 0 { 1.0 } else { 0.0 }),
+                _ => return None,
+            };
+            Some(OscAction::SetParam {
+                param_id: make_param_id(ParamDomain::Channel, (ch - 1) as u8, 0, field),
+                value: val,
+                commit_matrix: false,
+            })
+        }
+        addr if addr.starts_with("/strip/comp/sc/") && msg.args.len() >= 2 => {
+            let ch = osc_as_i32(&msg.args[0])?;
+            if !(1..=48).contains(&ch) {
+                return None;
+            }
+            let (field, val) = match &addr[15..] {
+                "mode" => (ParamField::CompScFilterMode, osc_as_f32(&msg.args[1])?.clamp(0.0, 3.0)),
+                "freq" => (ParamField::CompScFilterFreq, osc_as_f32(&msg.args[1])?.clamp(20.0, 20000.0)),
+                "q" => (ParamField::CompScFilterQ, osc_as_f32(&msg.args[1])?.clamp(0.3, 10.0)),
+                "listen" => (ParamField::CompScListen, if osc_as_i32(&msg.args[1])? != 0 { 1.0 } else { 0.0 }),
+                "range" => (ParamField::CompScRangeDb, osc_as_f32(&msg.args[1])?.clamp(-60.0, 0.0)),
+                "source" => (ParamField::CompScSource, osc_as_f32(&msg.args[1])?.clamp(0.0, 255.0)),
+                "tap" => (ParamField::CompScTap, if osc_as_i32(&msg.args[1])? != 0 { 1.0 } else { 0.0 }),
+                _ => return None,
+            };
+            Some(OscAction::SetParam {
+                param_id: make_param_id(ParamDomain::Channel, (ch - 1) as u8, 0, field),
+                value: val,
+                commit_matrix: false,
+            })
+        }
+        addr if addr.starts_with("/olms/fx/") && msg.args.len() >= 2 => {
+            let slot = osc_as_i32(&msg.args[0])?;
+            if !(1..=8).contains(&slot) {
+                return None;
+            }
+            let (field, val) = match &addr[9..] {
+                "tempo_sync" => (ParamField::FxTempoSync, if osc_as_i32(&msg.args[1])? != 0 { 1.0 } else { 0.0 }),
+                "subdiv" => (ParamField::FxSubdivision, osc_as_f32(&msg.args[1])?.clamp(0.0, 4.0)),
+                "delay_ms" => (ParamField::FxDelayTimeMs, osc_as_f32(&msg.args[1])?.clamp(10.0, 2500.0)),
+                "feedback" => (ParamField::FxDelayFeedback, osc_as_f32(&msg.args[1])?.clamp(0.0, 0.95)),
+                _ => return None,
+            };
+            Some(OscAction::SetParam {
+                param_id: make_param_id(ParamDomain::Fx, (slot - 1) as u8, 0, field),
+                value: val,
+                commit_matrix: false,
+            })
+        }
         _ => None,
     }
 }
@@ -210,12 +295,28 @@ async fn send_osc_reply(sock: &UdpSocket, peer: SocketAddr, addr: &str, args: Ve
     }
 }
 
+pub fn is_lan_tempo_allowed(is_loopback: bool, allow_lan_tempo_osc: bool, action: &OscAction) -> bool {
+    if is_loopback {
+        return true;
+    }
+    allow_lan_tempo_osc
+        && matches!(
+            action,
+            OscAction::TempoTap | OscAction::TempoBpm(_) | OscAction::TempoSource(_)
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_osc_bridge(
     bind_addr: SocketAddr,
     ipc: EngineIpcClient,
     auth: AuthManager,
     scene_store: crate::scenes::SceneStore,
     nodes: NodesRegistry,
+    slave_mirror: SlaveMirror,
+    tempo: TempoManager,
+    events_tx: tokio::sync::broadcast::Sender<HubEvent>,
+    allow_lan_tempo_osc: bool,
 ) {
     let sock = match UdpSocket::bind(bind_addr).await {
         Ok(s) => s,
@@ -248,23 +349,67 @@ pub async fn run_osc_bridge(
         let Some(action) = parse_osc_message(&msg) else {
             continue;
         };
-        // Loopback external bridges default to master; remote peers must pass explicit token in future /olms/auth.
-        let session = if AuthManager::is_loopback(peer.ip()) {
-            Session::local_master()
-        } else {
+        let is_lb = AuthManager::is_loopback(peer.ip());
+        if !is_lan_tempo_allowed(is_lb, allow_lan_tempo_osc, &action) {
             continue;
-        };
-        let (mode, aux_mask) = {
+        }
+        let session = Session::local_master();
+        let (mode, aux_mask, dual) = {
             let sg = ipc.snapshot.read().await;
-            (sg.mode(), sg.aux_mon_mask)
+            (sg.mode(), sg.aux_mon_mask, sg.is_dual_engineer())
         };
         match action {
+            OscAction::TempoTap => {
+                let (upd_bpm, st) = tempo.record_tap(TempoManager::now_ms());
+                if let Some(bpm) = upd_bpm {
+                    let pid = make_param_id(ParamDomain::Console, 0, 0, ParamField::GlobalBpm);
+                    if ipc.apply_param_and_update_shadow(pid, bpm).await.is_ok() {
+                        let _ = ipc.commit_scene(false).await;
+                    }
+                }
+                let _ = events_tx.send(HubEvent::TempoState(st));
+                send_osc_reply(&sock, peer, "/olms/osc/ack", vec![OscType::Int(1)]).await;
+            }
+            OscAction::TempoBpm(raw_bpm) => {
+                let (bpm, st) = tempo.set_bpm(raw_bpm);
+                let pid = make_param_id(ParamDomain::Console, 0, 0, ParamField::GlobalBpm);
+                if ipc.apply_param_and_update_shadow(pid, bpm).await.is_ok() {
+                    let _ = ipc.commit_scene(false).await;
+                }
+                let _ = events_tx.send(HubEvent::TempoState(st));
+                send_osc_reply(&sock, peer, "/olms/osc/ack", vec![OscType::Int(1)]).await;
+            }
+            OscAction::TempoSource(raw_src) => {
+                if let Some(src) = TempoSource::parse(&raw_src) {
+                    let st = tempo.set_source(src);
+                    let _ = events_tx.send(HubEvent::TempoState(st));
+                    send_osc_reply(&sock, peer, "/olms/osc/ack", vec![OscType::Int(1)]).await;
+                }
+            }
+            OscAction::ExternalClockBpm { source, bpm } => {
+                if !is_lb {
+                    continue;
+                }
+                let (upd_bpm, changed, st) =
+                    tempo.ingest_external_clock_bpm(source, bpm, TempoManager::now_ms());
+                if let Some(new_bpm) = upd_bpm {
+                    let pid = make_param_id(ParamDomain::Console, 0, 0, ParamField::GlobalBpm);
+                    if ipc.apply_param_and_update_shadow(pid, new_bpm).await.is_ok() {
+                        let _ = ipc.commit_scene(false).await;
+                    }
+                }
+                if changed {
+                    let _ = events_tx.send(HubEvent::TempoState(st));
+                }
+            }
             OscAction::SetParam { param_id, value, commit_matrix } => {
-                if auth.authorize_param_with_aux_mask(&session, param_id, mode, aux_mask).is_err() {
+                if auth.authorize_param_with_context(&session, param_id, mode, aux_mask, dual).is_err() {
                     continue;
                 }
                 if ipc.apply_param_and_update_shadow(param_id, value).await.is_ok() {
                     let _ = ipc.commit_scene(commit_matrix).await;
+                    let snap_m = ipc.snapshot.read().await.clone();
+                    slave_mirror.mirror_param_change(&snap_m, &nodes, param_id).await;
                     send_osc_reply(&sock, peer, "/olms/osc/ack", vec![OscType::Int(1)]).await;
                 }
             }
@@ -283,6 +428,8 @@ pub async fn run_osc_bridge(
                     }
                     if ok {
                         let _ = ipc.commit_scene(true).await;
+                        let snap_m = ipc.snapshot.read().await.clone();
+                        slave_mirror.resync_all_online_stageboxes(&snap_m, &nodes).await;
                     }
                 }
             }
@@ -404,7 +551,9 @@ mod tests {
         let master = Session::local_master();
         let musician = Session {
             username: "mus".to_string(),
+            label: "Musician".to_string(),
             role: Role::Musician,
+            active_desk: crate::auth::ActiveDesk::Master,
             aux_sends: vec![1],
             visible_channels: vec![1],
             token: "t".to_string(),
@@ -491,5 +640,62 @@ mod tests {
             forward_osc_to_node(&tx_sock, &nodes, "ghost", "/strip/fader", vec![], &master, &auth, EngineMode::Config).await,
             Err("node_not_found")
         );
+    }
+
+    #[test]
+    fn parses_sidechain_fx_tempo_and_lan_policy() {
+        let m_sc = OscMessage {
+            addr: "/strip/gate/sc/freq".to_string(),
+            args: vec![OscType::Int(5), OscType::Float(180.0)],
+        };
+        assert_eq!(
+            parse_osc_message(&m_sc),
+            Some(OscAction::SetParam {
+                param_id: make_param_id(ParamDomain::Channel, 4, 0, ParamField::GateScFilterFreq),
+                value: 180.0,
+                commit_matrix: false,
+            })
+        );
+        let m_comp = OscMessage {
+            addr: "/strip/comp/sc/range".to_string(),
+            args: vec![OscType::Int(2), OscType::Float(-9.0)],
+        };
+        assert_eq!(
+            parse_osc_message(&m_comp),
+            Some(OscAction::SetParam {
+                param_id: make_param_id(ParamDomain::Channel, 1, 0, ParamField::CompScRangeDb),
+                value: -9.0,
+                commit_matrix: false,
+            })
+        );
+        let m_fx = OscMessage {
+            addr: "/olms/fx/tempo_sync".to_string(),
+            args: vec![OscType::Int(4), OscType::Int(1)],
+        };
+        assert_eq!(
+            parse_osc_message(&m_fx),
+            Some(OscAction::SetParam {
+                param_id: make_param_id(ParamDomain::Fx, 3, 0, ParamField::FxTempoSync),
+                value: 1.0,
+                commit_matrix: false,
+            })
+        );
+        let m_tap = OscMessage { addr: "/olms/tempo/tap".to_string(), args: vec![] };
+        let tap = parse_osc_message(&m_tap).unwrap();
+        assert_eq!(tap, OscAction::TempoTap);
+        assert!(is_lan_tempo_allowed(true, false, &tap));
+        assert!(!is_lan_tempo_allowed(false, false, &tap));
+        assert!(is_lan_tempo_allowed(false, true, &tap));
+
+        let m_clk = OscMessage {
+            addr: "/olms/tempo/midi_clock_bpm".to_string(),
+            args: vec![OscType::Float(128.0)],
+        };
+        let clk = parse_osc_message(&m_clk).unwrap();
+        assert!(!is_lan_tempo_allowed(false, true, &clk));
+        assert!(is_lan_tempo_allowed(true, false, &clk));
+
+        let m_fader = parse_osc_message(&m_sc).unwrap();
+        assert!(!is_lan_tempo_allowed(false, true, &m_fader));
     }
 }

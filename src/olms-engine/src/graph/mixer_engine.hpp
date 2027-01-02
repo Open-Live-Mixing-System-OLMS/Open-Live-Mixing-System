@@ -311,6 +311,11 @@ private:
                                             uint32_t latency_samples) const noexcept;
     void run_split_xfade_channel(uint32_t ch, const float* foh_aux_src, uint32_t nframes) noexcept;
     void update_fx_mon_main_mask() noexcept;
+    void recompute_sc_masks() noexcept;
+    const float* resolve_sc_ptr(uint8_t source, control::ScTapMode tap) const noexcept;
+    void prepare_sc_pre_taps(const backend::ProcessBuffers& bufs, uint32_t nframes) noexcept;
+    void capture_sc_post_taps(uint32_t nframes) noexcept;
+    void apply_fx_tempo_rt(const control::ConsoleScene& sc) noexcept;
 
     EngineConfig cfg_{};
     size_t logical_sends_{0};
@@ -349,6 +354,8 @@ private:
     float split_xfade_step_[kNumChannels]{};
     uint32_t split_xfade_rem_[kNumChannels]{};
     control::AuxTapPoint aux_tap_rt_[kNumChannels]{};
+    control::SlaveTapPoint slave_tap_rt_[kNumChannels]{};
+    control::StripDspConfig prev_foh_dsp_[kNumChannels]{};
     control::MonChannelConfig prev_mon_cfg_[kNumChannels]{};
     std::atomic<uint64_t> pending_mon_clone_mask_{0};
     control::ConsoleMode console_mode_rt_{control::ConsoleMode::SingleEngineer};
@@ -358,6 +365,23 @@ private:
     bool talkback_b_active_rt_{false};
     bool intercom_foh_to_mon_rt_{false};
     bool intercom_mon_to_foh_rt_{false};
+
+    // Block 3 Sidechain & Tempo Sync RT state (0% CPU when unused)
+    control::GateSidechainConfig prev_foh_gate_sc_[kNumChannels]{};
+    control::CompSidechainConfig prev_foh_comp_sc_[kNumChannels]{};
+    control::FxTempoConfig prev_fx_delay_cfg_{};
+    float prev_global_bpm_{120.0f};
+    uint64_t sc_pre_ch_mask_{0};
+    uint8_t sc_pre_media_mask_{0};
+    uint64_t sc_post_ch_mask_{0};
+    uint16_t sc_post_aux_mask_{0};
+    uint16_t sc_post_grp_mask_{0};
+    uint8_t sc_post_fx_mask_{0};
+    uint8_t sc_post_media_mask_{0};
+    uint64_t pre_vsc_mixed_mask_{0};
+    bool sc_any_post_active_{false};
+    bool sc_any_listen_active_{false};
+    bool sc_any_xfading_{false};
 
     // DSP objects (all pre-allocated off-RT)
     alignas(64) std::array<dsp::ChannelStrip, kNumChannels> strips_{};
@@ -437,6 +461,17 @@ private:
     alignas(64) float mon_b_in_[2][kMaxBlock]{};
     alignas(64) float mon_b_post_[2][kMaxBlock]{};
     alignas(64) float silence_buf_[kMaxBlock]{};
+
+    // Pre-allocated Block 3 Sidechain detector & Key Listen buffers (zero runtime alloc)
+    alignas(64) float sc_pre_ch_[kNumChannels][kMaxBlock]{};
+    alignas(64) float sc_pre_media_[2][kMaxBlock]{};
+    alignas(64) float sc_prev_ch_[kNumChannels][kMaxBlock]{};
+    alignas(64) float sc_prev_aux_[kNumAux][kMaxBlock]{};
+    alignas(64) float sc_prev_grp_[kNumGroups][kMaxBlock]{};
+    alignas(64) float sc_prev_fx_[kNumFx][kMaxBlock]{};
+    alignas(64) float sc_prev_media_[2][kMaxBlock]{};
+    alignas(64) float ch_sc_listen_[kNumChannels][kMaxBlock]{};
+    alignas(64) float ch_mon_sc_listen_[kNumChannels][kMaxBlock]{};
 
     const float* matrix_src_ptrs_[matrix::layout::kNumSrc]{};
     const float* matrix_src_ptrs_aux_[matrix::layout::kNumSrc]{};

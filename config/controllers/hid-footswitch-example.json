@@ -1,0 +1,10 @@
+{
+  "id": "hid-tap-tempo-example",
+  "name": "USB HID Footswitch Tap Tempo (Example - opt-in)",
+  "protocol": "hid_tap_tempo",
+  "enabled": false,
+  "device_by_path": "pci-0000:00:14.0-usb-0:4:1.0-event-kbd",
+  "key_codes": [],
+  "debounce_ms": 150,
+  "tempo_osc_port": 8091
+}

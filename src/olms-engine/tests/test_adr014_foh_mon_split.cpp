@@ -637,6 +637,84 @@ void test_per_aux_foh_mon_assignment() {
                  ds.aux_mon_mask);
 }
 
+
+void amp_sim_gain2x(void*, float* buf, uint32_t nframes) noexcept {
+    for (uint32_t i = 0; i < nframes; ++i) buf[i] *= 2.0f;
+}
+
+void test_slave_pre_dsp_tap_and_dsp_roundtrip() {
+    auto eng = make_engine(true);
+    auto& sc = eng->stage_scene();
+    sc.ch[0].slave_tap = SlaveTapPoint::PreDsp;
+    sc.ch[0].trim_gain = 0.25f; // heavy trim must NOT affect tap
+    sc.ch[0].hpf_lpf.hpf_enabled = true;
+    sc.ch[0].hpf_lpf.hpf_freq = 400.0f;
+    sc.ch[0].dsp.gate.open_db = -10.0f;
+    sc.ch[0].dsp.eq[0].gain_db = -12.0f;
+    sc.ch[0].dsp.comp.thresh_db = -40.0f;
+    sc.ch[0].dsp.comp.ratio = 10.0f;
+    eng->commit_scene(false);
+
+    // Attach local amp-sim insert at INS-CH-01 (0-latency)
+    CHECK(eng->attach_mono_insert(InsertPointId::CH_01, 0, &amp_sim_gain2x, nullptr, 0) == ErrorCode::Ok);
+
+    float in[kBS]{}, mst_l[kBS]{}, tap0[kBS]{};
+    for (uint32_t i = 0; i < kBS; ++i) in[i] = 0.2f;
+    olms::backend::ProcessBuffers bufs{};
+    bufs.ch_in[0] = in;
+    bufs.master_out[0] = mst_l;
+    bufs.slave_tap_out[0] = tap0;
+    bufs.slave_tap_count = 1;
+
+    // 1) PreDsp tap = raw post-ADC (0.2), unaffected by INS-CH-01, trim, HPF, Gate, EQ, Comp
+    for (int b = 0; b < 4; ++b) eng->process_block(bufs, kBS);
+    CHECK(std::fabs(tap0[kBS - 1] - 0.2f) < 1e-5f);
+
+    // 2) PostInstrumentFx tap = post INS-CH-01 (0.4), still unaffected by trim/HPF/Gate/EQ/Comp
+    eng->stage_scene().ch[0].slave_tap = SlaveTapPoint::PostInstrumentFx;
+    eng->commit_scene(false);
+    for (int b = 0; b < 4; ++b) eng->process_block(bufs, kBS);
+    CHECK(std::fabs(tap0[kBS - 1] - 0.4f) < 1e-5f);
+
+    // 3) AF_UNIX DSP ParamField roundtrip + CloneFohToMon copies DSP state
+    InsertManager im(*eng, kSR, kBS);
+    ControlHubServer srv(*eng, im);
+    const std::string sock = "/tmp/olms_adr014_dsp_test.sock";
+    ::unlink(sock.c_str());
+    ControlServerConfig ccfg{};
+    ccfg.unix_sock_path = sock;
+    ccfg.osc_port = 0;
+    ccfg.core_id = 0;
+    CHECK(srv.start(ccfg));
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
+    CHECK(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    uint8_t buf[kCtrlMaxPayload]{};
+    SetParamPayload sp1{make_param_id(ParamDomain::Channel, 1, 0, ParamField::HpfFreq), 140.0f};
+    CHECK(rpc(fd, CtrlOpcode::SetParam, &sp1, sizeof(sp1), buf).opcode == static_cast<uint16_t>(CtrlOpcode::ReplyOk));
+    SetParamPayload sp2{make_param_id(ParamDomain::Channel, 1, 2, ParamField::EqBandGainDb), -4.5f};
+    CHECK(rpc(fd, CtrlOpcode::SetParam, &sp2, sizeof(sp2), buf).opcode == static_cast<uint16_t>(CtrlOpcode::ReplyOk));
+    SetParamPayload sp3{make_param_id(ParamDomain::Channel, 1, 0, ParamField::SlaveTapPoint), 1.0f};
+    CHECK(rpc(fd, CtrlOpcode::SetParam, &sp3, sizeof(sp3), buf).opcode == static_cast<uint16_t>(CtrlOpcode::ReplyOk));
+    CloneFohToMonPayload cp{1, 0};
+    CHECK(rpc(fd, CtrlOpcode::CloneFohToMon, &cp, sizeof(cp), buf).opcode == static_cast<uint16_t>(CtrlOpcode::ReplyOk));
+
+    CHECK(std::fabs(eng->stage_scene().ch[1].hpf_lpf.hpf_freq - 140.0f) < 1e-4f);
+    CHECK(std::fabs(eng->stage_scene().ch[1].mon.hpf_lpf.hpf_freq - 140.0f) < 1e-4f);
+    CHECK(std::fabs(eng->stage_scene().ch[1].mon.dsp.eq[2].gain_db - (-4.5f)) < 1e-4f);
+    CHECK(eng->stage_scene().ch[1].slave_tap == SlaveTapPoint::PostInstrumentFx);
+
+    ::close(fd);
+    srv.stop();
+    ::unlink(sock.c_str());
+
+    std::fprintf(stdout, "[OK] Slave Pre-DSP / Post-Instrument-FX taps + AF_UNIX DSP clone roundtrip\n");
+}
+
 } // namespace
 
 int main() {
@@ -647,6 +725,7 @@ int main() {
     test_dual_desk_comms_and_fx_mon_isolation();
     test_af_unix_protocol_roundtrip();
     test_per_aux_foh_mon_assignment();
+    test_slave_pre_dsp_tap_and_dsp_roundtrip();
     std::fprintf(stdout, "[PASS] test_adr014_foh_mon_split: ALL CHECKS PASSED (MixerEngine=%.2f MB)\n",
                  static_cast<double>(sizeof(MixerEngine)) / (1024.0 * 1024.0));
     return 0;

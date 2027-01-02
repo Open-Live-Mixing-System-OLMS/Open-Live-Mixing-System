@@ -33,6 +33,7 @@ OLMS_CONTROL_HUB_METER_HZ=60
 OLMS_CONTROL_HUB_SCENES_DIR="/var/lib/olms/scenes"
 OLMS_CONTROL_HUB_STATUS_FILE="/run/olms/control-hub.json"
 OLMS_CONTROL_HUB_NODES_FILE="/run/olms/nodes.json"
+OLMS_CONTROL_HUB_ALLOW_LAN_TEMPO_OSC=0
 OLMS_AUTH_FILE="${OLMS_AUTH_FILE:-/etc/olms/auth.json}"
 
 if [[ -f "${OLMS_CONTROL_HUB_CONF}" ]]; then
@@ -58,6 +59,9 @@ if [[ "${CUR_MODE}" == "prod" ]]; then
     BIND_HOST="${OLMS_CONTROL_HUB_BIND_PROD}"
 else
     EXTRA_ARGS+=(--local-mode)
+fi
+if [[ "${OLMS_CONTROL_HUB_ALLOW_LAN_TEMPO_OSC}" == "1" ]]; then
+    EXTRA_ARGS+=(--allow-lan-tempo-osc)
 fi
 
 log_info "Starting olms-control-hub (mode=${CUR_MODE}, bind=${BIND_HOST}:${OLMS_CONTROL_HUB_PORT}, osc=${OLMS_CONTROL_HUB_OSC_PORT}, meter_hz=${OLMS_CONTROL_HUB_METER_HZ})"

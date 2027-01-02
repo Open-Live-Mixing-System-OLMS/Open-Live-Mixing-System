@@ -87,6 +87,10 @@ OLMS_NET_SLAVE_LOCAL_CHANNELS=""
 # Starting Aux index (1-based) on Master for this Slave's stereo Band Mix return.
 OLMS_NET_SLAVE_RETURN_AUX="1"
 
+# Optional comma-separated 1-based local Slave channels tapping Post-Instrument-FX
+# (post INS-CH-01 amp-sim, still upstream of Gate/EQ/Comp) instead of raw Pre-DSP post-ADC.
+OLMS_NET_SLAVE_POST_INST_FX_CHANNELS=""
+
 # Number of stereo DSP Farm network insert slots (0..8) mapped to FX 1..8.
 OLMS_NET_INSERT_SLOTS="4"
 

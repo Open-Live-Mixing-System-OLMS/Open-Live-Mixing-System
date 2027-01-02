@@ -50,11 +50,23 @@ public:
     // Full pre-fader + post-fader mono processing (strictly zero-alloc RT path).
     // Optional out_pre_insert captures a strictly 0-latency tap before the earliest
     // non-zero-latency insert slot (zero cost when nullptr).
+    // Optional external sidechain detector inputs & Key Listen output (zero cost when nullptr).
+    struct SidechainInputs {
+        const float* gate_cur{nullptr};
+        const float* gate_prev{nullptr};
+        const float* comp_cur{nullptr};
+        const float* comp_prev{nullptr};
+        float* out_listen{nullptr};
+    };
+
     void process_pre_post(const float* in,
                           float* out_pre,
                           float* out_post,
                           uint32_t nframes,
-                          float* out_pre_insert = nullptr) noexcept;
+                          float* out_pre_insert = nullptr,
+                          float* out_slave_tap = nullptr,
+                          bool slave_tap_post_inst_fx = false,
+                          const SidechainInputs* sc_in = nullptr) noexcept;
 
     // Stereo-linked pair processing: L/R share max(|L|, |R|) sidechain detector
     // for both Gate and Compressor while keeping independent EQ/HPF/LPF and fader ramps.
@@ -68,7 +80,12 @@ public:
                                       float* post_r,
                                       uint32_t nframes,
                                       float* pre_ins_l = nullptr,
-                                      float* pre_ins_r = nullptr) noexcept;
+                                      float* pre_ins_r = nullptr,
+                                      float* slave_tap_l = nullptr,
+                                      float* slave_tap_r = nullptr,
+                                      bool slave_tap_post_inst_fx_l = false,
+                                      bool slave_tap_post_inst_fx_r = false,
+                                      const SidechainInputs* sc_in = nullptr) noexcept;
 
     static constexpr size_t latency_samples() noexcept { return 0; }
 
@@ -82,6 +99,40 @@ public:
                   float attack_ms, float hold_ms, float release_ms) noexcept;
     void set_comp(float thresh_db, float knee_db, float ratio,
                   float attack_ms, float release_ms, float hold_ms) noexcept;
+    void set_gate_sidechain(const control::GateSidechainConfig& cfg,
+                            uint32_t smooth_samples = kDefaultRampSamples) noexcept;
+    void set_comp_sidechain(const control::CompSidechainConfig& cfg,
+                            uint32_t smooth_samples = kDefaultRampSamples) noexcept;
+
+    const control::GateSidechainConfig& gate_sidechain() const noexcept { return gate_sc_; }
+    const control::CompSidechainConfig& comp_sidechain() const noexcept { return comp_sc_; }
+    bool gate_sc_xfading() const noexcept { return gate_sc_xfade_.rem > 0; }
+    bool comp_sc_xfading() const noexcept { return comp_sc_xfade_.rem > 0; }
+    uint8_t gate_sc_prev_source() const noexcept { return gate_sc_prev_src_; }
+    uint8_t comp_sc_prev_source() const noexcept { return comp_sc_prev_src_; }
+    control::ScTapMode gate_sc_prev_tap() const noexcept { return gate_sc_prev_tap_; }
+    control::ScTapMode comp_sc_prev_tap() const noexcept { return comp_sc_prev_tap_; }
+    bool sc_listen_active() const noexcept {
+        return gate_sc_.listen || comp_sc_.listen || listen_ramp_.rem > 0 || listen_ramp_.cur > 0.0f;
+    }
+    bool gate_sc_any_active() const noexcept {
+        return gate_sc_.source != control::kScSrcInternal ||
+               gate_sc_xfade_.rem > 0 ||
+               gate_sc_.filter_mode != control::ScFilterMode::Off ||
+               gate_sc_svf_.is_smoothing() ||
+               gate_sc_.listen ||
+               gate_sc_.duck ||
+               listen_ramp_.rem > 0;
+    }
+    bool comp_sc_any_active() const noexcept {
+        return comp_sc_.source != control::kScSrcInternal ||
+               comp_sc_xfade_.rem > 0 ||
+               comp_sc_.filter_mode != control::ScFilterMode::Off ||
+               comp_sc_svf_.is_smoothing() ||
+               comp_sc_.listen ||
+               comp_min_gr_ > 0.0f ||
+               listen_ramp_.rem > 0;
+    }
 
     // Reorderable {Gate, EQ, Comp} topology (click-free 5 ms live SHOW MODE swap).
     void set_order(control::StripOrder order) noexcept;
@@ -129,6 +180,7 @@ public:
     float current_gain() const noexcept { return fader_cur_; }
     float target_gain() const noexcept { return fader_tgt_; }
     float current_trim() const noexcept { return trim_cur_; }
+    float polarity() const noexcept { return polarity_; }
     float pan() const noexcept { return pan_cur_; }
     control::PanLaw pan_law() const noexcept { return pan_law_; }
     float pan_l() const noexcept { return pan_l_; }
@@ -193,11 +245,24 @@ private:
 
     void update_pan_gains() noexcept;
     void apply_order_swap_env(float* buf_l, float* buf_r, uint32_t nframes) noexcept;
+    void build_sc_detector(float* dst,
+                           const float* self_sig,
+                           const float* ext_cur,
+                           const float* ext_prev,
+                           RampState& xfade,
+                           uint32_t nframes) noexcept;
+    void capture_key_listen(float* dst_listen,
+                            const float* sig,
+                            bool& listen_written,
+                            uint32_t nframes) noexcept;
+    void advance_listen_ramp_if_unused(bool listen_written, uint32_t nframes) noexcept;
 
     lsp::dspu::Gate gate_;
     TptSvfHpfLpf hpf_lpf_{};
     TptSvfEq8 eq_{};
     lsp::dspu::Compressor comp_;
+    TptSvfSection gate_sc_svf_{};
+    TptSvfSection comp_sc_svf_{};
 
     struct GateParams {
         float open_db{-42.0f};
@@ -222,6 +287,16 @@ private:
 
     MonoInsertSlot ins_ch_[kNumInserts]{};
     control::HpfLpfConfig cur_hpf_lpf_{};
+    control::GateSidechainConfig gate_sc_{};
+    control::CompSidechainConfig comp_sc_{};
+    uint8_t gate_sc_prev_src_{control::kScSrcInternal};
+    uint8_t comp_sc_prev_src_{control::kScSrcInternal};
+    control::ScTapMode gate_sc_prev_tap_{control::ScTapMode::PreDsp};
+    control::ScTapMode comp_sc_prev_tap_{control::ScTapMode::PreDsp};
+    RampState gate_sc_xfade_{1.0f, 1.0f, 0.0f, 0};
+    RampState comp_sc_xfade_{1.0f, 1.0f, 0.0f, 0};
+    RampState listen_ramp_{0.0f, 0.0f, 0.0f, 0};
+    float comp_min_gr_{0.0f};
 
     control::StripOrder active_order_{control::StripOrder::GEC};
     control::StripOrder target_order_{control::StripOrder::GEC};

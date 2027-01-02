@@ -15,16 +15,19 @@
 // Created with AI collaboration. Visit: https://openlivemixingsystem.org/
 //
 // OLMS role-based access control module (/etc/olms/auth.json) for Open Stage Control.
-// Implements:
-//   - Hot-reloaded auth.json (up to 20 users, forward-compatible extension fields preserved)
-//   - Locked --local Option A UX: loopback auto-enters as master unless explicitly locked
-//   - Remote clients always require login or valid localStorage token restore
+// Implements osc-lua-api.md §3:
+//   - Single-field Passcode / PIN login (unique active passcodes, hidden user/role list)
+//   - Transitional read compatibility for legacy `password` field
+//   - 4 roles: master, foh, monitor (Dual Engineer only), musician (aux_sends + visible_channels)
+//   - Soft warning flag when master still uses default passcode "0000"
+//   - Locked --local Option A UX: loopback auto-enters as master with Lock / Switch
 //   - Server-side per-client oscOutFilter enforcement (Layer 2 of Dual Enforcement)
 //   - Shared authorizeExternal() helper for MIDI/MCU/OSC external control surfaces
 
 "use strict";
 
 const DEFAULT_AUTH_FILE = process.env.OLMS_AUTH_FILE || "/etc/olms/auth.json";
+const DEFAULT_MASTER_PASSCODE = "0000";
 
 const LOOPBACK_IPS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
@@ -45,6 +48,18 @@ function normalizeIntArray(val, min, max) {
         }
     }
     return out;
+}
+
+function getEffectivePasscode(uobj) {
+    if (!uobj || typeof uobj !== "object") return "";
+    if (typeof uobj.passcode === "string") return uobj.passcode;
+    if (typeof uobj.password === "string") return uobj.password;
+    return "";
+}
+
+function isUserEnabled(uobj) {
+    if (!uobj || typeof uobj !== "object") return false;
+    return uobj.enabled !== false;
 }
 
 function createAuthManager(fs, authFilePath) {
@@ -86,6 +101,17 @@ function createAuthManager(fs, authFilePath) {
         }
     }
 
+    function isMasterUsingDefaultPasscode() {
+        for (const uobj of Object.values(authData.users || {})) {
+            if (isUserEnabled(uobj) && uobj.role === "master") {
+                if (getEffectivePasscode(uobj) === DEFAULT_MASTER_PASSCODE) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     function createEmptySession(clientId, ip) {
         return {
             clientId: clientId,
@@ -93,6 +119,7 @@ function createAuthManager(fs, authFilePath) {
             authenticated: false,
             role: "none",
             username: "",
+            label: "",
             token: "",
             aux_sends: [],
             visible_channels: [],
@@ -118,6 +145,7 @@ function createAuthManager(fs, authFilePath) {
         session.locked = false;
         session.autoLocal = false;
         session.username = username;
+        session.label = (typeof uobj.label === "string" && uobj.label.trim()) ? uobj.label.trim() : username;
         const rawRole = String(uobj.role || "");
         if (rawRole === "master" || rawRole === "foh" || rawRole === "monitor" || rawRole === "musician") {
             session.role = rawRole;
@@ -142,6 +170,7 @@ function createAuthManager(fs, authFilePath) {
         session.locked = false;
         session.autoLocal = true;
         session.username = "local-master";
+        session.label = "Master (Local)";
         session.role = "master";
         session.token = "";
         session.aux_sends = [];
@@ -171,40 +200,93 @@ function createAuthManager(fs, authFilePath) {
         sessions.delete(clientId);
     }
 
-    function login(clientId, username, password) {
-        loadAuthIfChanged(false);
-        const s = ensureSession(clientId, "");
-        const uname = String(username || "").trim();
-        const pw = String(password || "");
-        const uobj = authData.users && Object.prototype.hasOwnProperty.call(authData.users, uname)
-            ? authData.users[uname]
-            : null;
-        if (!uobj || typeof uobj !== "object" || String(uobj.password || "") !== pw) {
-            return { ok: false, error: "Invalid username or password.", session: s };
-        }
-        if (uobj.role !== "master" && uobj.role !== "musician") {
+    function validateMatchedUser(s, uname, uobj, consoleMode) {
+        const role = String(uobj.role || "");
+        if (role !== "master" && role !== "foh" && role !== "monitor" && role !== "musician") {
             return { ok: false, error: "Account role is invalid.", session: s };
         }
-        if (uobj.role === "musician" && normalizeIntArray(uobj.aux_sends, 1, 16).length === 0) {
+        if ((role === "foh" || role === "monitor") && consoleMode !== "dual") {
+            return { ok: false, error: "Role is only active in Dual Engineer mode.", session: s };
+        }
+        if (role === "musician" && normalizeIntArray(uobj.aux_sends, 1, 16).length === 0) {
             return { ok: false, error: "Musician account has no assigned aux_sends.", session: s };
         }
         applyUserToSession(s, uname, uobj);
         return { ok: true, session: s };
     }
 
-    function restoreByToken(clientId, token, engineMode) {
+    // Primary single-field call: login(clientId, passcode, opts)
+    // Transitional 2-arg call:  login(clientId, username, legacyPassword, opts)
+    function login(clientId, passcodeOrUser, maybeLegacyPw, opts) {
+        loadAuthIfChanged(false);
+        const s = ensureSession(clientId, "");
+
+        let isLegacy = false;
+        let options = opts || {};
+        let passcode = "";
+        let legacyUser = "";
+
+        if (maybeLegacyPw && typeof maybeLegacyPw === "object") {
+            options = maybeLegacyPw;
+            passcode = String(passcodeOrUser == null ? "" : passcodeOrUser);
+        } else if (typeof maybeLegacyPw === "string" && maybeLegacyPw.length > 0) {
+            isLegacy = true;
+            legacyUser = String(passcodeOrUser == null ? "" : passcodeOrUser).trim();
+            passcode = maybeLegacyPw;
+        } else {
+            passcode = String(passcodeOrUser == null ? "" : passcodeOrUser);
+        }
+
+        const consoleMode = options.consoleMode === "dual" ? "dual" : "single";
+
+        if (!passcode) {
+            return { ok: false, error: "Invalid passcode.", session: s };
+        }
+
+        if (isLegacy) {
+            const uobj = authData.users && Object.prototype.hasOwnProperty.call(authData.users, legacyUser)
+                ? authData.users[legacyUser]
+                : null;
+            if (!uobj || !isUserEnabled(uobj) || getEffectivePasscode(uobj) !== passcode) {
+                return { ok: false, error: "Invalid passcode.", session: s };
+            }
+            return validateMatchedUser(s, legacyUser, uobj, consoleMode);
+        }
+
+        // Single-field passcode lookup across all enabled accounts (never reveals user/role list)
+        const matches = [];
+        for (const [uname, uobj] of Object.entries(authData.users || {})) {
+            if (!isUserEnabled(uobj)) continue;
+            const eff = getEffectivePasscode(uobj);
+            if (eff && eff === passcode) {
+                matches.push([uname, uobj]);
+            }
+        }
+        if (matches.length > 1) {
+            return { ok: false, error: "Duplicate passcode configured in auth.json.", session: s };
+        }
+        if (matches.length === 0) {
+            return { ok: false, error: "Invalid passcode.", session: s };
+        }
+        const [uname, uobj] = matches[0];
+        return validateMatchedUser(s, uname, uobj, consoleMode);
+    }
+
+    function restoreByToken(clientId, token, engineMode, opts) {
         loadAuthIfChanged(false);
         const s = ensureSession(clientId, "");
         const tok = String(token || "").trim();
+        const consoleMode = (opts && opts.consoleMode === "dual") ? "dual" : "single";
         if (!tok) {
             return { ok: false, session: s };
         }
         for (const [uname, uobj] of Object.entries(authData.users || {})) {
             if (uobj && typeof uobj === "object" && String(uobj.token || "") === tok) {
-                if (uobj.role === "musician" && normalizeIntArray(uobj.aux_sends, 1, 16).length === 0) {
-                    return { ok: false, error: "No aux_sends assigned.", session: s };
+                if (!isUserEnabled(uobj)) {
+                    return { ok: false, error: "Account is disabled.", session: s };
                 }
-                applyUserToSession(s, uname, uobj);
+                const res = validateMatchedUser(s, uname, uobj, consoleMode);
+                if (!res.ok) return res;
                 return { ok: true, session: s };
             }
         }
@@ -254,7 +336,6 @@ function createAuthManager(fs, authFilePath) {
     }
 
     function isStructuralAction(address) {
-        // Explicit structural/routing/plugin-insert/settings triggers locked in SHOW MODE
         return (
             /^\/olms\/ext\/routing(\/|$)/.test(address) ||
             /^\/olms\/ext\/plugin\/\d+\/active$/.test(address) ||
@@ -266,12 +347,34 @@ function createAuthManager(fs, authFilePath) {
         );
     }
 
+    function isDualDeskAllowed(role, address) {
+        if (role === "foh") {
+            return (
+                address === "/olms/intercom/foh_to_mon" ||
+                address === "/olms/diag/resync" ||
+                /^\/olms\/ch\/(trim|polarity|order|hpf|lpf|gate|eq|comp)(\/|$)/.test(address) ||
+                /^\/strip\/(fader|gain|trimdB|mute|solo|pan_stereo_position|sends)$/.test(address) ||
+                /^\/master\//.test(address)
+            );
+        }
+        if (role === "monitor") {
+            return (
+                address === "/olms/intercom/mon_to_foh" ||
+                address === "/olms/diag/resync" ||
+                /^\/olms\/mon_ch\//.test(address) ||
+                /^\/olms\/mon\//.test(address)
+            );
+        }
+        return false;
+    }
+
     function authorize(clientId, data, ctx) {
         const address = (data && data.address) || "";
         const args = (data && data.args) || [];
         const maxInputs = (ctx && ctx.maxInputs) || 48;
         const maxAux = (ctx && ctx.maxAux) || 16;
         const opState = (ctx && ctx.opState) || "show";
+        const consoleMode = (ctx && ctx.consoleMode) === "dual" ? "dual" : "single";
 
         // Auth endpoints are always allowed
         if (address.startsWith("/olms/auth/")) {
@@ -290,9 +393,18 @@ function createAuthManager(fs, authFilePath) {
             return { allowed: true, session: s };
         }
 
-        // ADR-014 Dual-Engineer roles: preserve role identity without elevating to master in OLMS-Core DIY UI.
+        // ADR-014 Dual-Engineer roles: dormant/rejected in Single Engineer mode
         if (s.role === "foh" || s.role === "monitor") {
-            return recordReject(s.username, address, `role '${s.role}' requires X-OLMS dual-desk UI / control-hub`);
+            if (consoleMode !== "dual") {
+                return recordReject(s.username, address, `role '${s.role}' dormant in Single Engineer mode`);
+            }
+            if (isStructuralAction(address)) {
+                return recordReject(s.username, address, `forbidden structural action for '${s.role}'`);
+            }
+            if (!isDualDeskAllowed(s.role, address)) {
+                return recordReject(s.username, address, `forbidden for '${s.role}' desk`);
+            }
+            return { allowed: true, session: s };
         }
 
         // Musician role: STRICT allowlist (blocks ALL raw Ardour OSC & non-assigned controls)
@@ -379,6 +491,7 @@ function createAuthManager(fs, authFilePath) {
         return {
             authenticated: Boolean(session.authenticated),
             username: session.username || "",
+            label: session.label || session.username || "",
             role: session.role || "none",
             token: session.autoLocal ? "" : (session.token || ""),
             aux_sends: session.aux_sends || [],
@@ -386,6 +499,7 @@ function createAuthManager(fs, authFilePath) {
             activeAux: session.activeAux || 0,
             autoLocal: Boolean(session.autoLocal),
             locked: Boolean(session.locked),
+            defaultMasterWarning: isMasterUsingDefaultPasscode(),
         };
     }
 
@@ -394,13 +508,14 @@ function createAuthManager(fs, authFilePath) {
         const active = [];
         for (const s of sessions.values()) {
             if (s.authenticated) {
-                active.push(`${s.username}(${s.role})`);
+                active.push(`${s.label || s.username}(${s.role})`);
             }
         }
         return {
             authFile: filePath,
             userCount: users,
             authError: authLoadError,
+            defaultMasterWarning: isMasterUsingDefaultPasscode(),
             activeClients: active.length,
             activeSummary: active.length ? active.join(", ") : "none",
             rejectedCount: rejectedCount,
@@ -425,6 +540,7 @@ function createAuthManager(fs, authFilePath) {
         getPublicPayload,
         getStats,
         isLoopback,
+        isMasterUsingDefaultPasscode,
     };
 }
 

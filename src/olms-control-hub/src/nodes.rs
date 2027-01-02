@@ -244,6 +244,50 @@ impl NodesRegistry {
         }
         None
     }
+
+    /// Resolves the owning online `slave-stagebox` and the 1-based local Slave channel index.
+    pub fn find_stagebox_channel_owner(&self, master_ch_one_based: u8) -> Option<(NodeTarget, u8)> {
+        if master_ch_one_based == 0 {
+            return None;
+        }
+        self.reload_if_changed(false);
+        let guard = self.cache.read().ok()?;
+        let doc = &guard.doc;
+        for entry in &doc.nodes {
+            if entry.role != "slave-stagebox" {
+                continue;
+            }
+            if let Some(pos) = entry
+                .local_channels
+                .iter()
+                .position(|&c| c == master_ch_one_based)
+            {
+                if let Ok(target) = Self::entry_to_target(doc, entry) {
+                    return Some((target, (pos + 1) as u8));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns all currently reachable `slave-stagebox` nodes and their owned Master channel IDs.
+    pub fn online_stageboxes(&self) -> Vec<(NodeTarget, Vec<u8>)> {
+        self.reload_if_changed(false);
+        let Ok(guard) = self.cache.read() else {
+            return Vec::new();
+        };
+        let doc = &guard.doc;
+        let mut out = Vec::new();
+        for entry in &doc.nodes {
+            if entry.role != "slave-stagebox" || entry.local_channels.is_empty() {
+                continue;
+            }
+            if let Ok(target) = Self::entry_to_target(doc, entry) {
+                out.push((target, entry.local_channels.clone()));
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

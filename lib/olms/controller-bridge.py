@@ -55,6 +55,10 @@ SND_SEQ_EVENT_NOTEON = 6
 SND_SEQ_EVENT_NOTEOFF = 7
 SND_SEQ_EVENT_CONTROLLER = 10
 SND_SEQ_EVENT_PITCHBEND = 13
+SND_SEQ_EVENT_START = 30
+SND_SEQ_EVENT_CONTINUE = 31
+SND_SEQ_EVENT_STOP = 32
+SND_SEQ_EVENT_CLOCK = 36
 SND_SEQ_ADDRESS_UNKNOWN = 253
 SND_SEQ_ADDRESS_SUBSCRIBERS = 254
 SND_SEQ_QUEUE_DIRECT = 253
@@ -105,10 +109,98 @@ class SndSeqEvent(ctypes.Structure):
 
 
 
+class MidiClockTracker:
+    """Jitter-smoothed MIDI Clock (0xF8, 24 PPQN) BPM tracker with outlier rejection.
+
+    Produces throttled UDP BPM updates (max 5 Hz on >=0.15 BPM delta) plus a 2 Hz
+    heartbeat while active. Stops heartbeats on STOP or disconnect so olms-control-hub
+    triggers loss-of-clock BPM freeze cleanly.
+    """
+
+    PPQN = 24
+    MIN_BPM = 30.0
+    MAX_BPM = 300.0
+    DEADBAND_BPM = 0.15
+    MIN_SEND_INTERVAL_S = 0.20
+    HEARTBEAT_INTERVAL_S = 0.50
+    OUTLIER_RATIO = 0.35
+    EMA_ALPHA = 0.25
+
+    def __init__(self):
+        self.last_pulse_ns = None
+        self.intervals_ns = []
+        self.bpm = None
+        self.last_sent_bpm = None
+        self.last_sent_s = 0.0
+        self.active = False
+
+    def reset(self):
+        self.last_pulse_ns = None
+        self.intervals_ns.clear()
+        self.active = False
+
+    def on_stop(self):
+        self.reset()
+
+    def on_start(self):
+        self.intervals_ns.clear()
+        self.last_pulse_ns = None
+        self.active = True
+
+    def on_clock(self, now_ns: int):
+        """Ingest a single 0xF8 MIDI Clock pulse. Returns BPM float if hub should be updated."""
+        self.active = True
+        if self.last_pulse_ns is None:
+            self.last_pulse_ns = now_ns
+            return None
+        dt = now_ns - self.last_pulse_ns
+        self.last_pulse_ns = now_ns
+        # Valid 24 PPQN pulse interval for 30..300 BPM is 8.33 ms .. 83.33 ms
+        if dt < 6_000_000 or dt > 120_000_000:
+            return None
+
+        if len(self.intervals_ns) >= 6:
+            ordered = sorted(self.intervals_ns)
+            med = ordered[len(ordered) // 2]
+            if med > 0 and abs(dt - med) > self.OUTLIER_RATIO * med:
+                return None
+
+        self.intervals_ns.append(dt)
+        if len(self.intervals_ns) > self.PPQN:
+            del self.intervals_ns[0]
+        if len(self.intervals_ns) < 4:
+            return None
+
+        avg_dt_s = (sum(self.intervals_ns) / len(self.intervals_ns)) * 1e-9
+        inst_bpm = 60.0 / (avg_dt_s * self.PPQN)
+        if inst_bpm < self.MIN_BPM or inst_bpm > self.MAX_BPM:
+            return None
+
+        if self.bpm is None:
+            self.bpm = inst_bpm
+        else:
+            self.bpm = (1.0 - self.EMA_ALPHA) * self.bpm + self.EMA_ALPHA * inst_bpm
+
+        now_s = now_ns * 1e-9
+        if self.last_sent_bpm is None:
+            self.last_sent_bpm = self.bpm
+            self.last_sent_s = now_s
+            return self.bpm
+        delta = abs(self.bpm - self.last_sent_bpm)
+        elapsed = now_s - self.last_sent_s
+        if (delta >= self.DEADBAND_BPM and elapsed >= self.MIN_SEND_INTERVAL_S) or elapsed >= self.HEARTBEAT_INTERVAL_S:
+            self.last_sent_bpm = self.bpm
+            self.last_sent_s = now_s
+            return self.bpm
+        return None
+
+
 class AlsaMidiBridge:
-    def __init__(self, ctrl_dir: Path, osc_host: str, osc_port: int):
+    def __init__(self, ctrl_dir: Path, osc_host: str, osc_port: int, tempo_osc_port: int = 8091):
         self.ctrl_dir = ctrl_dir
         self.osc_target = (osc_host, osc_port)
+        self.tempo_osc_target = ("127.0.0.1", tempo_osc_port)
+        self.midi_clock = MidiClockTracker()
         self.running = True
         self.profiles = []
         self.connected = {}  # (client, port) -> {"profile": dict, "name": str}
@@ -201,7 +293,7 @@ class AlsaMidiBridge:
         for f in sorted(self.ctrl_dir.glob("*.json")):
             try:
                 obj = json.loads(f.read_text(encoding="utf-8"))
-                if obj.get("enabled", True) and obj.get("protocol") in ("mcu", "generic_midi"):
+                if obj.get("enabled", True) and obj.get("protocol") in ("mcu", "generic_midi", "midi_clock"):
                     pat = obj.get("match_name", "")
                     obj["_re"] = re.compile(pat, re.IGNORECASE) if pat else None
                     loaded.append(obj)
@@ -246,6 +338,8 @@ class AlsaMidiBridge:
         for key in list(self.connected.keys()):
             if key not in present:
                 info = self.connected.pop(key)
+                if info["profile"].get("midi_clock_enabled", info["profile"].get("protocol") == "midi_clock"):
+                    self.midi_clock.reset()
                 print(f"[OLMS CTRL BRIDGE] Disconnected {info['name']} ({key[0]}:{key[1]})", flush=True)
 
         # Connect newly appeared devices
@@ -277,6 +371,13 @@ class AlsaMidiBridge:
         except OSError:
             pass
 
+    def send_tempo_osc(self, address: str, *args):
+        try:
+            pkt = osc_encode(address, *args)
+            self.sock.sendto(pkt, self.tempo_osc_target)
+        except OSError:
+            pass
+
     def send_midi_event(self, ev_type: int, channel: int, param: int, value: int):
         ev = SndSeqEvent()
         ev.type = ev_type
@@ -301,6 +402,36 @@ class AlsaMidiBridge:
             return
         prof = conn["profile"]
         proto = prof.get("protocol")
+
+        # Optional MIDI Clock (0xF8) ingestion on Core 0
+        clock_on = bool(prof.get("midi_clock_enabled", proto == "midi_clock"))
+        if clock_on:
+            if ev.type == SND_SEQ_EVENT_CLOCK:
+                bpm = self.midi_clock.on_clock(time.monotonic_ns())
+                if bpm is not None:
+                    self.send_tempo_osc("/olms/tempo/midi_clock_bpm", float(bpm))
+                return
+            if ev.type in (SND_SEQ_EVENT_START, SND_SEQ_EVENT_CONTINUE):
+                self.midi_clock.on_start()
+                return
+            if ev.type == SND_SEQ_EVENT_STOP:
+                self.midi_clock.on_stop()
+                return
+
+        # Optional MIDI Note/CC Tap Tempo trigger
+        tap_note = prof.get("tap_tempo_note")
+        tap_cc = prof.get("tap_tempo_cc")
+        if tap_note is not None and ev.type == SND_SEQ_EVENT_NOTEON and ev.data.note.velocity > 0:
+            if int(ev.data.note.note) == int(tap_note):
+                self.send_tempo_osc("/olms/tempo/tap")
+                return
+        if tap_cc is not None and ev.type == SND_SEQ_EVENT_CONTROLLER:
+            if int(ev.data.control.param) == int(tap_cc) and int(ev.data.control.value) >= 64:
+                self.send_tempo_osc("/olms/tempo/tap")
+                return
+
+        if proto == "midi_clock":
+            return
 
         if proto == "mcu":
             faders = int(prof.get("fader_count", 8))
@@ -532,13 +663,14 @@ def main():
     parser.add_argument("--probe-hid", action="store_true", help="List /dev/input/by-path HID devices")
     parser.add_argument("--listen", type=float, default=0.0, help="Listen N seconds for scroll wheel events")
     parser.add_argument("--json", action="store_true", help="Output JSON for --probe-hid")
+    parser.add_argument("--tempo-osc-port", type=int, default=int(os.environ.get("OLMS_CONTROL_HUB_OSC_PORT", "8091")), help="Control Hub OSC UDP port for tempo")
     args = parser.parse_args()
     if args.probe_hid:
         sys.exit(probe_hid(listen_secs=max(0.0, args.listen), as_json=args.json))
 
     ctrl_dir = Path(os.environ.get("OLMS_CONTROLLERS_DIR", "/etc/olms/controllers"))
     osc_port = int(os.environ.get("OLMS_CTRL_OSC_PORT", "8001"))
-    bridge = AlsaMidiBridge(ctrl_dir, "127.0.0.1", osc_port)
+    bridge = AlsaMidiBridge(ctrl_dir, "127.0.0.1", osc_port, tempo_osc_port=args.tempo_osc_port)
 
     def _stop(_signum, _frame):
         bridge.running = False

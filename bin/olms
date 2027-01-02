@@ -81,6 +81,7 @@ Operation & Profiles:
   probe-usb [args]        Inspect USB audio interface(s) (+ optional --test-jack)
   probe-hid [args]        List/listen USB HID input devices (by-path) for More Me
   auth-validate [file]    Validate /etc/olms/auth.json schema (up to 20 users)
+  auth-reset [--file P]   Reset auth.json to default 4-role passcodes (with backup)
   tls-init [args]         Generate local self-signed TLS cert (/etc/olms/tls/)
   media-gateway <action>  Control Core 0 WebRTC gateway (start|stop|status)
   bug-report [args]       Create sanitized offline diagnostic bundle (.tar.gz)
@@ -608,6 +609,29 @@ case "${1:-}" in
     probe-usb)    shift; exec "${OLMS_TOOLS_DIR}/olms-profile.sh" probe-usb "$@" ;;
     probe-hid)    shift; exec python3 "${OLMS_LIB_DIR}/controller-bridge.py" --probe-hid "$@" ;;
     auth-validate) shift; exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" "$@" ;;
+    auth-reset)
+        shift
+        target="${OLMS_AUTH_FILE}"
+        prev=""
+        for arg in "$@"; do
+            if [[ "${prev}" == "--file" ]]; then
+                target="${arg}"
+                prev=""
+                continue
+            fi
+            if [[ "${arg}" == "--file" ]]; then
+                prev="--file"
+                continue
+            fi
+            if [[ "${arg}" != -* ]]; then
+                target="${arg}"
+            fi
+        done
+        if [[ "${EUID}" -ne 0 && ! -w "$(dirname "${target}")" && ( ! -e "${target}" || ! -w "${target}" ) ]]; then
+            exec sudo python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" --reset "$@"
+        fi
+        exec python3 "${OLMS_TOOLS_DIR}/olms-auth-validate.py" --reset "$@"
+        ;;
     tls-init)      shift; exec "${OLMS_TOOLS_DIR}/olms-tls-init.sh" "$@" ;;
     media-gateway) shift; cmd_media_gateway "$@" ;;
     player)        shift; cmd_player "$@" ;;

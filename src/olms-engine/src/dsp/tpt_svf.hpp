@@ -30,6 +30,7 @@ enum class SvfMode : uint8_t {
     Bell,
     Notch,
     Allpass,
+    BandPass,
 };
 
 struct EqBandParams {

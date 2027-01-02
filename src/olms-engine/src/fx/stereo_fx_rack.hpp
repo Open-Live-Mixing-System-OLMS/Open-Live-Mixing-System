@@ -49,6 +49,16 @@ public:
                       float* out_r,
                       uint32_t nframes) noexcept;
 
+    // RT-safe click-free dual-tap crossfade delay update (Slot 3 Stereo Delay).
+    void set_delay_params(float delay_ms_l,
+                          float delay_ms_r,
+                          float feedback,
+                          bool immediate = false) noexcept;
+
+    float delay_ms_l() const noexcept;
+    float delay_ms_r() const noexcept;
+    float delay_feedback() const noexcept;
+
 private:
     struct Impl;
     Impl* impl_{nullptr};

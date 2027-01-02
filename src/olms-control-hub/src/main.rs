@@ -24,7 +24,9 @@ mod osc_bridge;
 mod protocol;
 mod scenes;
 mod server;
+mod slave_mirror;
 mod shm_reader;
+mod tempo;
 mod watchdog;
 
 use std::collections::HashMap;
@@ -44,6 +46,8 @@ use crate::nodes::NodesRegistry;
 use crate::scenes::SceneStore;
 use crate::server::{build_router, AppState, HubEvent, MeterFrameSnapshot};
 use crate::shm_reader::{ClipTracker, ShmMeterReader};
+use crate::slave_mirror::SlaveMirror;
+use crate::tempo::TempoManager;
 use crate::watchdog::{write_status_file, HubStatusFile};
 
 struct Config {
@@ -59,6 +63,7 @@ struct Config {
     meter_hz: u32,
     core_id: Option<usize>,
     local_mode: bool,
+    allow_lan_tempo_osc: bool,
 }
 
 fn parse_args() -> Config {
@@ -75,6 +80,7 @@ fn parse_args() -> Config {
         meter_hz: 60,
         core_id: Some(0),
         local_mode: false,
+        allow_lan_tempo_osc: false,
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -95,6 +101,7 @@ fn parse_args() -> Config {
             ("--meter-hz", Some(v)) => { if let Ok(h) = v.parse::<u32>() { cfg.meter_hz = h.clamp(10, 60); } i += 1; }
             ("--core", Some(v)) => { cfg.core_id = v.parse().ok(); i += 1; }
             ("--local-mode", _) => { cfg.local_mode = true; }
+            ("--allow-lan-tempo-osc", _) => { cfg.allow_lan_tempo_osc = true; }
             ("--help", _) | ("-h", _) => {
                 eprintln!("Usage: olms-control-hub [--bind IP] [--port 8090] [--osc-port 8091|0] [--control-sock PATH] [--meter-shm /olms-meters] [--auth-file PATH] [--nodes-file PATH] [--scenes-dir PATH] [--status-file PATH] [--meter-hz 60] [--core 0] [--local-mode]");
                 std::process::exit(0);
@@ -130,6 +137,14 @@ async fn main() {
     let auth = AuthManager::new(&cfg.auth_file);
     let nodes = NodesRegistry::new(&cfg.nodes_file);
     let scenes = SceneStore::new(&cfg.scenes_dir);
+    let link_available = std::path::Path::new("/etc/olms/ableton-link.enabled").exists();
+    let tempo = TempoManager::new(link_available);
+    let slave_mirror = SlaveMirror::bind_default().await;
+    tokio::spawn(slave_mirror::run_reconnect_watcher(
+        slave_mirror.clone(),
+        ipc.clone(),
+        nodes.clone(),
+    ));
 
     let (meter_tx, meter_rx) = watch::channel::<Option<MeterFrameSnapshot>>(None);
     let (events_tx, _) = broadcast::channel::<HubEvent>(128);
@@ -311,6 +326,22 @@ async fn main() {
         });
     }
 
+    // Task 2b: Core 0 external clock timeout watchdog (freezes last valid BPM on loss of clock).
+    {
+        let tempo_wd = tempo.clone();
+        let ev_wd = events_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tick.tick().await;
+                if let Some(frozen) = tempo_wd.check_clock_timeout(TempoManager::now_ms()) {
+                    eprintln!("[olms-control-hub] tempo clock lost -> freezing BPM at {:.2}", frozen.bpm);
+                    let _ = ev_wd.send(HubEvent::TempoState(frozen));
+                }
+            }
+        });
+    }
+
     // Task 3: External OSC UDP bridge via `rosc` (disabled when --osc-port 0).
     if cfg.osc_port > 0 {
         let osc_addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.osc_port)
@@ -322,6 +353,10 @@ async fn main() {
             auth.clone(),
             scenes.clone(),
             nodes.clone(),
+            slave_mirror.clone(),
+            tempo.clone(),
+            events_tx.clone(),
+            cfg.allow_lan_tempo_osc,
         ));
     }
 
@@ -331,7 +366,9 @@ async fn main() {
         auth,
         scenes,
         nodes,
+        slave_mirror,
         diagnostics,
+        tempo,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,

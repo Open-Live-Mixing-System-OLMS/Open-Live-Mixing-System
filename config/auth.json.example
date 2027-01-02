@@ -1,26 +1,40 @@
 {
   "users": {
     "admin": {
-      "password": "olms-master",
+      "label": "Master",
+      "passcode": "0000",
       "role": "master",
+      "enabled": true,
       "token": "tok_olms_master_default"
     },
-    "musician_1": {
-      "password": "mon1",
+    "foh": {
+      "label": "FOH",
+      "passcode": "1000",
+      "role": "foh",
+      "enabled": true,
+      "token": "tok_olms_foh_default"
+    },
+    "monitor": {
+      "label": "Monitor",
+      "passcode": "2000",
+      "role": "monitor",
+      "enabled": true,
+      "token": "tok_olms_monitor_default"
+    },
+    "user_1": {
+      "label": "Aux 1 (Example)",
+      "passcode": "",
       "role": "musician",
-      "aux_sends": [1],
+      "enabled": false,
+      "aux_sends": [1, 2],
       "visible_channels": [1, 2, 5, 6],
       "token": "tok_olms_musician_1"
-    },
-    "musician_2": {
-      "password": "mon2",
-      "role": "musician",
-      "aux_sends": [2, 3],
-      "token": "tok_olms_musician_2"
     }
   },
   "roles": {
-    "master": ["full_ui_access", "all_aux_sends", "routing_control"],
+    "master": ["full_ui_access", "all_aux_sends", "routing_control", "supervisor_switch_desk"],
+    "foh": ["foh_desk_only", "shared_adc_readout"],
+    "monitor": ["monitor_desk_only", "shared_adc_readout", "monitor_b_comms"],
     "musician": ["monitor_mix_only"]
   }
 }

@@ -29,18 +29,130 @@ use tokio::time::timeout;
 use crate::protocol::{
     as_bytes, read_struct, BusStateItem, ChannelStateItem, CommitScenePayload, CtrlHeader,
     CtrlOpcode, EngineMode, GetSceneChunkReplyHeader, GetSceneChunkReq, GlobalSceneState,
-    ReplyErrPayload, SceneChunkKind, SetModePayload, SetParamPayload, StateSummaryPayload,
-    CTRL_MAGIC, CTRL_MAX_PAYLOAD, CTRL_VERSION, MAX_BATCH_PARAMS, NUM_AUX, NUM_CHANNELS,
-    TOTAL_BUSES, TOTAL_CH_AUX_SENDS,
+    CloneFohToMonPayload, MonChannelStateItem, ReplyErrPayload, SceneChunkKind, SetModePayload,
+    SetParamPayload, StateSummaryPayload, CTRL_MAGIC, CTRL_MAX_PAYLOAD, CTRL_VERSION,
+    MAX_BATCH_PARAMS, NUM_AUX, NUM_CHANNELS, SCENE_FLAG_CH_MON_SPLIT, SCENE_FLAG_CH_POLARITY, TOTAL_BUSES,
+    TOTAL_CH_AUX_SENDS,
 };
 use crate::scenes::SceneDocument;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy)]
+pub struct EqBandShadow {
+    pub mode: u8,
+    pub enabled: bool,
+    pub freq: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelDspShadow {
+    pub trim_gain: f32,
+    pub polarity: bool,
+    pub order: u8,
+    pub hpf_enabled: bool,
+    pub hpf_freq: f32,
+    pub hpf_slope: u8,
+    pub lpf_enabled: bool,
+    pub lpf_freq: f32,
+    pub lpf_slope: u8,
+    pub gate_open_db: f32,
+    pub gate_close_db: f32,
+    pub gate_reduction_db: f32,
+    pub gate_attack_ms: f32,
+    pub gate_hold_ms: f32,
+    pub gate_release_ms: f32,
+    pub comp_thresh_db: f32,
+    pub comp_knee_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_hold_ms: f32,
+    pub eq: [EqBandShadow; 8],
+}
+
+impl Default for ChannelDspShadow {
+    fn default() -> Self {
+        Self {
+            trim_gain: 1.0,
+            polarity: false,
+            order: 0,
+            hpf_enabled: true,
+            hpf_freq: 80.0,
+            hpf_slope: 2,
+            lpf_enabled: false,
+            lpf_freq: 18000.0,
+            lpf_slope: 1,
+            gate_open_db: -42.0,
+            gate_close_db: -48.0,
+            gate_reduction_db: -24.0,
+            gate_attack_ms: 1.5,
+            gate_hold_ms: 25.0,
+            gate_release_ms: 120.0,
+            comp_thresh_db: -18.0,
+            comp_knee_db: 6.0,
+            comp_ratio: 3.0,
+            comp_attack_ms: 5.0,
+            comp_release_ms: 80.0,
+            comp_hold_ms: 0.0,
+            eq: [
+                EqBandShadow { mode: 3, enabled: true, freq: 90.0, gain_db: 0.0, q: 0.707 },
+                EqBandShadow { mode: 5, enabled: true, freq: 180.0, gain_db: 0.5, q: 1.0 },
+                EqBandShadow { mode: 5, enabled: true, freq: 280.0, gain_db: -1.5, q: 1.2 },
+                EqBandShadow { mode: 5, enabled: true, freq: 800.0, gain_db: 0.0, q: 1.0 },
+                EqBandShadow { mode: 5, enabled: true, freq: 2500.0, gain_db: 1.2, q: 1.1 },
+                EqBandShadow { mode: 5, enabled: true, freq: 5000.0, gain_db: 0.8, q: 1.0 },
+                EqBandShadow { mode: 4, enabled: true, freq: 10000.0, gain_db: 1.0, q: 0.707 },
+                EqBandShadow { mode: 5, enabled: true, freq: 14000.0, gain_db: 0.0, q: 1.0 },
+            ],
+        }
+    }
+}
+
+impl ChannelDspShadow {
+    pub fn apply_field(&mut self, field: crate::protocol::ParamField, sub: usize, value: f32) {
+        use crate::protocol::ParamField;
+        match field {
+            ParamField::TrimGain => self.trim_gain = value.clamp(0.0, 10.0),
+            ParamField::Polarity => self.polarity = value >= 0.5,
+            ParamField::StripOrder => self.order = (value as i32).clamp(0, 5) as u8,
+            ParamField::HpfEnabled => self.hpf_enabled = value >= 0.5,
+            ParamField::HpfFreq => self.hpf_freq = value.clamp(20.0, 2000.0),
+            ParamField::HpfSlope => self.hpf_slope = if value >= 1.5 { 2 } else { 1 },
+            ParamField::LpfEnabled => self.lpf_enabled = value >= 0.5,
+            ParamField::LpfFreq => self.lpf_freq = value.clamp(1000.0, 22000.0),
+            ParamField::LpfSlope => self.lpf_slope = if value >= 1.5 { 2 } else { 1 },
+            ParamField::GateOpenDb => self.gate_open_db = value.clamp(-90.0, 0.0),
+            ParamField::GateCloseDb => self.gate_close_db = value.clamp(-96.0, 0.0),
+            ParamField::GateReductionDb => self.gate_reduction_db = value.clamp(-90.0, 0.0),
+            ParamField::GateAttackMs => self.gate_attack_ms = value.clamp(0.05, 200.0),
+            ParamField::GateHoldMs => self.gate_hold_ms = value.clamp(0.0, 2000.0),
+            ParamField::GateReleaseMs => self.gate_release_ms = value.clamp(1.0, 5000.0),
+            ParamField::EqBandEnabled if sub < 8 => self.eq[sub].enabled = value >= 0.5,
+            ParamField::EqBandType if sub < 8 => self.eq[sub].mode = (value as i32).clamp(0, 7) as u8,
+            ParamField::EqBandFreq if sub < 8 => self.eq[sub].freq = value.clamp(20.0, 22000.0),
+            ParamField::EqBandGainDb if sub < 8 => self.eq[sub].gain_db = value.clamp(-24.0, 24.0),
+            ParamField::EqBandQ if sub < 8 => self.eq[sub].q = value.clamp(0.1, 20.0),
+            ParamField::CompThreshDb => self.comp_thresh_db = value.clamp(-60.0, 0.0),
+            ParamField::CompKneeDb => self.comp_knee_db = value.clamp(0.0, 24.0),
+            ParamField::CompRatio => self.comp_ratio = value.clamp(1.0, 20.0),
+            ParamField::CompAttackMs => self.comp_attack_ms = value.clamp(0.05, 200.0),
+            ParamField::CompReleaseMs => self.comp_release_ms = value.clamp(1.0, 5000.0),
+            ParamField::CompHoldMs => self.comp_hold_ms = value.clamp(0.0, 2000.0),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConsoleSnapshot {
     pub summary: StateSummaryPayload,
     pub channels: Vec<ChannelStateItem>,
+    pub mon_channels: Vec<MonChannelStateItem>,
+    pub foh_dsp: Vec<ChannelDspShadow>,
+    pub mon_dsp: Vec<ChannelDspShadow>,
     pub buses: Vec<BusStateItem>,
     pub ch_aux_sends: Vec<f32>,
     pub global: GlobalSceneState,
@@ -56,6 +168,9 @@ impl Default for ConsoleSnapshot {
                 ..StateSummaryPayload::default()
             },
             channels: vec![ChannelStateItem::default(); NUM_CHANNELS],
+            mon_channels: vec![MonChannelStateItem::default(); NUM_CHANNELS],
+            foh_dsp: vec![ChannelDspShadow::default(); NUM_CHANNELS],
+            mon_dsp: vec![ChannelDspShadow::default(); NUM_CHANNELS],
             buses: vec![BusStateItem::default(); TOTAL_BUSES],
             ch_aux_sends: vec![0.0; TOTAL_CH_AUX_SENDS],
             global: GlobalSceneState::default(),
@@ -79,6 +194,25 @@ impl ConsoleSnapshot {
 
     pub fn mode(&self) -> EngineMode {
         EngineMode::from_u32(self.summary.engine_mode)
+    }
+
+    pub fn is_dual_engineer(&self) -> bool {
+        self.global.console_mode != 0
+    }
+
+    pub fn is_ch_mon_split(&self, ch_zero_based: usize) -> bool {
+        self.channels
+            .get(ch_zero_based)
+            .map(|c| (c.flags & SCENE_FLAG_CH_MON_SPLIT) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn authoritative_slave_dsp(&self, ch_zero_based: usize) -> &ChannelDspShadow {
+        if self.is_dual_engineer() || self.is_ch_mon_split(ch_zero_based) {
+            &self.mon_dsp[ch_zero_based]
+        } else {
+            &self.foh_dsp[ch_zero_based]
+        }
     }
 }
 
@@ -209,9 +343,38 @@ impl EngineIpcClient {
             Err(_) => 0xFFFF,
         };
 
+        let mc_req = GetSceneChunkReq {
+            kind: SceneChunkKind::MonChannels as u32,
+            start_idx: 0,
+            count: NUM_CHANNELS as u32,
+        };
+        let mon_channels = match self
+            .rpc_on_stream(&mut st, CtrlOpcode::GetSceneChunk, as_bytes(&mc_req))
+            .await
+        {
+            Ok(bytes) => decode_chunk_items::<MonChannelStateItem>(&bytes)
+                .unwrap_or_else(|_| vec![MonChannelStateItem::default(); NUM_CHANNELS]),
+            Err(_) => vec![MonChannelStateItem::default(); NUM_CHANNELS],
+        };
+        let mut foh_dsp = vec![ChannelDspShadow::default(); NUM_CHANNELS];
+        let mut mon_dsp = vec![ChannelDspShadow::default(); NUM_CHANNELS];
+        for (i, c) in channels.iter().enumerate().take(NUM_CHANNELS) {
+            foh_dsp[i].trim_gain = c.trim_gain;
+            foh_dsp[i].polarity = (c.flags & SCENE_FLAG_CH_POLARITY) != 0;
+            foh_dsp[i].order = c.order;
+        }
+        for (i, mc) in mon_channels.iter().enumerate().take(NUM_CHANNELS) {
+            mon_dsp[i].trim_gain = mc.trim_gain;
+            mon_dsp[i].polarity = (mc.flags & (1u8 << 1)) != 0;
+            mon_dsp[i].order = mc.order;
+        }
+
         let snap = ConsoleSnapshot {
             summary,
             channels,
+            mon_channels,
+            foh_dsp,
+            mon_dsp,
             buses,
             ch_aux_sends,
             global,
@@ -299,6 +462,27 @@ impl EngineIpcClient {
             .ok_or_else(|| IpcError::Protocol("short MultitrackStatusPayload".to_string()))
     }
 
+    pub async fn clone_foh_to_mon(&self, channel: u32, clone_all: bool) -> Result<u64, IpcError> {
+        let p = CloneFohToMonPayload {
+            channel,
+            clone_all: if clone_all { 1 } else { 0 },
+        };
+        let reply = self.rpc(CtrlOpcode::CloneFohToMon, as_bytes(&p)).await?;
+        let gen: u64 = read_struct(&reply)
+            .ok_or_else(|| IpcError::Protocol("short CloneFohToMon reply".to_string()))?;
+        let mut sc = self.snapshot.write().await;
+        sc.summary.scene_generation = gen;
+        if clone_all {
+            for i in 0..NUM_CHANNELS {
+                sc.mon_dsp[i] = sc.foh_dsp[i].clone();
+            }
+        } else if (channel as usize) < NUM_CHANNELS {
+            let idx = channel as usize;
+            sc.mon_dsp[idx] = sc.foh_dsp[idx].clone();
+        }
+        Ok(gen)
+    }
+
     pub async fn commit_scene(&self, apply_matrix_gains: bool) -> Result<u64, IpcError> {
         let cp = CommitScenePayload {
             apply_matrix_gains: if apply_matrix_gains { 1 } else { 0 },
@@ -376,7 +560,17 @@ impl EngineIpcClient {
                         ParamField::Polarity => set_bit(&mut ch.flags, SCENE_FLAG_CH_POLARITY, value >= 0.5),
                         ParamField::VscPlayback => set_bit(&mut ch.flags, SCENE_FLAG_CH_VSC, value >= 0.5),
                         ParamField::StripOrder => ch.order = (value as i32).clamp(0, 5) as u8,
+                        ParamField::MonSplit => set_bit(&mut ch.flags, crate::protocol::SCENE_FLAG_CH_MON_SPLIT, value >= 0.5),
+                        ParamField::MonMuteLinked => set_bit(&mut ch.flags, crate::protocol::SCENE_FLAG_CH_MON_MUTE_LINKED, value >= 0.5),
                         _ => {}
+                    }
+                }
+                if let Some(dsp) = sc.foh_dsp.get_mut(idx) {
+                    dsp.apply_field(field, sub, value);
+                }
+                if field == ParamField::MonSplit && value >= 0.5 {
+                    if let (Some(f), Some(m)) = (sc.foh_dsp.get(idx).cloned(), sc.mon_dsp.get_mut(idx)) {
+                        *m = f;
                     }
                 }
             }
@@ -442,6 +636,7 @@ impl EngineIpcClient {
                     }
                 }
             }
+            ParamDomain::Fx => {},
             ParamDomain::MuteGrp => {
                 if idx < 12 {
                     if value >= 0.5 {
@@ -487,7 +682,33 @@ impl EngineIpcClient {
                     if value >= 0.5 { sc.global.dual_desk_flags |= b; } else { sc.global.dual_desk_flags &= !b; }
                 }
             }
-            ParamDomain::MonChannel | ParamDomain::MonitorB | ParamDomain::TalkbackB => {}
+            ParamDomain::MonChannel => {
+                if let Some(mc) = sc.mon_channels.get_mut(idx) {
+                    match field {
+                        ParamField::FaderGain => mc.fader_gain = value,
+                        ParamField::TrimGain => mc.trim_gain = value,
+                        ParamField::Mute => set_bit(&mut mc.flags, 1u8 << 0, value >= 0.5),
+                        ParamField::Polarity => set_bit(&mut mc.flags, 1u8 << 1, value >= 0.5),
+                        ParamField::SoloPfl => set_bit(&mut mc.flags, 1u8 << 2, value >= 0.5),
+                        ParamField::StripOrder => mc.order = (value as i32).clamp(0, 5) as u8,
+                        ParamField::MonSplit => {
+                            if let Some(ch) = sc.channels.get_mut(idx) {
+                                set_bit(&mut ch.flags, crate::protocol::SCENE_FLAG_CH_MON_SPLIT, value >= 0.5);
+                            }
+                            if value >= 0.5 {
+                                if let (Some(f), Some(m)) = (sc.foh_dsp.get(idx).cloned(), sc.mon_dsp.get_mut(idx)) {
+                                    *m = f;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(dsp) = sc.mon_dsp.get_mut(idx) {
+                    dsp.apply_field(field, sub, value);
+                }
+            }
+            ParamDomain::MonitorB | ParamDomain::TalkbackB => {}
         }
     }
 

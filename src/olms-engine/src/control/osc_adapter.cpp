@@ -824,6 +824,138 @@ void OscAdapter::handle_message(const char* path,
         engine_.commit_scene(false);
         return;
     }
+    // Slave Pre-DSP tap selector & mirrorable FOH/MON strip DSP OSC hooks
+    if (std::strcmp(path, "/olms/ch/slave_tap") == 0 && argc >= 2) {
+        const int ch = arg_as_int(types, argv, 0) - 1;
+        const bool post_fx = (arg_as_int(types, argv, 1) != 0);
+        if (ch >= 0 && ch < static_cast<int>(kNumChannels)) {
+            sc.ch[ch].slave_tap = post_fx ? SlaveTapPoint::PostInstrumentFx : SlaveTapPoint::PreDsp;
+            engine_.commit_scene(false);
+        }
+        return;
+    }
+    const bool is_foh_dsp = (std::strncmp(path, "/olms/ch/", 9) == 0);
+    const bool is_mon_dsp = (std::strncmp(path, "/olms/mon_ch/", 13) == 0);
+    if ((is_foh_dsp || is_mon_dsp) && argc >= 2) {
+        const char* sub = is_foh_dsp ? (path + 9) : (path + 13);
+        const int ch = arg_as_int(types, argv, 0) - 1;
+        if (ch >= 0 && ch < static_cast<int>(kNumChannels)) {
+            float& trim = is_foh_dsp ? sc.ch[ch].trim_gain : sc.ch[ch].mon.trim_gain;
+            bool& pol = is_foh_dsp ? sc.ch[ch].polarity_invert : sc.ch[ch].mon.polarity_invert;
+            StripOrder& ord = is_foh_dsp ? sc.ch[ch].order : sc.ch[ch].mon.order;
+            HpfLpfConfig& hp = is_foh_dsp ? sc.ch[ch].hpf_lpf : sc.ch[ch].mon.hpf_lpf;
+            StripDspConfig& dsp = is_foh_dsp ? sc.ch[ch].dsp : sc.ch[ch].mon.dsp;
+            bool handled = true;
+            if (std::strcmp(sub, "trim") == 0) {
+                trim = std::clamp(arg_as_float(types, argv, 1), 0.0f, 10.0f);
+            } else if (std::strcmp(sub, "polarity") == 0) {
+                pol = (arg_as_int(types, argv, 1) != 0);
+            } else if (std::strcmp(sub, "order") == 0) {
+                ord = static_cast<StripOrder>(std::clamp(arg_as_int(types, argv, 1), 0, 5));
+            } else if (std::strcmp(sub, "hpf") == 0 && argc >= 4) {
+                hp.hpf_enabled = (arg_as_int(types, argv, 1) != 0);
+                hp.hpf_freq = std::clamp(arg_as_float(types, argv, 2), 20.0f, 2000.0f);
+                hp.hpf_slope = (arg_as_int(types, argv, 3) >= 2) ? 2 : 1;
+            } else if (std::strcmp(sub, "lpf") == 0 && argc >= 4) {
+                hp.lpf_enabled = (arg_as_int(types, argv, 1) != 0);
+                hp.lpf_freq = std::clamp(arg_as_float(types, argv, 2), 1000.0f, 22000.0f);
+                hp.lpf_slope = (arg_as_int(types, argv, 3) >= 2) ? 2 : 1;
+            } else if (std::strcmp(sub, "gate") == 0 && argc >= 7) {
+                dsp.gate.open_db = std::clamp(arg_as_float(types, argv, 1), -90.0f, 0.0f);
+                dsp.gate.close_db = std::clamp(arg_as_float(types, argv, 2), -96.0f, 0.0f);
+                dsp.gate.reduction_db = std::clamp(arg_as_float(types, argv, 3), -90.0f, 0.0f);
+                dsp.gate.attack_ms = std::clamp(arg_as_float(types, argv, 4), 0.05f, 200.0f);
+                dsp.gate.hold_ms = std::clamp(arg_as_float(types, argv, 5), 0.0f, 2000.0f);
+                dsp.gate.release_ms = std::clamp(arg_as_float(types, argv, 6), 1.0f, 5000.0f);
+            } else if (std::strcmp(sub, "comp") == 0 && argc >= 7) {
+                dsp.comp.thresh_db = std::clamp(arg_as_float(types, argv, 1), -60.0f, 0.0f);
+                dsp.comp.knee_db = std::clamp(arg_as_float(types, argv, 2), 0.0f, 24.0f);
+                dsp.comp.ratio = std::clamp(arg_as_float(types, argv, 3), 1.0f, 20.0f);
+                dsp.comp.attack_ms = std::clamp(arg_as_float(types, argv, 4), 0.05f, 200.0f);
+                dsp.comp.release_ms = std::clamp(arg_as_float(types, argv, 5), 1.0f, 5000.0f);
+                dsp.comp.hold_ms = std::clamp(arg_as_float(types, argv, 6), 0.0f, 2000.0f);
+            } else if (std::strcmp(sub, "eq") == 0 && argc >= 7) {
+                const int band = arg_as_int(types, argv, 1);
+                if (band >= 0 && band < 8) {
+                    dsp.eq[band].enabled = (arg_as_int(types, argv, 2) != 0);
+                    dsp.eq[band].mode = static_cast<uint8_t>(std::clamp(arg_as_int(types, argv, 3), 0, 7));
+                    dsp.eq[band].freq = std::clamp(arg_as_float(types, argv, 4), 20.0f, 22000.0f);
+                    dsp.eq[band].gain_db = std::clamp(arg_as_float(types, argv, 5), -24.0f, 24.0f);
+                    dsp.eq[band].q = std::clamp(arg_as_float(types, argv, 6), 0.1f, 20.0f);
+                } else {
+                    handled = false;
+                }
+            } else {
+                handled = false;
+            }
+            if (handled) {
+                engine_.commit_scene(false);
+                return;
+            }
+        }
+    }
+    // Block 3 Sidechain OSC paths: /strip/{gate,comp}/sc/{mode,freq,q,listen,duck,range,source,tap}
+    if (std::strncmp(path, "/strip/gate/sc/", 15) == 0 && argc >= 2) {
+        const char* param = path + 15;
+        const int ch = arg_as_int(types, argv, 0) - 1;
+        if (ch >= 0 && ch < static_cast<int>(kNumChannels)) {
+            auto& gsc = sc.ch[ch].gate_sc;
+            bool ok = true;
+            if (std::strcmp(param, "mode") == 0) gsc.filter_mode = static_cast<ScFilterMode>(std::clamp(arg_as_int(types, argv, 1), 0, 3));
+            else if (std::strcmp(param, "freq") == 0) gsc.freq_hz = std::clamp(arg_as_float(types, argv, 1), 20.0f, 20000.0f);
+            else if (std::strcmp(param, "q") == 0) gsc.q = std::clamp(arg_as_float(types, argv, 1), 0.3f, 10.0f);
+            else if (std::strcmp(param, "listen") == 0) gsc.listen = (arg_as_int(types, argv, 1) != 0);
+            else if (std::strcmp(param, "duck") == 0) gsc.duck = (arg_as_int(types, argv, 1) != 0);
+            else if (std::strcmp(param, "source") == 0) {
+                const int s = arg_as_int(types, argv, 1);
+                if (s >= 0 && s <= 255 && is_valid_sc_source(static_cast<uint8_t>(s))) gsc.source = static_cast<uint8_t>(s);
+                else ok = false;
+            } else if (std::strcmp(param, "tap") == 0) gsc.tap = (arg_as_int(types, argv, 1) != 0) ? ScTapMode::PostDsp : ScTapMode::PreDsp;
+            else ok = false;
+            if (ok) engine_.commit_scene(false);
+        }
+        return;
+    }
+    if (std::strncmp(path, "/strip/comp/sc/", 15) == 0 && argc >= 2) {
+        const char* param = path + 15;
+        const int ch = arg_as_int(types, argv, 0) - 1;
+        if (ch >= 0 && ch < static_cast<int>(kNumChannels)) {
+            auto& csc = sc.ch[ch].comp_sc;
+            bool ok = true;
+            if (std::strcmp(param, "mode") == 0) csc.filter_mode = static_cast<ScFilterMode>(std::clamp(arg_as_int(types, argv, 1), 0, 3));
+            else if (std::strcmp(param, "freq") == 0) csc.freq_hz = std::clamp(arg_as_float(types, argv, 1), 20.0f, 20000.0f);
+            else if (std::strcmp(param, "q") == 0) csc.q = std::clamp(arg_as_float(types, argv, 1), 0.3f, 10.0f);
+            else if (std::strcmp(param, "listen") == 0) csc.listen = (arg_as_int(types, argv, 1) != 0);
+            else if (std::strcmp(param, "range") == 0) csc.range_db = std::clamp(arg_as_float(types, argv, 1), -60.0f, 0.0f);
+            else if (std::strcmp(param, "source") == 0) {
+                const int s = arg_as_int(types, argv, 1);
+                if (s >= 0 && s <= 255 && is_valid_sc_source(static_cast<uint8_t>(s))) csc.source = static_cast<uint8_t>(s);
+                else ok = false;
+            } else if (std::strcmp(param, "tap") == 0) csc.tap = (arg_as_int(types, argv, 1) != 0) ? ScTapMode::PostDsp : ScTapMode::PreDsp;
+            else ok = false;
+            if (ok) engine_.commit_scene(false);
+        }
+        return;
+    }
+    if (std::strcmp(path, "/olms/tempo/bpm") == 0 && argc >= 1) {
+        sc.global_bpm = std::clamp(arg_as_float(types, argv, 0), 30.0f, 300.0f);
+        engine_.commit_scene(false);
+        return;
+    }
+    if (std::strncmp(path, "/olms/fx/", 9) == 0 && argc >= 2) {
+        const char* param = path + 9;
+        const int slot = arg_as_int(types, argv, 0) - 1;
+        if (slot >= 0 && slot < static_cast<int>(kNumFx)) {
+            bool ok = true;
+            if (std::strcmp(param, "tempo_sync") == 0) sc.fx_tempo[slot].tempo_sync = (arg_as_int(types, argv, 1) != 0);
+            else if (std::strcmp(param, "subdiv") == 0) sc.fx_tempo[slot].subdiv = static_cast<FxSubdivision>(std::clamp(arg_as_int(types, argv, 1), 0, 4));
+            else if (std::strcmp(param, "delay_ms") == 0) sc.fx_tempo[slot].delay_ms = std::clamp(arg_as_float(types, argv, 1), 10.0f, 2500.0f);
+            else if (std::strcmp(param, "feedback") == 0) sc.fx_tempo[slot].feedback = std::clamp(arg_as_float(types, argv, 1), 0.0f, 0.95f);
+            else ok = false;
+            if (ok) engine_.commit_scene(false);
+        }
+        return;
+    }
     if (std::strcmp(path, "/olms/aux/assign_mon") == 0 && argc >= 2) {
         const int aux = arg_as_int(types, argv, 0) - 1;
         const bool is_mon = (arg_as_int(types, argv, 1) != 0);

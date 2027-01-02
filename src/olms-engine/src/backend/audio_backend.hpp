@@ -47,6 +47,10 @@ struct ProcessBuffers {
     uint32_t net_ins_pri_conn_mask{0};
     uint32_t net_ins_stb_conn_mask{0};
     uint32_t net_insert_count{0};
+
+    // Optional Slave stagebox Pre-DSP / PostInstrumentFx upstream taps (0..48)
+    float* slave_tap_out[48]{};
+    uint32_t slave_tap_count{0};
 };
 
 struct SpikeSample {

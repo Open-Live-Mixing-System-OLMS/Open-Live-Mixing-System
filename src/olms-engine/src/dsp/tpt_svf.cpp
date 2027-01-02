@@ -400,6 +400,13 @@ TptSvfSection::Coeffs TptSvfSection::compute_coeffs(double sample_rate,
             c.m1 = -2.0 * c.k;
             c.m2 = 0.0;
             break;
+        case SvfMode::BandPass:
+            c.g = g0;
+            c.k = 1.0 / q_c;
+            c.m0 = 0.0;
+            c.m1 = c.k; // constant 0 dB peak gain at center frequency
+            c.m2 = 0.0;
+            break;
         case SvfMode::Bell: {
             const double A = std::pow(10.0, g_db / 40.0);
             c.g = g0;
