@@ -48,6 +48,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -81,6 +83,36 @@ def _pin_core0() -> None:
 def _osc_pad(b: bytes) -> bytes:
     pad = (4 - (len(b) % 4)) % 4
     return b + (b"\x00" * pad)
+
+
+def send_nmos_is05_takeover(url: str, sender_id: str = "", sdp_text: str = "", timeout_s: float = 1.0) -> Tuple[bool, str]:
+    """Send an IS-05 v1.1 activate_immediate PATCH for Hot-Standby AoIP takeover.
+
+    IMPORTANT: NOT LAB-CERTIFIED yet (unit/simulation verified only).
+    Restricted strictly to USB-less Hot-Standby dsp-node/plugin-rack nodes.
+    """
+    payload: Dict[str, object] = {
+        "master_enable": True,
+        "activation": {"mode": "activate_immediate"},
+    }
+    if sender_id:
+        payload["sender_id"] = sender_id
+    if sdp_text:
+        payload["transport_file"] = {"type": "application/sdp", "data": sdp_text}
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="PATCH",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return (200 <= resp.status < 300), f"http_{resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"http_{exc.code}"
+    except Exception as exc:
+        return False, f"error:{exc}"
 
 
 def send_osc(addr: str, types: str, *args, host: str, port: int) -> None:
@@ -435,7 +467,8 @@ class StandbyMirror:
     def __init__(self, node_id: str, role: str, mode: str, audio_failover: bool,
                  target_id: str, target_ip_override: str, audio_nic: str, port: int,
                  rack_dir: Path, scenes_dir: Path, status_file: Path,
-                 local_osc_port: int, failover_osc: Optional[Tuple[str, int]]):
+                 local_osc_port: int, failover_osc: Optional[Tuple[str, int]],
+                 nmos_takeover_url: str = "", nmos_sender_id: str = "", nmos_sdp_file: str = ""):
         self.node_id = node_id
         self.role = role
         self.mode = mode
@@ -452,6 +485,10 @@ class StandbyMirror:
         self.status_file = status_file
         self.local_osc_port = local_osc_port
         self.failover_osc = failover_osc if audio_failover else None
+        self.nmos_takeover_url = nmos_takeover_url if audio_failover else ""
+        self.nmos_sender_id = nmos_sender_id if audio_failover else ""
+        self.nmos_sdp_file = nmos_sdp_file if audio_failover else ""
+        self.nmos_takeover_status = "disabled"
 
         self.target_ip = target_ip_override
         self.state = "waiting"
@@ -484,6 +521,9 @@ class StandbyMirror:
             "heartbeat_age_ms": round(hb_age_ms, 2) if self.audio_failover else 0.0,
             "primary_alive": self.primary_alive,
             "takeover_triggered": self.takeover_triggered if self.audio_failover else False,
+            "nmos_takeover_configured": bool(self.nmos_takeover_url),
+            "nmos_takeover_status": self.nmos_takeover_status if self.audio_failover else "disabled",
+            "nmos_lab_certified": False,
         })
 
     def _tcp_reader_loop(self) -> None:
@@ -639,6 +679,23 @@ class StandbyMirror:
                             if self.failover_osc is not None:
                                 fh, fp = self.failover_osc
                                 send_osc("/olms/rack/failover", "si", self.node_id, 1, host=fh, port=fp)
+                            if self.nmos_takeover_url:
+                                def _do_nmos_takeover(url: str, sid: str, sdp_path: str) -> None:
+                                    sdp_txt = ""
+                                    if sdp_path:
+                                        try:
+                                            sdp_txt = Path(sdp_path).read_text(encoding="utf-8")
+                                        except OSError:
+                                            sdp_txt = ""
+                                    ok, detail = send_nmos_is05_takeover(url, sid, sdp_txt, timeout_s=1.0)
+                                    with self.lock:
+                                        self.nmos_takeover_status = f"ok:{detail}" if ok else f"failed:{detail}"
+                                    print(f"[aoip-mirror] NMOS IS-05 takeover -> {self.nmos_takeover_status} (NOT LAB-CERTIFIED)", flush=True)
+                                threading.Thread(
+                                    target=_do_nmos_takeover,
+                                    args=(self.nmos_takeover_url, self.nmos_sender_id, self.nmos_sdp_file),
+                                    daemon=True,
+                                ).start()
 
                 if transitioned or (now - last_status >= STATUS_INTERVAL_S):
                     last_status = now
@@ -724,6 +781,9 @@ def main() -> int:
         status_file=status_file,
         local_osc_port=local_osc_port,
         failover_osc=failover_osc,
+        nmos_takeover_url=cfg.get("OLMS_NET_NMOS_TAKEOVER_URL", ""),
+        nmos_sender_id=cfg.get("OLMS_NET_NMOS_SENDER_ID", ""),
+        nmos_sdp_file=cfg.get("OLMS_NET_NMOS_SDP_FILE", ""),
     ).run()
 
 

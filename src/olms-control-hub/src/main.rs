@@ -19,6 +19,7 @@
 mod auth;
 mod diagnostics;
 mod ipc_client;
+mod nmos;
 mod nodes;
 mod osc_bridge;
 mod protocol;
@@ -42,6 +43,7 @@ use tokio::sync::{broadcast, watch, RwLock};
 use crate::auth::AuthManager;
 use crate::diagnostics::DiagnosticsState;
 use crate::ipc_client::EngineIpcClient;
+use crate::nmos::{NmosConfig, NmosState, CERTIFICATION_WARNING};
 use crate::nodes::NodesRegistry;
 use crate::scenes::SceneStore;
 use crate::server::{build_router, AppState, HubEvent, MeterFrameSnapshot};
@@ -64,6 +66,14 @@ struct Config {
     core_id: Option<usize>,
     local_mode: bool,
     allow_lan_tempo_osc: bool,
+    nmos_enabled: bool,
+    nmos_allow_lan: bool,
+    nmos_role: String,
+    nmos_sr: u32,
+    nmos_senders: u16,
+    nmos_receivers: u16,
+    nmos_status_file: PathBuf,
+    nmos_aes67_api: Option<String>,
 }
 
 fn parse_args() -> Config {
@@ -81,6 +91,14 @@ fn parse_args() -> Config {
         core_id: Some(0),
         local_mode: false,
         allow_lan_tempo_osc: false,
+        nmos_enabled: false,
+        nmos_allow_lan: false,
+        nmos_role: "master".to_string(),
+        nmos_sr: 48000,
+        nmos_senders: 4,
+        nmos_receivers: 4,
+        nmos_status_file: PathBuf::from("/run/olms/nmos.json"),
+        nmos_aes67_api: None,
     };
 
     let args: Vec<String> = std::env::args().collect();
@@ -102,6 +120,14 @@ fn parse_args() -> Config {
             ("--core", Some(v)) => { cfg.core_id = v.parse().ok(); i += 1; }
             ("--local-mode", _) => { cfg.local_mode = true; }
             ("--allow-lan-tempo-osc", _) => { cfg.allow_lan_tempo_osc = true; }
+            ("--nmos-enabled", _) => { cfg.nmos_enabled = true; }
+            ("--nmos-allow-lan", _) => { cfg.nmos_allow_lan = true; }
+            ("--nmos-role", Some(v)) => { cfg.nmos_role = v.to_string(); i += 1; }
+            ("--nmos-sr", Some(v)) => { if let Ok(r) = v.parse() { cfg.nmos_sr = r; } i += 1; }
+            ("--nmos-senders", Some(v)) => { if let Ok(n) = v.parse() { cfg.nmos_senders = n; } i += 1; }
+            ("--nmos-receivers", Some(v)) => { if let Ok(n) = v.parse() { cfg.nmos_receivers = n; } i += 1; }
+            ("--nmos-status-file", Some(v)) => { cfg.nmos_status_file = PathBuf::from(v); i += 1; }
+            ("--nmos-aes67-api", Some(v)) => { if !v.is_empty() { cfg.nmos_aes67_api = Some(v.to_string()); } i += 1; }
             ("--help", _) | ("-h", _) => {
                 eprintln!("Usage: olms-control-hub [--bind IP] [--port 8090] [--osc-port 8091|0] [--control-sock PATH] [--meter-shm /olms-meters] [--auth-file PATH] [--nodes-file PATH] [--scenes-dir PATH] [--status-file PATH] [--meter-hz 60] [--core 0] [--local-mode]");
                 std::process::exit(0);
@@ -360,6 +386,35 @@ async fn main() {
         ));
     }
 
+    let host_ip = if cfg.bind == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else {
+        cfg.bind.clone()
+    };
+    let hostname = std::env::var("OLMS_NODE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "olms-node".to_string());
+    let nmos = NmosState::new(NmosConfig {
+        enabled: cfg.nmos_enabled,
+        allow_lan_writes: cfg.nmos_allow_lan,
+        allow_show_takeover: matches!(cfg.nmos_role.as_str(), "dsp-node" | "plugin-rack"),
+        node_id: hostname,
+        role: cfg.nmos_role.clone(),
+        host_ip,
+        http_port: cfg.port,
+        sample_rate: cfg.nmos_sr,
+        channels_per_stream: 8,
+        sender_count: cfg.nmos_senders,
+        receiver_count: cfg.nmos_receivers,
+        status_file: cfg.nmos_status_file.clone(),
+        aes67_api_url: cfg.nmos_aes67_api.clone(),
+    });
+    if nmos.is_enabled() {
+        eprintln!("[olms-control-hub] NMOS IS-04 v1.3 / IS-05 v1.1 ENABLED (role={}): {CERTIFICATION_WARNING}", cfg.nmos_role);
+    }
+
     let diagnostics = DiagnosticsState::from_env();
     let app_state = AppState {
         ipc,
@@ -369,6 +424,7 @@ async fn main() {
         slave_mirror,
         diagnostics,
         tempo,
+        nmos,
         local_mode: cfg.local_mode,
         default_meter_hz: cfg.meter_hz,
         meter_rx,

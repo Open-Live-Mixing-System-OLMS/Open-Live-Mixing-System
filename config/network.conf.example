@@ -109,3 +109,10 @@ OLMS_NET_USB_SECONDARY_CARDS=""
 OLMS_NET_REDUNDANCY_MODE="off"
 OLMS_NET_MIRROR_TARGET=""
 OLMS_NET_MIRROR_PORT="8096"
+
+# Optional Hot-Standby NMOS IS-05 takeover PATCH target (USB-less dsp-node/plugin-rack ONLY).
+# IMPORTANT: NOT LAB-CERTIFIED yet (simulation/unit verified only).
+# Example: http://127.0.0.1:8090/x-nmos/connection/v1.1/single/receivers/<uuid>/staged
+OLMS_NET_NMOS_TAKEOVER_URL=""
+OLMS_NET_NMOS_SENDER_ID=""
+OLMS_NET_NMOS_SDP_FILE=""

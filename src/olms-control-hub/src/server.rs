@@ -38,6 +38,7 @@ use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use crate::auth::{ActiveDesk, AuthError, AuthManager, Role, Session};
 use crate::diagnostics::{ClientErrorInput, DiagnosticsState};
 use crate::ipc_client::{ConsoleSnapshot, EngineIpcClient};
+use crate::nmos::{NmosError, NmosState, PatchStagedRequest, CONTROL_SR_V1_1, IS04_VERSION, IS05_VERSION, TRANSPORT_RTP_MCAST};
 use crate::nodes::NodesRegistry;
 use crate::slave_mirror::SlaveMirror;
 use crate::osc_bridge;
@@ -168,6 +169,7 @@ pub struct AppState {
     pub slave_mirror: SlaveMirror,
     pub diagnostics: DiagnosticsState,
     pub tempo: TempoManager,
+    pub nmos: NmosState,
     pub local_mode: bool,
     pub default_meter_hz: u32,
     pub meter_rx: watch::Receiver<Option<MeterFrameSnapshot>>,
@@ -213,6 +215,53 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tempo/bpm", post(http_tempo_bpm))
         .route("/api/v1/tempo/source", post(http_tempo_source))
         .route("/api/v1/fx/{slot}/tempo-sync", post(http_fx_tempo_sync))
+        .route("/api/v1/nmos/status", get(http_nmos_status))
+        .route("/x-nmos", get(http_nmos_root).options(http_nmos_options))
+        .route("/x-nmos/", get(http_nmos_root).options(http_nmos_options))
+        .route("/x-nmos/node", get(http_nmos_node_versions).options(http_nmos_options))
+        .route("/x-nmos/node/", get(http_nmos_node_versions).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3", get(http_nmos_node_root).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/", get(http_nmos_node_root).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/self", get(http_nmos_self).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/self/", get(http_nmos_self).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/devices", get(http_nmos_devices).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/devices/", get(http_nmos_devices).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/devices/{id}", get(http_nmos_device_by_id).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/sources", get(http_nmos_sources).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/sources/", get(http_nmos_sources).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/sources/{id}", get(http_nmos_source_by_id).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/flows", get(http_nmos_flows).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/flows/", get(http_nmos_flows).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/flows/{id}", get(http_nmos_flow_by_id).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/senders", get(http_nmos_senders).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/senders/", get(http_nmos_senders).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/senders/{id}", get(http_nmos_sender_by_id).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/receivers", get(http_nmos_receivers).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/receivers/", get(http_nmos_receivers).options(http_nmos_options))
+        .route("/x-nmos/node/v1.3/receivers/{id}", get(http_nmos_receiver_by_id).options(http_nmos_options))
+        .route("/x-nmos/connection", get(http_nmos_conn_versions).options(http_nmos_options))
+        .route("/x-nmos/connection/", get(http_nmos_conn_versions).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1", get(http_nmos_conn_root).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/", get(http_nmos_conn_root).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single", get(http_nmos_conn_single).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/", get(http_nmos_conn_single).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders", get(http_nmos_is05_senders).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/", get(http_nmos_is05_senders).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}", get(http_nmos_is05_sender_root).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}/", get(http_nmos_is05_sender_root).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}/transporttype", get(http_nmos_is05_sender_tt).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}/constraints", get(http_nmos_is05_sender_constraints).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}/staged", get(http_nmos_is05_sender_staged_get).patch(http_nmos_is05_sender_staged_patch).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}/active", get(http_nmos_is05_sender_active).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/senders/{id}/transportfile", get(http_nmos_is05_sender_sdp).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers", get(http_nmos_is05_receivers).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/", get(http_nmos_is05_receivers).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/{id}", get(http_nmos_is05_receiver_root).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/{id}/", get(http_nmos_is05_receiver_root).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/{id}/transporttype", get(http_nmos_is05_receiver_tt).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/{id}/constraints", get(http_nmos_is05_receiver_constraints).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/{id}/staged", get(http_nmos_is05_receiver_staged_get).patch(http_nmos_is05_receiver_staged_patch).options(http_nmos_options))
+        .route("/x-nmos/connection/v1.1/single/receivers/{id}/active", get(http_nmos_is05_receiver_active).options(http_nmos_options))
         .route("/ws", get(ws_upgrade))
         .with_state(state)
 }
@@ -1844,6 +1893,309 @@ async fn handle_ws_client(socket: WebSocket, addr: SocketAddr, state: AppState) 
     state.ws_clients.fetch_sub(1, Ordering::Relaxed);
 }
 
+
+fn nmos_cors_json(status: StatusCode, body: serde_json::Value) -> axum::response::Response {
+    (
+        status,
+        [
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PATCH, OPTIONS"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization"),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn nmos_disabled_resp() -> axum::response::Response {
+    nmos_cors_json(
+        StatusCode::NOT_FOUND,
+        json!({
+            "code": 404,
+            "error": "NMOS disabled",
+            "debug": "Set OLMS_CONTROL_HUB_NMOS_ENABLED=1 in /etc/olms/control-hub.conf (NOT LAB-CERTIFIED)"
+        }),
+    )
+}
+
+fn nmos_err_resp(err: NmosError) -> axum::response::Response {
+    let st = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    nmos_cors_json(st, err.to_json())
+}
+
+async fn http_nmos_options() -> axum::response::Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PATCH, OPTIONS"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization"),
+        ],
+    )
+        .into_response()
+}
+
+async fn http_nmos_status(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if auth_http(&state, &headers, addr.ip()).is_err() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    (StatusCode::OK, Json(state.nmos.status_json().await)).into_response()
+}
+
+async fn http_nmos_root(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, json!(["node/", "connection/"]))
+}
+
+async fn http_nmos_node_versions(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, json!([format!("{IS04_VERSION}/")]))
+}
+
+async fn http_nmos_node_root(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(
+        StatusCode::OK,
+        json!(["self/", "devices/", "sources/", "flows/", "senders/", "receivers/"]),
+    )
+}
+
+async fn http_nmos_self(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.node_self_json().await)
+}
+
+async fn http_nmos_devices(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.devices_json().await)
+}
+
+async fn http_nmos_device_by_id(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.device_by_id(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Device not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_sources(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.sources_json().await)
+}
+
+async fn http_nmos_source_by_id(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.source_by_id(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Source not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_flows(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.flows_json().await)
+}
+
+async fn http_nmos_flow_by_id(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.flow_by_id(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Flow not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_senders(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.senders_json().await)
+}
+
+async fn http_nmos_sender_by_id(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.sender_by_id(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_receivers(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.receivers_json().await)
+}
+
+async fn http_nmos_receiver_by_id(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.receiver_by_id(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Receiver not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_conn_versions(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, json!([format!("{IS05_VERSION}/")]))
+}
+
+async fn http_nmos_conn_root(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, json!(["single/"]))
+}
+
+async fn http_nmos_conn_single(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, json!(["senders/", "receivers/"]))
+}
+
+async fn http_nmos_is05_senders(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.is05_sender_ids().await)
+}
+
+async fn http_nmos_is05_receivers(State(state): State<AppState>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    nmos_cors_json(StatusCode::OK, state.nmos.is05_receiver_ids().await)
+}
+
+async fn http_nmos_is05_sender_root(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    if !state.nmos.sender_exists(&id).await {
+        return nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id}));
+    }
+    nmos_cors_json(StatusCode::OK, json!(["constraints/", "staged/", "active/", "transportfile/", "transporttype/"]))
+}
+
+async fn http_nmos_is05_receiver_root(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    if !state.nmos.receiver_exists(&id).await {
+        return nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Receiver not found", "debug": id}));
+    }
+    nmos_cors_json(StatusCode::OK, json!(["constraints/", "staged/", "active/", "transporttype/"]))
+}
+
+async fn http_nmos_is05_sender_tt(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    if !state.nmos.sender_exists(&id).await {
+        return nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id}));
+    }
+    nmos_cors_json(StatusCode::OK, json!(TRANSPORT_RTP_MCAST))
+}
+
+async fn http_nmos_is05_receiver_tt(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    if !state.nmos.receiver_exists(&id).await {
+        return nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Receiver not found", "debug": id}));
+    }
+    nmos_cors_json(StatusCode::OK, json!(TRANSPORT_RTP_MCAST))
+}
+
+async fn http_nmos_is05_sender_constraints(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    if !state.nmos.sender_exists(&id).await {
+        return nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id}));
+    }
+    nmos_cors_json(StatusCode::OK, json!([{ "destination_port": { "minimum": 1024, "maximum": 65535 } }]))
+}
+
+async fn http_nmos_is05_receiver_constraints(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    if !state.nmos.receiver_exists(&id).await {
+        return nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Receiver not found", "debug": id}));
+    }
+    nmos_cors_json(StatusCode::OK, json!([{ "destination_port": { "minimum": 1024, "maximum": 65535 } }]))
+}
+
+async fn http_nmos_is05_sender_staged_get(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.sender_staged_json(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_is05_receiver_staged_get(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.receiver_staged_json(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Receiver not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_is05_sender_active(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.sender_active_json(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_is05_receiver_active(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.receiver_active_json(&id).await {
+        Some(v) => nmos_cors_json(StatusCode::OK, v),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Receiver not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_is05_sender_sdp(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    match state.nmos.sender_transportfile(&id).await {
+        Some(sdp) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/sdp"),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            ],
+            sdp,
+        )
+            .into_response(),
+        None => nmos_cors_json(StatusCode::NOT_FOUND, json!({"code": 404, "error": "Sender not found", "debug": id})),
+    }
+}
+
+async fn http_nmos_is05_sender_staged_patch(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PatchStagedRequest>,
+) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    let is_loopback = AuthManager::is_loopback(addr.ip());
+    let is_master_auth = auth_http(&state, &headers, addr.ip())
+        .map(|s| s.role == Role::Master)
+        .unwrap_or(false);
+    let cfg_ok = is_config_mode_allowed(&state).await;
+    match state.nmos.patch_sender_staged(&id, req, is_loopback, is_master_auth, cfg_ok).await {
+        Ok(v) => nmos_cors_json(StatusCode::OK, v),
+        Err(e) => nmos_err_resp(e),
+    }
+}
+
+async fn http_nmos_is05_receiver_staged_patch(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PatchStagedRequest>,
+) -> axum::response::Response {
+    if !state.nmos.is_enabled() { return nmos_disabled_resp(); }
+    let is_loopback = AuthManager::is_loopback(addr.ip());
+    let is_master_auth = auth_http(&state, &headers, addr.ip())
+        .map(|s| s.role == Role::Master)
+        .unwrap_or(false);
+    let cfg_ok = is_config_mode_allowed(&state).await;
+    match state.nmos.patch_receiver_staged(&id, req, is_loopback, is_master_auth, cfg_ok).await {
+        Ok(v) => nmos_cors_json(StatusCode::OK, v),
+        Err(e) => nmos_err_resp(e),
+    }
+}
+
+#[allow(dead_code)]
+const _NMOS_CTRL_MARKER: &str = CONTROL_SR_V1_1;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1929,6 +2281,7 @@ mod tests {
             nodes: NodesRegistry::from_json_str("{}").unwrap(),
             slave_mirror: SlaveMirror::bind_default().await,
             tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
             diagnostics: DiagnosticsState::from_env(),
             local_mode: false,
             default_meter_hz: 60,
@@ -2027,6 +2380,7 @@ mod tests {
             slave_mirror: SlaveMirror::bind_default().await,
             diagnostics: diag,
             tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2140,6 +2494,7 @@ Connection: close
                 crash_recorder_bin: base.join("no-recorder.sh"),
             },
             tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,
@@ -2237,6 +2592,7 @@ Connection: close
                 crash_recorder_bin: base.join("no-recorder.sh"),
             },
             tempo: TempoManager::new(false),
+            nmos: NmosState::disabled(),
             local_mode: false,
             default_meter_hz: 30,
             meter_rx: mrx,

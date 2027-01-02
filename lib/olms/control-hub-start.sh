@@ -34,6 +34,12 @@ OLMS_CONTROL_HUB_SCENES_DIR="/var/lib/olms/scenes"
 OLMS_CONTROL_HUB_STATUS_FILE="/run/olms/control-hub.json"
 OLMS_CONTROL_HUB_NODES_FILE="/run/olms/nodes.json"
 OLMS_CONTROL_HUB_ALLOW_LAN_TEMPO_OSC=0
+OLMS_CONTROL_HUB_NMOS_ENABLED=0
+OLMS_CONTROL_HUB_NMOS_ALLOW_LAN=0
+OLMS_CONTROL_HUB_NMOS_SENDERS=4
+OLMS_CONTROL_HUB_NMOS_RECEIVERS=4
+OLMS_CONTROL_HUB_NMOS_STATUS_FILE="/run/olms/nmos.json"
+OLMS_CONTROL_HUB_NMOS_AES67_API=""
 OLMS_AUTH_FILE="${OLMS_AUTH_FILE:-/etc/olms/auth.json}"
 
 if [[ -f "${OLMS_CONTROL_HUB_CONF}" ]]; then
@@ -62,6 +68,20 @@ else
 fi
 if [[ "${OLMS_CONTROL_HUB_ALLOW_LAN_TEMPO_OSC}" == "1" ]]; then
     EXTRA_ARGS+=(--allow-lan-tempo-osc)
+fi
+if [[ "${OLMS_CONTROL_HUB_NMOS_ENABLED}" == "1" ]]; then
+    NMOS_ROLE="master"
+    if [[ -r "${OLMS_NETWORK_CONF:-/etc/olms/network.conf}" ]]; then
+        # shellcheck disable=SC1090
+        NMOS_ROLE="$(source "${OLMS_NETWORK_CONF:-/etc/olms/network.conf}" && printf '%s' "${OLMS_NET_NODE_ROLE:-master}")"
+    fi
+    EXTRA_ARGS+=(--nmos-enabled --nmos-role "${NMOS_ROLE}" --nmos-senders "${OLMS_CONTROL_HUB_NMOS_SENDERS}" --nmos-receivers "${OLMS_CONTROL_HUB_NMOS_RECEIVERS}" --nmos-status-file "${OLMS_CONTROL_HUB_NMOS_STATUS_FILE}")
+    if [[ "${OLMS_CONTROL_HUB_NMOS_ALLOW_LAN}" == "1" ]]; then
+        EXTRA_ARGS+=(--nmos-allow-lan)
+    fi
+    if [[ -n "${OLMS_CONTROL_HUB_NMOS_AES67_API}" ]]; then
+        EXTRA_ARGS+=(--nmos-aes67-api "${OLMS_CONTROL_HUB_NMOS_AES67_API}")
+    fi
 fi
 
 log_info "Starting olms-control-hub (mode=${CUR_MODE}, bind=${BIND_HOST}:${OLMS_CONTROL_HUB_PORT}, osc=${OLMS_CONTROL_HUB_OSC_PORT}, meter_hz=${OLMS_CONTROL_HUB_METER_HZ})"

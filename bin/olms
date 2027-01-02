@@ -99,6 +99,7 @@ Networking (AoIP / DSP Farm):
   slave                   Start local-audio stagebox Slave (zita-njbridge + Mix-Minus)
   aoip <action>           Control Core 0 AoIP auto-patcher (start|stop|status)
   nodes [--json]          Show 1 Hz AoIP DSP Farm & stagebox node telemetry
+  nmos [status|--json]    Show Core 0 NMOS IS-04/IS-05 status (NOT LAB-CERTIFIED)
 
 Diagnostics:
   latency-test [args]     Run jack_delay RTL analyzer (/run/olms/latency-test.json)
@@ -582,6 +583,37 @@ for n in d.get("nodes", []):
 EOF_ND
 }
 
+cmd_nmos() {
+    local nmos_file="${OLMS_NMOS_STATUS_FILE:-/run/olms/nmos.json}"
+    if [[ ! -f "${nmos_file}" ]]; then
+        if [[ "${1:-}" == "--json" ]]; then
+            echo '{"enabled":false,"lab_certified":false,"certification_warning":"NOT LAB-CERTIFIED"}'
+        else
+            echo "NMOS IS-04 v1.3 / IS-05 v1.1: disabled (no ${nmos_file})."
+            echo "WARN: NOT LAB-CERTIFIED (unit/simulation verified only; real AES67/NMOS HW validation required before X-OLMS certification)."
+            echo "Enable opt-in via OLMS_CONTROL_HUB_NMOS_ENABLED=1 in /etc/olms/control-hub.conf."
+        fi
+        return 0
+    fi
+    if [[ "${1:-}" == "--json" ]]; then
+        cat "${nmos_file}"
+        return 0
+    fi
+    python3 - "${nmos_file}" <<'EOF_NMOS'
+import json, sys
+from pathlib import Path
+d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(f"OLMS NMOS IS-04 {d.get('is04_version','?')} / IS-05 {d.get('is05_version','?')} (enabled={d.get('enabled')}, role={d.get('role')})")
+print(f"  WARNING     : {d.get('certification_warning','NOT LAB-CERTIFIED')}")
+print(f"  lab_cert    : {d.get('lab_certified', False)}")
+print(f"  node_uuid   : {d.get('node_uuid')}")
+print(f"  senders     : {d.get('senders_active',0)}/{d.get('senders_total',0)} active")
+print(f"  receivers   : {d.get('receivers_active',0)}/{d.get('receivers_total',0)} active")
+print(f"  lan_writes  : {d.get('allow_lan_writes', False)} | show_takeover: {d.get('allow_show_takeover', False)}")
+print(f"  activations : {d.get('activations_count', 0)} (last_tai={d.get('last_activation_tai')})")
+EOF_NMOS
+}
+
 case "${1:-}" in
     dsp-node|--dsp-node) shift; cmd_dsp_node "$@" ;;
     plugin-rack|--plugin-rack) shift; cmd_plugin_rack "$@" ;;
@@ -589,6 +621,7 @@ case "${1:-}" in
     slave)        shift; cmd_slave "$@" ;;
     aoip)         shift; cmd_aoip "$@" ;;
     nodes)        shift; cmd_nodes "$@" ;;
+    nmos)         shift; cmd_nmos "$@" ;;
     engine)       shift; cmd_engine "$@" ;;
     prod)         shift; cmd_prod "$@" ;;
     local)        shift; cmd_local "$@" ;;

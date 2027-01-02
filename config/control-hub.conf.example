@@ -26,3 +26,13 @@ OLMS_CONTROL_HUB_NODES_FILE="/run/olms/nodes.json"
 
 # Optional opt-in: allow LAN UDP /olms/tempo/{tap,bpm,source} on OSC port (default 0 = loopback only)
 OLMS_CONTROL_HUB_ALLOW_LAN_TEMPO_OSC=0
+
+# Optional opt-in: native Core 0 NMOS IS-04 v1.3 / IS-05 v1.1 module.
+# IMPORTANT: NOT LAB-CERTIFIED yet (unit/simulation verified only — real AES67/NMOS
+# hardware validation required before enabling on stage or certifying in X-OLMS).
+OLMS_CONTROL_HUB_NMOS_ENABLED=0
+OLMS_CONTROL_HUB_NMOS_ALLOW_LAN=0
+OLMS_CONTROL_HUB_NMOS_SENDERS=4
+OLMS_CONTROL_HUB_NMOS_RECEIVERS=4
+OLMS_CONTROL_HUB_NMOS_STATUS_FILE="/run/olms/nmos.json"
+OLMS_CONTROL_HUB_NMOS_AES67_API=""
